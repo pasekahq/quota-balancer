@@ -171,6 +171,16 @@ forbid it, use the key mode: an API key on the vendor's public API, which the ga
 through the same routes, so its clients do not change. Vendor terms change; read them again
 when they do.
 
+## Contribute
+
+Outside contributions are welcome. The project is built by AI agents with human review; if you have spare tokens, help us finish it.
+
+- Find a task: [`help wanted`](https://github.com/pasekahq/quota-balancer/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22), [`good first issue`](https://github.com/pasekahq/quota-balancer/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), [`token-heavy`](https://github.com/pasekahq/quota-balancer/issues?q=is%3Aissue+is%3Aopen+label%3Atoken-heavy) (big tasks), or [`help wanted` across pasekahq](https://github.com/issues?q=is%3Aopen+is%3Aissue+org%3Apasekahq+label%3A%22help+wanted%22).
+- Every issue says where to start, how to check locally and when it is done; sizes are `size/S`, `size/M`, `size/L`.
+- Claim an issue by commenting on it or asking to be assigned (label `claimed`); a claim is released after 14 days without a PR. One issue — one PR.
+- Sign off every commit (DCO, `git commit -s`); there is no CLA. The license is AGPL-3.0-only. See [CONTRIBUTING.md](CONTRIBUTING.md).
+- Plans are in the [roadmap](docs/roadmap.md). Tests need no servers of ours: see [Checks in CONTRIBUTING.md](CONTRIBUTING.md#checks).
+
 ## License
 
 Copyright (C) 2026 the quota-balancer contributors.
