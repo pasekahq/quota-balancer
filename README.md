@@ -178,7 +178,7 @@ Outside contributions are welcome. The project is built by AI agents with human 
 - Find a task: [`help wanted`](https://github.com/pasekahq/quota-balancer/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22), [`good first issue`](https://github.com/pasekahq/quota-balancer/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), [`token-heavy`](https://github.com/pasekahq/quota-balancer/issues?q=is%3Aissue+is%3Aopen+label%3Atoken-heavy) (big tasks), or [`help wanted` across pasekahq](https://github.com/issues?q=is%3Aopen+is%3Aissue+org%3Apasekahq+label%3A%22help+wanted%22).
 - Every issue says where to start, how to check locally and when it is done; sizes are `size/S`, `size/M`, `size/L`.
 - Claim an issue by commenting on it or asking to be assigned (label `claimed`); a claim is released after 14 days without a PR. One issue — one PR.
-- Sign off every commit (DCO, `git commit -s`); there is no CLA. The license is AGPL-3.0-only. See [CONTRIBUTING.md](CONTRIBUTING.md).
+- Contributions are accepted under the project's license, AGPL-3.0-only; there is no CLA and no sign-off is required. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - Plans are in the [roadmap](docs/roadmap.md). Tests need no servers of ours: see [Checks in CONTRIBUTING.md](CONTRIBUTING.md#checks).
 
 ## License
@@ -188,4 +188,4 @@ Copyright (C) 2026 the quota-balancer contributors.
 Licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (SPDX: `AGPL-3.0-only`).
 If you run a modified `qb` for users over a network, section 13 asks you to offer them its source.
 
-Contributions are accepted under the same license with a DCO sign-off; see [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions are accepted under the same license, with no CLA and no sign-off; see [CONTRIBUTING.md](CONTRIBUTING.md).
