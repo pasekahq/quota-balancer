@@ -4133,7 +4133,8 @@ fn concurrent_turns_on_one_expiring_login_make_one_token_request() {
         "",
     );
     let (r, vendor, tokens) = oauth_rig(old_oauth(unix_now()), &one_login);
-    tokens.answer(Answer::After(Duration::from_millis(300), Box::new(grant())));
+    let (release, gate) = std::sync::mpsc::channel();
+    tokens.answer(Answer::Gated(gate, Box::new(grant())));
     for _ in 0..2 {
         vendor.answer(recorded("200_allowed", Some("upstream_text.sse")));
     }
@@ -4144,6 +4145,13 @@ fn concurrent_turns_on_one_expiring_login_make_one_token_request() {
             std::thread::spawn(move || turn(&r.gw, &turn_body(&format!("turn-{i}"))).2)
         })
         .collect();
+    // The token request waits until both turns hold a lease on login-1.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tokens.received().is_empty() || state(&r.qbd).leases.len() < 2 {
+        assert!(Instant::now() < deadline, "the turns never overlapped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(release);
     for t in turns {
         let events = t.join().unwrap();
         assert_eq!(kinds(&events)[0], "route login-1");
@@ -11724,11 +11732,9 @@ fn a_repeated_submit_answers_its_batch_and_a_pending_one_is_refused() {
 #[test]
 fn a_repeat_while_the_create_is_in_flight_is_told_it_runs() {
     let b = batch_rig(&key_files(), two_keys, "", own_uid(), &[]);
-    let slow = Answer::After(
-        Duration::from_millis(500),
-        Box::new(message_batch("msgbatch_01", false)),
-    );
-    b.vendor.answer(slow);
+    let (release, gate) = std::sync::mpsc::channel();
+    let held = Answer::Gated(gate, Box::new(message_batch("msgbatch_01", false)));
+    b.vendor.answer(held);
     let body = batch_body("key-1", &["item-1"]);
     let gw = b.gw.clone();
     let first_body = body.clone();
@@ -11753,6 +11759,7 @@ fn a_repeat_while_the_create_is_in_flight_is_told_it_runs() {
     let refused = batch_refusal(submit_batch(&b.gw, &body));
     let message = "a submit with idempotency_key `key-1` is running".to_owned();
     assert_eq!(refused, (409, ErrorClass::BadRequest, message));
+    drop(release);
     let created = batch_status(first.join().unwrap());
     assert_eq!(created.batch_id, "msgbatch_01");
     assert_eq!(b.vendor.received().len(), 1, "the repeat asked no vendor");
@@ -12612,10 +12619,9 @@ fn a_read_that_holds_the_settlement_makes_a_concurrent_read_settle_nothing() {
     std::fs::remove_dir(b.dir.join("spend.json")).unwrap();
 
     b.vendor.answer(message_batch("msgbatch_a", true));
-    b.vendor.answer(Answer::After(
-        Duration::from_millis(500),
-        Box::new(results_answer(body.clone())),
-    ));
+    let (release, gate) = std::sync::mpsc::channel();
+    b.vendor
+        .answer(Answer::Gated(gate, Box::new(results_answer(body.clone()))));
     let gw = b.gw.clone();
     let held = std::thread::spawn(move || chunks_of(results_of(&gw, "msgbatch_a")));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -12631,6 +12637,7 @@ fn a_read_that_holds_the_settlement_makes_a_concurrent_read_settle_nothing() {
     assert_eq!(spent(&b.gw, "login-1"), 0.0);
     assert_eq!(settled_of(&b, "msgbatch_a"), Value::Null);
 
+    drop(release);
     let (_, chunks, ended) = held.join().unwrap();
     assert!(ended && chunks.concat() == body);
     assert_eq!(batch_usage(&b).len(), 1, "the holding read settles once");
