@@ -22,6 +22,8 @@ pub enum Answer {
     Cut(Vec<u8>),
     /// The answer, after a pause.
     After(Duration, Box<Answer>),
+    /// The answer, once the test sends on the gate's sender or drops it.
+    Gated(Receiver<()>, Box<Answer>),
     /// The answer this function gives to the request body.
     Judge(fn(&Value) -> Answer),
 }
@@ -212,6 +214,10 @@ fn answer_with(conn: &mut TcpStream, answer: Answer, closed: &Sender<Instant>) {
         }
         Answer::After(pause, answer) => {
             std::thread::sleep(pause);
+            answer_with(conn, *answer, closed);
+        }
+        Answer::Gated(gate, answer) => {
+            let _ = gate.recv();
             answer_with(conn, *answer, closed);
         }
         Answer::Judge(_) => unreachable!("judged on receipt"),
