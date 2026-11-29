@@ -113,6 +113,8 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,6 +141,9 @@ jobs:
             fi
           done
           exit "$status"
+      - name: Workspace version
+        id: version
+        run: echo "version=$(ci/release.sh version)" >>"$GITHUB_OUTPUT"
       - name: Every asset is there and every binary static
         run: |
           version=$(ci/release.sh version)
@@ -174,11 +179,30 @@ jobs:
         with:
           name: release
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: attest
         with:
           subject-path: dist/*
+      # The Sigstore bundle as a release asset `qb-<version>.intoto.jsonl` (one bundle JSON per
+      # line), so that the provenance travels with the release and verifies offline.
+      - name: Provenance bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          VERSION: ${{ needs.checksums.outputs.version }}
+        run: |
+          test -n "$VERSION"
+          test -s "$BUNDLE"
+          mkdir -p provenance
+          cp "$BUNDLE" "provenance/qb-$VERSION.intoto.jsonl"
+          jq -c '.mediaType' "provenance/qb-$VERSION.intoto.jsonl"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provenance
+          path: provenance/
+          if-no-files-found: error
+          retention-days: 7
 
   publish:
-    needs: attest
+    needs: [checksums, attest]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     permissions:
       contents: write
@@ -187,10 +211,15 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: provenance
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.checksums.outputs.version }}
         run: |
+          test -s "qb-$VERSION.intoto.jsonl"
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "qb ${TAG#v}" --notes-file notes.md dist/*
+            --title "qb ${TAG#v}" --notes-file notes.md dist/* "qb-$VERSION.intoto.jsonl"

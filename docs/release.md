@@ -17,11 +17,13 @@ pin an asset by URL and SHA-256:
 | `qb-aarch64-unknown-linux-musl` | the static binary for arm64 Linux |
 | `qb-<version>-x86_64-unknown-linux-musl.tar.gz` | a directory `qb-<version>-<target>/` with `qb`, `LICENSE`, `README.md` and `CHANGELOG.md` |
 | `qb-<version>-aarch64-unknown-linux-musl.tar.gz` | the same for arm64 |
-| `SHA256SUMS` | the SHA-256 of every other asset, in `sha256sum` format |
+| `SHA256SUMS` | the SHA-256 of the binaries and archives above, in `sha256sum` format |
+| `qb-<version>.intoto.jsonl` | the build provenance attestation of the assets above: SLSA v1 provenance as Sigstore bundles, one bundle JSON per line |
 
 The URL of an asset is
 `https://github.com/pasekahq/quota-balancer/releases/download/v<version>/<asset>`.
-Each asset has a build provenance attestation signed through Sigstore and stored with GitHub.
+Each asset has a build provenance attestation signed through Sigstore (keyless), stored with
+GitHub and published with the release as `qb-<version>.intoto.jsonl`.
 `qb --version` prints the version and the git revision the binary was built from, e.g.
 `qb 0.2.0 (0123456789ab)`.
 
@@ -30,9 +32,14 @@ Each asset has a build provenance attestation signed through Sigstore and stored
 ```sh
 gh release download v0.2.0 -R pasekahq/quota-balancer
 sha256sum -c SHA256SUMS
-gh attestation verify qb-x86_64-unknown-linux-musl -R pasekahq/quota-balancer
+gh attestation verify qb-0.2.0-x86_64-unknown-linux-musl.tar.gz -R pasekahq/quota-balancer \
+  --bundle qb-0.2.0.intoto.jsonl
 chmod +x qb-x86_64-unknown-linux-musl && ./qb-x86_64-unknown-linux-musl --version
 ```
+
+`gh attestation verify` checks any asset the same way (`qb-x86_64-unknown-linux-musl`,
+`SHA256SUMS`); without `--bundle` it fetches the attestation from GitHub instead of reading the
+release's bundle.
 
 Without `gh`, download the assets with any HTTP client from the URLs above; `sha256sum -c
 --ignore-missing SHA256SUMS` checks only the assets you downloaded.
@@ -54,7 +61,8 @@ Before anything is published, for both targets:
 - a second build from another path gives the same bytes;
 - `CHANGELOG.md` has a section for the version, which becomes the release notes.
 
-Then it attests every asset and creates the release with `gh release create --verify-tag`. A run
+Then it attests every asset, keeps the attestation's bundle as `qb-<version>.intoto.jsonl` and
+creates the release with `gh release create --verify-tag`, the bundle among its assets. A run
 by hand (`workflow_dispatch`) or a pull request that touches the release path is a dry run: it
 builds, checks and checksums, and a dispatch also attests, but nothing is published.
 
