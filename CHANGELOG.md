@@ -17,6 +17,9 @@ made and verified is in [docs/release.md](docs/release.md).
   also clears the `exhausted`, `rate_limited` and dead-model marks and the window readings of the
   logins, so a login paid up or topped up before its windows reset works again without a
   restart or a renamed login. Admin clients of `qbd` only, journaled and logged.
+- **`qb-<version>.intoto.jsonl`** release asset: the build provenance attestation of the release
+  as Sigstore bundles, so that `gh attestation verify <asset> -R pasekahq/quota-balancer --bundle
+  qb-<version>.intoto.jsonl` works from the release alone (docs/release.md).
 
 ## [0.2.0] - 2026-11-24
 
