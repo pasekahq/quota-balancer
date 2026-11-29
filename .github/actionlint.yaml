@@ -1,0 +1,7 @@
+# actionlint configuration, read by the org's reusable workflow-lint.
+paths:
+  .github/workflows/scorecard.yml:
+    ignore:
+      # False positive: GitHub added the workflow key `cache-mode` in September 2026, after
+      # actionlint 1.7.12; the upstream Scorecard example sets it on purpose.
+      - 'unexpected key "cache-mode" for "workflow" section'
