@@ -1,0 +1,21 @@
+# Lints this repository's workflows with the org's reusable workflow-lint (zizmor and actionlint).
+# Path-filtered to .github/**, so it is not a required status check.
+name: workflow-lint
+
+on:
+  pull_request:
+    paths: ['.github/**']
+  push:
+    branches: [main]
+    paths: ['.github/**']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  workflow-lint:
+    name: workflow-lint
+    permissions:
+      contents: read # check out the repository
+      security-events: write # upload the zizmor SARIF to code scanning
+    uses: pasekahq/.github/.github/workflows/workflow-lint.yml@d3f0a36e2773900d1554cbd864b1b4b42f142a14 # main
