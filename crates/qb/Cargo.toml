@@ -22,7 +22,9 @@ httparse.workspace = true
 landlock.workspace = true
 libc.workspace = true
 lexopt.workspace = true
+ml-kem.workspace = true
 rustix.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
@@ -33,6 +35,8 @@ zeroize.workspace = true
 [dev-dependencies]
 # Tests redirect their own stderr to check what the gateway logs.
 rustix = { workspace = true, features = ["stdio"] }
+# The roots of the ignored interop test of tests/pq_tls.rs; the same crate ureq links.
+webpki-roots = "1"
 
 [lints]
 workspace = true

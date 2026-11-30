@@ -131,6 +131,7 @@ impl OauthRefresher {
             .proxy(None)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(Some(REFRESH_TIMEOUT))
+            .tls_config(crate::pq_tls::tls_config())
             .build();
         Self { config }
     }

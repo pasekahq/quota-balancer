@@ -226,6 +226,7 @@ impl Https {
             .proxy(None)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(Some(TOTAL_TIMEOUT))
+            .tls_config(crate::pq_tls::tls_config())
             .build();
         Self {
             agent: ureq::Agent::with_parts(

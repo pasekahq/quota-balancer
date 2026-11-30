@@ -26,7 +26,7 @@ const MAX_SHORT_BODY: u64 = 64 << 10;
 const READ_BYTES: usize = 16 << 10;
 
 /// The ureq config of an attempt: [`CONNECT_TIMEOUT`], [`ATTEMPT_TIMEOUT`], no proxy, no
-/// redirects, and every status as an answer.
+/// redirects, every status as an answer, and the hybrid post-quantum TLS of [`crate::pq_tls`].
 pub fn attempt_config() -> ureq::config::Config {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -34,6 +34,7 @@ pub fn attempt_config() -> ureq::config::Config {
         .proxy(None)
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(ATTEMPT_TIMEOUT))
+        .tls_config(crate::pq_tls::tls_config())
         .build()
 }
 
