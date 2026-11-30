@@ -5,7 +5,7 @@ members = ["crates/qb-core", "crates/qb-proto", "crates/qb-vendors", "crates/qb-
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 license = "AGPL-3.0-only"
 repository = "https://github.com/pasekahq/quota-balancer"
 publish = false
@@ -18,12 +18,18 @@ qb-anthropic = { path = "crates/qb-anthropic" }
 qb-openai = { path = "crates/qb-openai" }
 httparse = { version = "1", default-features = false, features = ["std"] }
 lexopt = "0.3"
+# ML-KEM-768 (FIPS 203) for the hybrid TLS key exchange of crates/qb/src/pq_tls.rs (ADR-0002);
+# 0.3.3 removed a secret-indexed table lookup from noise sampling; 0.3.4 hardens equality tests.
+# Both, and ctutils 0.4.4+ (RUSTSEC-2026-0385), need Rust 1.87.
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
 rustix = { version = "1", default-features = false, features = ["std", "net", "event", "process", "rand"] }
 landlock = "0.4"
 libc = { version = "0.2", default-features = false }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 serde_path_to_error = "0.1"
+# The same rustls ureq links; named to build the provider of crates/qb/src/pq_tls.rs (ADR-0002).
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 zeroize = "1"

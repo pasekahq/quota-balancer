@@ -55,7 +55,7 @@ pub fn usage(body: &[u8], now: u64) -> Result<Vec<WindowReport>, Error> {
     };
     let window = |entry: &Map<String, Value>| {
         let seconds = get(entry, "limit_window_seconds")?.as_u64()?;
-        if seconds % 60 != 0 {
+        if !seconds.is_multiple_of(60) {
             return None;
         }
         let (name, length_s) = codex_window(seconds / 60)?;
