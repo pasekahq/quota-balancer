@@ -60,7 +60,7 @@ fn invalid_share() -> Error {
 }
 
 fn fill_random(buf: &mut [u8]) -> Result<(), Error> {
-    ring::default_provider()
+    provider()
         .secure_random
         .fill(buf)
         .map_err(|_| Error::FailedToGetRandomBytes)
@@ -98,13 +98,16 @@ impl SupportedKxGroup for Hybrid {
         let key = Key::<EncapsulationKey768>::try_from(post_quantum_share)
             .map_err(|_| invalid_share())?;
         let encapsulation = EncapsulationKey768::new(&key).map_err(|_| invalid_share())?;
+        let classical = ring::kx_group::X25519.start_and_complete(classical_share)?;
         let mut message = [0u8; 32];
         fill_random(&mut message)?;
-        // The randomness of FIPS 203 ML-KEM.Encaps, drawn fresh above and used once.
-        let (ciphertext, post_quantum_secret) =
+        // The randomness of FIPS 203 ML-KEM.Encaps, drawn fresh above and used once (ml-kem's
+        // `hazmat` API, enabled in Cargo.toml).
+        let (ciphertext, mut post_quantum_secret) =
             encapsulation.encapsulate_deterministic(&B32::from(message));
         message.zeroize();
-        let classical = ring::kx_group::X25519.start_and_complete(classical_share)?;
+        let secret = joined_secret(post_quantum_secret.as_slice(), &classical.secret);
+        post_quantum_secret.as_mut_slice().zeroize();
 
         let mut pub_key = Vec::with_capacity(MLKEM768_CIPHERTEXT_LEN + X25519_LEN);
         pub_key.extend_from_slice(ciphertext.as_slice());
@@ -112,7 +115,7 @@ impl SupportedKxGroup for Hybrid {
         Ok(CompletedKeyExchange {
             group: NamedGroup::X25519MLKEM768,
             pub_key,
-            secret: joined_secret(post_quantum_secret.as_slice(), &classical.secret),
+            secret,
         })
     }
 
@@ -151,8 +154,9 @@ impl ActiveKeyExchange for Active {
         let (post_quantum_share, classical_share) = peer_pub_key.split_at(MLKEM768_CIPHERTEXT_LEN);
         let ciphertext =
             ml_kem_768::Ciphertext::try_from(post_quantum_share).map_err(|_| invalid_share())?;
-        let mut post_quantum_secret = self.decapsulation.decapsulate(&ciphertext);
+        // X25519 first, as rustls does: a bad point fails before any ML-KEM secret exists.
         let classical = self.classical.complete(classical_share)?;
+        let mut post_quantum_secret = self.decapsulation.decapsulate(&ciphertext);
         let secret = joined_secret(post_quantum_secret.as_slice(), &classical);
         post_quantum_secret.as_mut_slice().zeroize();
         Ok(secret)
@@ -228,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn the_group_is_offered_first_and_only_for_tls13() {
+    fn the_provider_lists_the_group_first_and_only_for_tls13() {
         let provider = provider();
         assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
         assert!(
