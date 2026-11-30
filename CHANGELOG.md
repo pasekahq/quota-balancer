@@ -11,6 +11,32 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
+Hybrid post-quantum key exchange on every outbound TLS connection, a quota reset for a login paid
+up early, and the provenance bundle among the release assets.
+
+### Security
+
+- **Hybrid X25519MLKEM768 key exchange** on outbound TLS: every connection qb opens to a vendor
+  (the gateway's model requests, OAuth refreshes and sign-in exchanges, the agent's usage probes)
+  offers the hybrid group X25519MLKEM768 (ML-KEM-768, NIST FIPS 203, with X25519) first, with an
+  X25519 share in the same `ClientHello`, so recorded model traffic stays closed if X25519 alone is
+  broken, and a server without the group still completes the handshake on X25519 with no extra
+  round trip. ML-KEM-768 comes from the pure-Rust `ml-kem` crate, X25519 from rustls' `ring`
+  provider; certificate verification and roots are unchanged
+  ([ADR 0002](docs/adr/0002-hybrid-post-quantum-tls.md)).
+
+### Changed
+
+- **MSRV 1.87** (was 1.85): `ml-kem` 0.3.4 and `ctutils` 0.4.4 or later (RUSTSEC-2026-0385) need
+  it. New dependencies: `ml-kem` and its RustCrypto helpers; `rustls`, already linked through
+  `ureq`, is now a direct dependency.
+- The shipped `qb-gateway.service` sets `RuntimeDirectoryPreserve=yes`: the runtime directory and
+  the socket's path survive stops and restarts, so a client that sees the directory through its
+  own mount namespace is no longer cut off from the socket until it restarts. An installed
+  drop-in that sets the same key is redundant and can be removed.
+
 ### Added
 
 - **`qb login reset --quota`**: `POST /v1/admin/logins/reset` takes an optional `quota`, which
@@ -115,6 +141,7 @@ provenance attestations.
   attests their build provenance. `qb --version` prints the git revision it was built from,
   e.g. `qb 0.1.0 (0123456789ab)`.
 
-[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/pasekahq/quota-balancer/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/pasekahq/quota-balancer/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/pasekahq/quota-balancer/releases/tag/v0.1.0
