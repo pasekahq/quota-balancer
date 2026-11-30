@@ -23,6 +23,7 @@ pub mod journal;
 mod jsonl;
 pub mod listen;
 pub mod log;
+pub mod pq_tls;
 pub mod rewrite;
 pub mod sandbox;
 pub mod server;

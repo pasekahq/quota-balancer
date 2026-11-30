@@ -95,7 +95,7 @@ the release workflow and the maintainer steps are in [docs/release.md](docs/rele
 
 ## Build
 
-Requires Rust 1.85 or newer (`rustup` recommended).
+Requires Rust 1.87 or newer (`rustup` recommended).
 
 ```sh
 cargo build --release
