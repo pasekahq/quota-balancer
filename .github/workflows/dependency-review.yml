@@ -1,17 +1,53 @@
-# blocks PRs that add dependencies with known vulnerabilities. Free for public repos.
+# Blocks PRs that add dependencies with known vulnerabilities. Free for public repos.
+# It reviews only a PR that changes a dependency manifest, a lockfile or the workflows' actions.
+# On any other PR the `review` job is skipped, and a skipped job satisfies a required check.
+# If the PR's file list cannot be read, the review runs.
 name: Dependency review
 on:
   pull_request:
     branches: [main]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read # list the PR's changed files
+    outputs:
+      deps: ${{ steps.files.outputs.deps }}
+    steps:
+      - id: files
+        name: Does the PR change dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          DEPS: '(^|/)(Cargo\.(toml|lock)|uv\.lock|poetry\.lock|Pipfile(\.lock)?|pyproject\.toml|requirements[^/]*\.(txt|in|lock)|package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|go\.(mod|sum))$|^\.github/(workflows|actions)/'
+        run: |
+          set -uo pipefail
+          if ! files=$(gh api --paginate "repos/${REPO}/pulls/${PR}/files" --jq '.[].filename, (.[].previous_filename // empty)'); then
+            echo "::warning::cannot list the PR's files; running the review"
+            echo "deps=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -qE "$DEPS" <<< "$files"; then
+            grep -E "$DEPS" <<< "$files" | sed 's/^/dependency file: /'
+            echo "deps=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No dependency file changed; the review is skipped."
+            echo "deps=false" >> "$GITHUB_OUTPUT"
+          fi
+
   review:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.deps != 'false' }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: moderate
