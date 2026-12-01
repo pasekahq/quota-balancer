@@ -20,9 +20,11 @@ on:
 
 permissions: {}
 
+# A newer push to a pull request cancels its older dry run. A tag or a manual run is never cancelled:
+# a cancelled release loses its artifacts.
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

@@ -9,9 +9,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run for its older head. A push to main or a manual run
+# gets a group of its own, so it is never cancelled or replaced by a newer run (a cancelled main
+# run loses its artifacts).
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,6 +45,8 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }} # PRs restore main's cache
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
@@ -54,6 +59,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }} # PRs restore main's cache
       - run: cargo test --workspace --locked
         env:
           QB_REQUIRE_LANDLOCK: "1"
@@ -68,6 +75,8 @@ jobs:
         with:
           toolchain: "1.87" # keep in sync with workspace.package.rust-version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }} # PRs restore main's cache
       - run: cargo check --workspace --all-targets --locked
 
   deny:
@@ -111,6 +120,8 @@ jobs:
           toolchain: stable
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }} # PRs restore main's cache
       - run: cargo build --release --locked --target x86_64-unknown-linux-musl
         env:
           CC_x86_64_unknown_linux_musl: gcc
