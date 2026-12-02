@@ -1,0 +1,27 @@
+# Checks the commit identities of every pull request and of every push to main with the org's
+# reusable identity-guard (pasekahq/ummanu#981): no address at localhost or at a machine host
+# name, no legacy no-reply address without the numeric id, no such Co-authored-by or Signed-off-by
+# trailer. A real outside contributor's pull request gets the label `external-contributor`.
+name: identity
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [main]
+
+permissions: {}
+
+# A newer push to a pull request cancels the run for its older head; a push to main gets a group
+# of its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  identity:
+    name: identity
+    permissions:
+      contents: read # read the pushed commits
+      pull-requests: read # list the pull request's commits
+    uses: pasekahq/.github/.github/workflows/identity-guard.yml@b6421c0f830c751a7fbf66e649db740bf2fb9fca # main
