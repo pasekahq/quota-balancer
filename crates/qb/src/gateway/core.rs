@@ -164,6 +164,8 @@ pub struct Gateway {
     sign_ins: Mutex<Vec<Pending>>,
     /// Seconds a started sign-in takes its code.
     sign_in_expiry: u64,
+    /// Seconds the clock of the spend counts and batch records is ahead of the system's.
+    clock_offset: i64,
     /// The credential fingerprint of each login that qbd last took from an announcement.
     announced: Mutex<HashMap<String, String>>,
 }
@@ -576,6 +578,7 @@ impl Gateway {
             tokens: Mutex::new(Arc::new(tokens)),
             sign_ins: Mutex::new(Vec::new()),
             sign_in_expiry: SIGN_IN_EXPIRY_S,
+            clock_offset: 0,
             announced: Mutex::new(HashMap::new()),
         })
     }
@@ -594,6 +597,19 @@ impl Gateway {
     pub fn sign_in_expiry(mut self, seconds: u64) -> Self {
         self.sign_in_expiry = seconds;
         self
+    }
+
+    /// The gateway with the clock of its spend counts and batch records `seconds` ahead of the
+    /// system's, behind it when negative.
+    #[must_use]
+    pub fn clock_offset(mut self, seconds: i64) -> Self {
+        self.clock_offset = seconds;
+        self
+    }
+
+    /// Unix time on the clock of the spend counts and batch records.
+    pub(super) fn now(&self) -> u64 {
+        unix_now().saturating_add_signed(self.clock_offset)
     }
 
     /// The current config snapshot.
@@ -1409,7 +1425,7 @@ impl Gateway {
             Ok(r) => r,
             Err(next) => return next,
         };
-        if let Some(window) = self.over_cap(entry, now) {
+        if let Some(window) = self.over_cap(entry, self.now()) {
             // `error`, not `usage_limit`: qbd's exhaustion mark would outlast a reset or a raised
             // cap, while the full spend window keeps qbd off the login until either.
             self.report(&lease, Outcome::Error, vec![window]);
@@ -1703,7 +1719,7 @@ impl Gateway {
             warn_unpriced(&mut ledger, model);
         }
         let usd = usd.unwrap_or(0.0);
-        let now = unix_now();
+        let now = self.now();
         if usd.is_finite() && usd > 0.0 {
             if let Err(e) = ledger.add(login, usd, now) {
                 log::error(&format!("gateway: spend of {login}: {e}"));
@@ -1736,13 +1752,42 @@ impl Gateway {
             }
             return Ok(());
         };
-        ledger.add_batch(login, batch_id, usd, unix_now())?;
+        ledger.add_batch(login, batch_id, usd, self.now())?;
         Ok(())
+    }
+
+    /// The instant on the clock of [`Self::now`] after `after` at which the reserve of a lost
+    /// batch create next stops counting.
+    pub(super) fn next_expiry(&self, after: u64) -> Option<u64> {
+        self.batches.as_ref()?.next_expiry(after)
+    }
+
+    /// Reports to qbd the spend window of each capped login of the current config whose lost
+    /// batch creates' reserves stopped counting after `after` and by `until`.
+    pub(super) fn publish_expired(&self, after: u64, until: u64) {
+        let Some(store) = &self.batches else {
+            return;
+        };
+        let config = self.config();
+        for login in store.expired(after, until) {
+            if let Some(cap) = config.login(&login).and_then(|l| l.spend_cap) {
+                self.publish_spend(&login, Some(cap));
+            }
+        }
+    }
+
+    /// Reports to qbd the spend window of each capped login of the current config.
+    pub(super) fn publish_spends(&self) {
+        for login in &self.config().logins {
+            if let Some(cap) = login.spend_cap {
+                self.publish_spend(&login.name, Some(cap));
+            }
+        }
     }
 
     /// Reports the spend window of `login` under `cap` to qbd, or an empty one without a cap.
     pub(super) fn publish_spend(&self, login: &str, cap: Option<f64>) {
-        let now = unix_now();
+        let now = self.now();
         let window = match cap {
             Some(cap) => self.spend_window(login, cap, now),
             None => WindowReport {
@@ -1768,7 +1813,7 @@ impl Gateway {
     /// `spend_cap`.
     pub fn spend(&self) -> SpendAnswer {
         let config = self.config();
-        let now = unix_now();
+        let now = self.now();
         let logins = config
             .logins
             .iter()
@@ -1816,7 +1861,7 @@ impl Gateway {
         let Some(cap) = config.login(login).and_then(|l| l.spend_cap) else {
             return Err(bad_request(format!("login `{login}` has no spend_cap")));
         };
-        let now = unix_now();
+        let now = self.now();
         let written = lock(self.ledger()).reset(login, now);
         let released = self
             .batches

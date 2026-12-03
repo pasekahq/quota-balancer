@@ -247,14 +247,16 @@ impl Watch {
         let _ = rustix::io::write(&self.wake, &1u64.to_ne_bytes());
     }
 
-    /// Sleeps until `listener` or `loopback` has a connection or `sighup` a signal, cancelling
-    /// the turns whose clients hang up and pinging the silent SSE answers meanwhile. Without a
-    /// stream to ping it sleeps without a timeout.
+    /// Sleeps until `listener` or `loopback` has a connection, `sighup` a signal or the instant
+    /// `due` gives on each wake passes, cancelling the turns whose clients hang up and pinging the
+    /// silent SSE answers meanwhile. Without a stream to ping or an instant it sleeps without a
+    /// timeout.
     fn wait(
         &self,
         listener: &UnixListener,
         loopback: Option<&TcpListener>,
         sighup: Option<&Hangup>,
+        due: impl Fn() -> Option<Instant>,
     ) -> Ready {
         loop {
             let watched = self.turns().clone();
@@ -273,12 +275,15 @@ impl Watch {
                     .iter()
                     .map(|w| PollFd::new(&*w.stream, w.stream.hangup_events())),
             );
-            let due = watched
+            let until = due();
+            let ping = watched
                 .iter()
                 .filter_map(|w| w.keepalive.as_ref()?.due())
                 .min();
-            let timeout = due
-                .and_then(|d| Timespec::try_from(d.saturating_duration_since(Instant::now())).ok());
+            let timeout =
+                ping.into_iter().chain(until).min().and_then(|d| {
+                    Timespec::try_from(d.saturating_duration_since(Instant::now())).ok()
+                });
             match rustix::event::poll(&mut fds, timeout.as_ref()) {
                 Ok(_) | Err(Errno::INTR) => {}
                 Err(e) => {
@@ -310,7 +315,7 @@ impl Watch {
                 reload: sighup
                     .is_some_and(|h| fds[signalled].revents().contains(PollFlags::IN) && h.take()),
             };
-            if ready.unix || ready.tcp || ready.reload {
+            if ready.unix || ready.tcp || ready.reload || until.is_some_and(|u| now >= u) {
                 return ready;
             }
         }
@@ -319,8 +324,9 @@ impl Watch {
 
 /// Serves `gateway` on `listener` to peers of uid `own_uid`, the gateway's own, and the
 /// configured clients, and its HTTP fronts on `loopback` to peers with a client token of
-/// `[fronts]`. The main thread accepts, watches the clients of running turns and reloads the
-/// config when `hangup` reads a signal; each connection runs on its own thread.
+/// `[fronts]`. The main thread accepts, watches the clients of running turns, reloads the
+/// config when `hangup` reads a signal and wakes when a lost batch create's reserve stops
+/// counting; each connection runs on its own thread.
 ///
 /// # Errors
 /// The eventfd of the watch cannot be created.
@@ -335,18 +341,40 @@ pub fn serve(
     let live = Arc::new(AtomicUsize::new(0));
     let unchecked = Arc::new(AtomicUsize::new(0));
     let watch = Arc::new(Watch::new()?);
+    // The spend windows published at the start count every reserve that stopped by then.
+    let mut checked = gateway.now();
     // On a thread of its own, so a slow qbd holds no connection back.
     let announcing = Arc::clone(gateway);
     let spawned = std::thread::Builder::new()
         .name("qb-gateway-announce".into())
-        .spawn(move || announcing.announce_credentials());
+        .spawn(move || {
+            announcing.publish_spends();
+            announcing.announce_credentials();
+        });
     if let Err(e) = spawned {
         log::warn(&format!(
-            "gateway: cannot announce the credentials to qbd: {e}"
+            "gateway: cannot announce the spend and credentials to qbd: {e}"
         ));
     }
     loop {
-        let ready = watch.wait(listener, loopback, hangup);
+        let expiry = || {
+            let at = gateway.next_expiry(checked)?;
+            Some(Instant::now() + Duration::from_secs(at.saturating_sub(gateway.now())))
+        };
+        let ready = watch.wait(listener, loopback, hangup, expiry);
+        let (after, until) = (checked, gateway.now());
+        if gateway.next_expiry(after).is_some_and(|at| at <= until) {
+            checked = until;
+            let publishing = Arc::clone(gateway);
+            let spawned = std::thread::Builder::new()
+                .name("qb-gateway-expiry".into())
+                .spawn(move || publishing.publish_expired(after, until));
+            if let Err(e) = spawned {
+                log::warn(&format!(
+                    "gateway: cannot report expired batch reserves to qbd: {e}"
+                ));
+            }
+        }
         if ready.reload {
             // The outcome is logged; nobody waits for an answer.
             let _ = gateway.reload(audit::SIGNAL);
@@ -554,6 +582,9 @@ fn handle(mut stream: Conn, gateway: &Gateway, watch: &Watch, own_uid: u32, star
         }
     };
     if named(&mut stream, gateway, &req, &caller.name, uid, own_uid) {
+        // A batch submit may have stored a create of unknown outcome, whose expiry the main
+        // thread sleeps until.
+        watch.ring();
         return;
     }
     match (req.method, req.path.as_str()) {

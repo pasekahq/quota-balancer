@@ -131,6 +131,21 @@ impl State {
             .filter_map(|r| r.reserve_usd)
             .sum()
     }
+
+    /// The instant after `after` at which each reserve of a create without a `batch_id` stops
+    /// counting once the create is lost, and the create's login.
+    fn expiries(&self, after: u64) -> impl Iterator<Item = (u64, &str)> {
+        self.records
+            .iter()
+            .filter(|r| r.batch_id.is_none() && r.reserve_usd.is_some())
+            .map(|r| {
+                (
+                    r.created_at.saturating_add(LOST_RESERVE_S + 1),
+                    r.login.as_str(),
+                )
+            })
+            .filter(move |&(at, _)| at > after)
+    }
 }
 
 /// The batch store of `[batches]`.
@@ -208,6 +223,25 @@ impl Store {
     /// creates included and lost ones within [`LOST_RESERVE_S`].
     pub(super) fn reserved(&self, login: &str, now: u64) -> f64 {
         self.state().reserved(login, now)
+    }
+
+    /// The soonest instant after `after` at which a lost create's reserve stops counting.
+    pub(super) fn next_expiry(&self, after: u64) -> Option<u64> {
+        self.state().expiries(after).map(|(at, _)| at).min()
+    }
+
+    /// The logins, sorted, whose lost creates' reserves stop counting after `after` and by
+    /// `until`.
+    pub(super) fn expired(&self, after: u64, until: u64) -> Vec<String> {
+        let state = self.state();
+        let mut logins: Vec<String> = state
+            .expiries(after)
+            .filter(|&(at, _)| at <= until)
+            .map(|(_, login)| login.to_owned())
+            .collect();
+        logins.sort();
+        logins.dedup();
+        logins
     }
 
     /// Drops the reserves of the lost creates of `login` and writes the file.
@@ -604,7 +638,7 @@ pub(super) fn submit(gateway: &Gateway, client: &str, body: &[u8]) -> Result<Bat
         model: model.to_owned(),
         idempotency_key: submit.idempotency_key.clone(),
         body_sha256: sha,
-        created_at: unix_now(),
+        created_at: gateway.now(),
         reserve_usd: None,
         settled: None,
     };
@@ -1035,7 +1069,7 @@ fn settle(
         ));
         return;
     }
-    let now = unix_now();
+    let now = gateway.now();
     let settlement = Settlement {
         at: now,
         usd: total,
@@ -1256,6 +1290,38 @@ mod tests {
         assert_eq!(store.reserved("login-1", at), 1.0);
         let again = Store::open(&dir.join("batches.json")).unwrap();
         assert_eq!(again.reserved("login-1", at), 1.0, "the release is stored");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_expiry_of_a_lost_create_is_the_first_second_its_reserve_stops_counting() {
+        let dir = crate::testdir::new("batches-expiry");
+        let store = Store::open(&dir.join("batches.json")).unwrap();
+        let at = 1_800_000_000;
+        let Ok(Found::Claimed(claim)) = store.claim("client-a", "key-1", "aa") else {
+            panic!("a fresh key is claimed");
+        };
+        let record = Record {
+            batch_id: None,
+            client: "client-a".into(),
+            route: "batch".into(),
+            login: "login-1".into(),
+            model: "model-large".into(),
+            idempotency_key: "key-1".into(),
+            body_sha256: "aa".into(),
+            created_at: at,
+            reserve_usd: Some(2.5),
+            settled: None,
+        };
+        assert_eq!(claim.pending(record, |_| true), Ok(true));
+        drop(claim);
+        let end = store.next_expiry(at).unwrap();
+        assert_eq!(store.reserved("login-1", end - 1), 2.5);
+        assert_eq!(store.reserved("login-1", end), 0.0);
+        assert_eq!(store.expired(at, end - 1), Vec::<String>::new());
+        assert_eq!(store.expired(at, end), ["login-1"]);
+        assert_eq!(store.next_expiry(end), None);
+        assert_eq!(store.expired(end, u64::MAX), Vec::<String>::new());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
