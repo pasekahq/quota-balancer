@@ -30,7 +30,7 @@ use super::batches::Store;
 use super::config::{
     Api, ClientEffort, ClientToken, CredentialKind, GatewayConfig, GatewayLogin, Route,
 };
-use super::creds::{self, CredentialStore, Kind, Refresher, Written};
+use super::creds::{self, CredError, CredentialStore, Kind, Refresher, Written};
 use super::front::Caller;
 use super::signin::SignIn;
 use super::spend::{self, Ledger};
@@ -548,7 +548,7 @@ impl Gateway {
         }
         let usage = config.usage.clone().map(usage::Ledger::new);
         let batches = match &config.batches {
-            Some(b) => Some(Store::open(&b.file)?),
+            Some(b) => Some(Store::open(&b.file, unix_now())?),
             None => None,
         };
         let tokens = ClientTokens::load(&config, unix_now())?;
@@ -628,8 +628,12 @@ impl Gateway {
     }
 
     /// The credential of `login` from its file at `now`, refreshed when it is about to expire.
-    pub(super) fn credential(&self, login: &GatewayLogin, now: u64) -> Result<Credential, String> {
-        self.store.load(login, now, false).map_err(|e| e.message)
+    pub(super) fn credential(
+        &self,
+        login: &GatewayLogin,
+        now: u64,
+    ) -> Result<Credential, CredError> {
+        self.store.load(login, now, false)
     }
 
     /// The current hashes of the `token_file` clients.
@@ -1452,8 +1456,7 @@ impl Gateway {
                     log::warn(&format!("gateway: {e}"));
                     if e.unusable {
                         progress.tried.push(attempt);
-                        self.report_401(&lease, &login, &fingerprint, Vec::new());
-                        self.report_dead(&login, &fingerprint);
+                        self.report_unusable(Some(&lease), &login, &fingerprint);
                         progress.failed.push(login);
                         return Next::Retry;
                     }
@@ -1866,7 +1869,7 @@ impl Gateway {
         let released = self
             .batches
             .as_ref()
-            .map_or(Ok(()), |s| s.release_lost(login));
+            .map_or(Ok(()), |s| s.release_lost(login, now));
         self.publish_spend(login, Some(cap));
         if let Err(e) = written {
             log::error(&format!("gateway: spend reset of {login}: {e}"));
@@ -2196,6 +2199,17 @@ impl Gateway {
             credential: Some(fp.to_owned()),
         });
         self.took(took, login, fp);
+    }
+
+    /// Reports that the credential file of `login`, of fingerprint `fp`, is unusable: an
+    /// `http_401` for `lease`, which it releases, or for the login without a lease, then
+    /// [`Self::report_dead`], so qbd skips the login until another credential is announced.
+    pub(super) fn report_unusable(&self, lease: Option<&str>, login: &str, fp: &str) {
+        match lease {
+            Some(lease) => self.report_401(lease, login, fp, Vec::new()),
+            None => self.report_dead(login, fp),
+        }
+        self.report_dead(login, fp);
     }
 
     /// Tells qbd that the credential of `login` has the fingerprint `fp`, with an `error` report

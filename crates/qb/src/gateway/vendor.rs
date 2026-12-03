@@ -1,14 +1,19 @@
 //! What the vendor adapters share: one ureq agent with rustls per attempt, which the turn's
 //! cancel hook shuts down so a blocked connect, write or read returns at once, and which resolves
-//! host names on the calling thread; the secret header built in a zeroizing string; the bounded
-//! short body; the read loop that feeds a stream parser and hands its events to the sink.
+//! host names on the calling thread and tells a failure before any request byte left from one
+//! after; the secret header built in a zeroizing string; the bounded short body; the read loop
+//! that feeds a stream parser and hands its events to the sink.
 
 use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use qb_proto::{StopReason, StreamEvent};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use ureq::unversioned::transport::{
+    ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
 use zeroize::Zeroizing;
 
 use super::upstream::{CancelToken, Failure, FailureKind, Flow, Sink};
@@ -64,6 +69,31 @@ pub(super) fn agent(config: &ureq::config::Config) -> ureq::Agent {
     )
 }
 
+/// [`DefaultConnector`] that marks `connected` once it hands over a connection. Its TLS
+/// connector completes the handshake before that and an agent of one attempt never reuses a
+/// connection, so a request that fails while `connected` is unset sent no byte of itself.
+#[derive(Debug)]
+struct Placing {
+    inner: DefaultConnector,
+    connected: Arc<AtomicBool>,
+}
+
+impl Connector for Placing {
+    type Out = Box<dyn Transport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let out = self.inner.connect(details, chained)?;
+        if out.is_some() {
+            self.connected.store(true, Ordering::Relaxed);
+        }
+        Ok(out)
+    }
+}
+
 fn cancelled() -> Failure {
     Failure::new(FailureKind::Cancelled, "cancelled")
 }
@@ -86,6 +116,13 @@ pub(super) struct Request<'a> {
     pub(super) body: Vec<u8>,
 }
 
+/// A request that got no answer, and whether it failed before any of its bytes left the
+/// gateway: in the host name lookup, the connect or the TLS handshake.
+pub(super) struct Broke {
+    pub(super) failure: Failure,
+    pub(super) unsent: bool,
+}
+
 /// The vendor's answer once its head arrived.
 pub(super) struct Answer {
     pub(super) status: u16,
@@ -93,20 +130,25 @@ pub(super) struct Answer {
     response: ureq::http::Response<ureq::Body>,
 }
 
-/// An agent of `config` that `cancel` shuts down, and the value of the secret header
-/// `prefix` + `secret`.
+/// An agent of `config` with its own connection that `cancel` shuts down, the flag its
+/// [`Placing`] connector sets, and the value of the secret header `prefix` + `secret`.
 fn armed(
     config: &ureq::config::Config,
     (prefix, secret): (&str, &str),
     cancel: &CancelToken,
-) -> (ureq::Agent, Zeroizing<String>) {
-    let agent = agent(config);
+) -> (ureq::Agent, Arc<AtomicBool>, Zeroizing<String>) {
+    let connected = Arc::new(AtomicBool::new(false));
+    let connector = Placing {
+        inner: DefaultConnector::default(),
+        connected: Arc::clone(&connected),
+    };
+    let agent = ureq::Agent::with_parts(config.clone(), connector, OnCaller::default());
     let stop = agent.clone();
     cancel.on_cancel(Box::new(move || stop.shutdown()));
     let mut value = Zeroizing::new(String::with_capacity(prefix.len() + secret.len()));
     value.push_str(prefix);
     value.push_str(secret);
-    (agent, value)
+    (agent, connected, value)
 }
 
 /// Sends `req` as a `POST` with `secret` on a fresh agent of `config` that `cancel` shuts down.
@@ -117,8 +159,18 @@ pub(super) fn send(
     secret: &str,
     cancel: &CancelToken,
 ) -> Result<Answer, Failure> {
+    post(config, req, secret, cancel).map_err(|b| b.failure)
+}
+
+/// [`send`] that tells whether a request without an answer left the gateway.
+pub(super) fn post(
+    config: &ureq::config::Config,
+    req: Request<'_>,
+    secret: &str,
+    cancel: &CancelToken,
+) -> Result<Answer, Broke> {
     let (name, prefix) = req.secret_header;
-    let (agent, value) = armed(config, (prefix, secret), cancel);
+    let (agent, connected, value) = armed(config, (prefix, secret), cancel);
     let mut call = agent.post(req.url);
     for (header, v) in &req.headers {
         call = call.header(*header, *v);
@@ -126,33 +178,37 @@ pub(super) fn send(
     let sent = call.header(name, value.as_str()).send(&req.body[..]);
     drop(value);
     drop(req.body);
-    answer(sent, cancel)
+    answer(sent, &connected, cancel)
 }
 
-/// [`send`] of a `GET` of `req`, whose body is not sent.
+/// [`post`] of a `GET` of `req`, whose body is not sent.
 pub(super) fn get(
     config: &ureq::config::Config,
     req: &Request<'_>,
     secret: &str,
     cancel: &CancelToken,
-) -> Result<Answer, Failure> {
+) -> Result<Answer, Broke> {
     let (name, prefix) = req.secret_header;
-    let (agent, value) = armed(config, (prefix, secret), cancel);
+    let (agent, connected, value) = armed(config, (prefix, secret), cancel);
     let mut call = agent.get(req.url);
     for (header, v) in &req.headers {
         call = call.header(*header, *v);
     }
     let sent = call.header(name, value.as_str()).call();
     drop(value);
-    answer(sent, cancel)
+    answer(sent, &connected, cancel)
 }
 
-/// The answer of a sent request, or the failure that kept it.
+/// The answer of a sent request, or the failure that kept it and whether a connection was made.
 fn answer(
     sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    connected: &AtomicBool,
     cancel: &CancelToken,
-) -> Result<Answer, Failure> {
-    let response = sent.map_err(|e| broken(cancel, "vendor request failed", &e))?;
+) -> Result<Answer, Broke> {
+    let response = sent.map_err(|e| Broke {
+        failure: broken(cancel, "vendor request failed", &e),
+        unsent: !connected.load(Ordering::Relaxed),
+    })?;
     let headers = response
         .headers()
         .iter()

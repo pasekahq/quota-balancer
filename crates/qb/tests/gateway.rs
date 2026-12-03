@@ -11927,6 +11927,124 @@ fn a_repeat_while_the_create_is_in_flight_is_told_it_runs() {
 }
 
 #[test]
+fn a_create_answered_with_a_gateway_timeout_keeps_its_key_refused() {
+    let b = batch_rig(&key_files(), two_keys, "", own_uid(), &[]);
+    for (status, key) in [(504, "key-504"), (524, "key-524")] {
+        b.vendor
+            .answer(vendor_error(status, "api_error", "Gateway timeout"));
+        let body = batch_body(key, &["item-1"]);
+        let (code, class, message) = batch_refusal(submit_batch(&b.gw, &body));
+        assert_eq!((code, class), (502, ErrorClass::Unavailable), "{status}");
+        assert!(message.contains("stays refused"), "{message}");
+        let (code, class, message) = batch_refusal(submit_batch(&b.gw, &body));
+        assert_eq!((code, class), (409, ErrorClass::BadRequest), "{status}");
+        assert!(message.contains("is unknown"), "{message}");
+    }
+    let creates: Vec<String> = batch_calls(&b.vendor).into_iter().map(|c| c.1).collect();
+    assert_eq!(
+        creates,
+        ["/v1/messages/batches", "/v1/messages/batches"],
+        "one create per key"
+    );
+    let ids: Vec<Value> = batch_records(&b.dir)
+        .iter()
+        .map(|r| r["batch_id"].clone())
+        .collect();
+    assert_eq!(ids, [Value::Null, Value::Null], "both stay pending");
+    assert_eq!(state(&b.qbd).leases, []);
+}
+
+#[test]
+fn an_unusable_credential_on_submit_is_a_local_fault_that_marks_the_login() {
+    let files = [
+        ("login-1", api_key("test-token-1"), 0o644),
+        ("login-2", api_key("test-token-2"), 0o644),
+    ];
+    let b = batch_rig(&files, two_keys, "", own_uid(), &[]);
+    let body = batch_body("key-1", &["item-1"]);
+    let (status, class, message) = batch_refusal(submit_batch(&b.gw, &body));
+    assert_eq!((status, class), (500, ErrorClass::Unavailable), "{message}");
+    assert!(message.contains("cannot be used"), "{message}");
+    assert!(message.contains("too open"), "{message}");
+    assert_eq!(b.vendor.received().len(), 0, "nothing is sent");
+    assert_eq!(
+        batch_records(&b.dir),
+        Vec::<Value>::new(),
+        "the key is free"
+    );
+    let s = state(&b.qbd);
+    let (picked, other) = if message.contains("login `login-1`") {
+        ("login-1", "login-2")
+    } else {
+        ("login-2", "login-1")
+    };
+    assert_eq!(status_of(&s, picked), LoginStatus::AuthDead);
+    assert_eq!(status_of(&s, other), LoginStatus::Unknown);
+    assert_eq!(s.leases, Vec::new());
+}
+
+#[test]
+fn a_store_that_cannot_be_written_before_the_create_is_a_local_fault() {
+    let b = batch_rig(&key_files(), two_keys, "", own_uid(), &[]);
+    std::fs::set_permissions(&b.dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::write(b.dir.join("probe"), "").is_ok() {
+        // Running as root: directory modes do not bind, nothing to check.
+        std::fs::set_permissions(&b.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let body = batch_body("key-1", &["item-1"]);
+    let refused = batch_refusal(submit_batch(&b.gw, &body));
+    std::fs::set_permissions(&b.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (status, class, message) = refused;
+    assert_eq!((status, class), (500, ErrorClass::Unavailable), "{message}");
+    assert!(
+        message.contains("cannot write the batch store"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&batch_file(&b.dir).display().to_string()),
+        "{message}"
+    );
+    assert_eq!(b.vendor.received().len(), 0, "nothing is sent");
+    let s = state(&b.qbd);
+    for login in ["login-1", "login-2"] {
+        assert_eq!(status_of(&s, login), LoginStatus::Unknown, "{login}");
+    }
+    assert_eq!(s.leases, Vec::new());
+    b.vendor.answer(message_batch("msgbatch_01", false));
+    let created = batch_status(submit_batch(&b.gw, &body));
+    assert_eq!(created.batch_id, "msgbatch_01", "the key was never taken");
+}
+
+#[test]
+fn a_create_refused_at_the_connect_is_unsent_and_frees_its_key() {
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let login = format!("{ANTHROPIC_KEY}\nbase_url = \"http://127.0.0.1:{closed}\"");
+    let b = batch_rig(
+        &key_files(),
+        |_| [login.clone(), login.clone()],
+        "",
+        own_uid(),
+        &[],
+    );
+    let body = batch_body("key-1", &["item-1"]);
+    for attempt in ["first", "repeat"] {
+        let (status, class, message) = batch_refusal(submit_batch(&b.gw, &body));
+        assert_eq!((status, class), (502, ErrorClass::Unavailable), "{attempt}");
+        assert!(
+            message.starts_with("the batch create was not sent"),
+            "{attempt}: {message}"
+        );
+        assert_eq!(batch_records(&b.dir), Vec::<Value>::new(), "{attempt}");
+    }
+    assert_eq!(state(&b.qbd).leases, []);
+}
+
+#[test]
 fn a_restarted_gateway_reads_the_batches_of_its_store() {
     let extra = format!("\n[[clients]]\nname = \"client-a\"\nuid = {}\n", own_uid());
     let b = batch_rig(&key_files(), two_keys, &extra, own_uid() + 1, &[]);

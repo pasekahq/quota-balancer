@@ -5,7 +5,10 @@
 //! settlement: the first complete results read prices the succeeded requests, adds their cost to
 //! a capped login's spend once and appends one usage line per request. On a capped login a submit
 //! reserves an upper bound of the batch's cost, which counts toward the cap until the batch
-//! settles; a lost create's counts for a day or until a spend reset releases it. The store is one JSON file replaced by rename (mode 0600) on each change.
+//! settles; a lost create's counts for a day or until a spend reset releases it. The store is
+//! one JSON file replaced by rename (mode 0600) on each change; it keeps a record, and with it
+//! its idempotency key, for [`SETTLED_KEEP_S`] after its settlement or [`UNSETTLED_KEEP_S`] after
+//! its submit.
 
 use std::io::{self, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -25,10 +28,11 @@ use serde::{Deserialize, Serialize};
 use super::anthropic::{self, DEFAULT_BASE_URL};
 use super::config::{Api, CredentialKind, GatewayConfig, GatewayLogin, Price, Route};
 use super::core::{Gateway, redact, refusal, unpickable};
+use super::creds::{self, CredError};
 use super::front::RESULTS_CHUNK;
+use super::spend;
 use super::upstream::{CancelToken, Failure};
 use super::vendor::{self, Request};
-use super::{creds, spend};
 use crate::rewrite::write_atomic;
 use crate::server::unix_now;
 use crate::{log, sha256};
@@ -39,6 +43,13 @@ const BATCHES_PATH: &str = "/v1/messages/batches";
 /// Seconds a lost create's reserve counts: the vendor's batch lifetime, after which a batch the
 /// create may have made has ended, and without a `batch_id` the gateway can never settle it.
 const LOST_RESERVE_S: u64 = 86_400;
+
+/// Seconds a settled record stays in the store after its settlement.
+const SETTLED_KEEP_S: u64 = 30 * 86_400;
+
+/// Seconds an unsettled record stays in the store after its submit: past the vendor's results
+/// lifetime, after which it can no longer be settled.
+const UNSETTLED_KEEP_S: u64 = 60 * 86_400;
 
 /// A refusal or failure: the answer's status and its body.
 pub(super) type Refused = (u16, GatewayError);
@@ -75,6 +86,16 @@ struct Record {
     /// Present once a complete results read settled the batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settled: Option<Settlement>,
+}
+
+impl Record {
+    /// Whether the record is within the store's retention at `now`.
+    fn kept(&self, now: u64) -> bool {
+        match self.settled {
+            Some(s) => now.saturating_sub(s.at) <= SETTLED_KEEP_S,
+            None => now.saturating_sub(self.created_at) <= UNSETTLED_KEEP_S,
+        }
+    }
 }
 
 /// How a batch was settled.
@@ -176,12 +197,13 @@ struct Settling<'s> {
 }
 
 impl Store {
-    /// The store in `file`; a missing file holds no batch.
+    /// The store in `file` without the records past the retention at `now`; a missing file
+    /// holds no batch.
     ///
     /// # Errors
     /// The file cannot be read or is not a batch store.
-    pub(super) fn open(file: &Path) -> Result<Self, String> {
-        let records = match std::fs::read(file) {
+    pub(super) fn open(file: &Path, now: u64) -> Result<Self, String> {
+        let mut records = match std::fs::read(file) {
             Ok(bytes) => {
                 serde_json::from_slice::<Stored>(&bytes)
                     .map_err(|e| format!("{}: not a batch store: {e}", file.display()))?
@@ -190,6 +212,7 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("{}: {e}", file.display())),
         };
+        records.retain(|r| r.kept(now));
         Ok(Self {
             file: file.to_owned(),
             state: Mutex::new(State {
@@ -204,10 +227,12 @@ impl Store {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Writes `records` to the file.
-    fn save(&self, records: &[Record]) -> Result<(), String> {
+    /// Drops the records past the retention at `now` from `records` and writes the rest to the
+    /// file.
+    fn save(&self, records: &mut Vec<Record>, now: u64) -> Result<(), String> {
+        records.retain(|r| r.kept(now));
         let stored = Stored {
-            batches: records.to_vec(),
+            batches: records.clone(),
         };
         let bytes = serde_json::to_vec(&stored).map_err(|e| e.to_string())?;
         write_atomic(&self.file, &bytes).map_err(|e| format!("{}: {e}", self.file.display()))
@@ -244,11 +269,11 @@ impl Store {
         logins
     }
 
-    /// Drops the reserves of the lost creates of `login` and writes the file.
+    /// Drops the reserves of the lost creates of `login` and writes the file at `now`.
     ///
     /// # Errors
     /// The file could not be written; the reserves stay dropped in memory.
-    pub(super) fn release_lost(&self, login: &str) -> Result<(), String> {
+    pub(super) fn release_lost(&self, login: &str, now: u64) -> Result<(), String> {
         let mut state = self.state();
         let lost: Vec<usize> = (0..state.records.len())
             .filter(|&i| {
@@ -262,7 +287,7 @@ impl Store {
         for i in lost {
             state.records[i].reserve_usd = None;
         }
-        self.save(&state.records)
+        self.save(&mut state.records, now)
     }
 
     /// The record of the unsettled batch `batch_id` and the hold on its settlement; `None` when
@@ -340,32 +365,34 @@ impl Claim<'_> {
         if !afford(state.reserved(&record.login, record.created_at)) {
             return Ok(false);
         }
+        let now = record.created_at;
         state.records.push(record);
-        let saved = self.store.save(&state.records);
+        let saved = self.store.save(&mut state.records, now);
         if saved.is_err() {
-            state.records.pop();
+            state.records.retain(|r| !self.ours(r));
         }
         saved.map(|()| true)
     }
 
-    /// Binds the pending record to the vendor's `batch_id`.
+    /// Binds the pending record to the vendor's `batch_id` and writes the file at `now`.
     ///
     /// # Errors
     /// The file could not be written; the bound record stays in memory, so a repeat answers it
     /// until a restart.
-    fn bind(&self, batch_id: &str) -> Result<(), String> {
+    fn bind(&self, batch_id: &str, now: u64) -> Result<(), String> {
         let mut state = self.store.state();
         for r in state.records.iter_mut().filter(|r| self.ours(r)) {
             r.batch_id = Some(batch_id.to_owned());
         }
-        self.store.save(&state.records)
+        self.store.save(&mut state.records, now)
     }
 
-    /// Removes the pending record of a create the vendor refused, so the key may be used again.
-    fn forget(&self) {
+    /// Removes the pending record of a create that never reached the vendor or that it refused,
+    /// so the key may be used again, and writes the file at `now`.
+    fn forget(&self, now: u64) {
         let mut state = self.store.state();
         state.records.retain(|r| !self.ours(r));
-        if let Err(e) = self.store.save(&state.records) {
+        if let Err(e) = self.store.save(&mut state.records, now) {
             log::error(&format!("gateway: batch store: {e}"));
         }
     }
@@ -391,9 +418,11 @@ impl Settling<'_> {
             return Err(format!("no batch `{}` in the store", self.batch_id));
         };
         state.records[i].settled = Some(settlement);
-        let saved = self.store.save(&state.records);
+        let saved = self.store.save(&mut state.records, settlement.at);
         if saved.is_err() {
-            state.records[i].settled = None;
+            if let Some(i) = state.position(&self.batch_id) {
+                state.records[i].settled = None;
+            }
         }
         saved
     }
@@ -479,9 +508,15 @@ fn batch_logins(config: &GatewayConfig, route: &Route) -> Vec<String> {
 enum Fault {
     /// The vendor refused it.
     Failed(Failure),
-    /// It never went out: the credential could not be read.
+    /// An intermediary's gateway timeout, 504 or 524, which may hide a request the vendor ran.
+    TimedOut(Failure),
+    /// The login's credential could not be loaded, so nothing was sent.
+    Credential(CredError),
+    /// It never reached the vendor: it failed in the host name lookup, the connect or the TLS
+    /// handshake.
     Unsent(String),
-    /// No answer that tells the outcome: the request failed or the body is not the one asked.
+    /// No answer that tells the outcome: the request failed after it left the gateway, or the
+    /// body is not the one asked.
     Lost(String),
 }
 
@@ -498,7 +533,7 @@ fn request(
 ) -> Result<vendor::Answer, Fault> {
     let credential = gateway
         .credential(login, unix_now())
-        .map_err(Fault::Unsent)?;
+        .map_err(Fault::Credential)?;
     let base = login.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
     let url = format!("{base}{path}");
     let headers = AuthMode::ApiKey.headers();
@@ -517,18 +552,29 @@ fn request(
     let config = vendor::attempt_config();
     let cancel = CancelToken::new();
     let sent = if post {
-        vendor::send(&config, request, credential.secret(), &cancel)
+        vendor::post(&config, request, credential.secret(), &cancel)
     } else {
         vendor::get(&config, &request, credential.secret(), &cancel)
     };
-    let lost = |f: Failure| Fault::Lost(redact(f, &credential).message);
-    let mut answer = sent.map_err(lost)?;
+    let mut answer = sent.map_err(|b| {
+        let message = redact(b.failure, &credential).message;
+        if b.unsent {
+            Fault::Unsent(message)
+        } else {
+            Fault::Lost(message)
+        }
+    })?;
     if answer.status == 200 {
         return Ok(answer);
     }
+    let lost = |f: Failure| Fault::Lost(redact(f, &credential).message);
     let body = answer.short_body(&cancel).map_err(lost)?;
     let f = limits::classify_response(answer.status, &answer.headers(), &body);
-    Err(Fault::Failed(redact(anthropic::failure(f), &credential)))
+    let f = redact(anthropic::failure(f), &credential);
+    if matches!(answer.status, 504 | 524) {
+        return Err(Fault::TimedOut(f));
+    }
+    Err(Fault::Failed(f))
 }
 
 /// [`request`] whose 200 answer is a batch object.
@@ -757,7 +803,7 @@ fn created(
         Err(Fault::Failed(f)) => {
             let (outcome, e) = refusal(&f);
             gateway.report_attempt(lease, login, outcome, f.windows, fp);
-            claim.forget();
+            claim.forget(gateway.now());
             publish_spend(gateway, &gateway.config(), login);
             log::warn(&format!(
                 "gateway: batch `{key}` of {} on {login}: {}: {}",
@@ -767,30 +813,31 @@ fn created(
             ));
             return Err((e.class.http_status(), e));
         }
+        Err(Fault::Credential(e)) => {
+            let answer = unloaded(gateway, Some(lease), login, fp, &e);
+            claim.forget(gateway.now());
+            publish_spend(gateway, &gateway.config(), login);
+            return Err(answer);
+        }
         Err(Fault::Unsent(message)) => {
             gateway.report(lease, Outcome::Error, Vec::new());
-            claim.forget();
+            claim.forget(gateway.now());
             publish_spend(gateway, &gateway.config(), login);
             log::warn(&format!(
                 "gateway: batch `{key}` of {} on {login}: not sent: {message}",
                 record.client
             ));
+            let message = format!("the batch create was not sent ({message})");
             return Err(refused(502, ErrorClass::Unavailable, message));
         }
+        Err(Fault::TimedOut(Failure {
+            message, windows, ..
+        })) => return Err(lost(gateway, lease, record, &message, windows)),
         Err(Fault::Lost(message)) => {
-            gateway.report(lease, Outcome::Error, Vec::new());
-            log::warn(&format!(
-                "gateway: batch `{key}` of {} on {login}: outcome unknown: {message}",
-                record.client
-            ));
-            let message = format!(
-                "the outcome of the batch create is unknown ({message}); idempotency_key `{key}` \
-                 stays refused"
-            );
-            return Err(refused(502, ErrorClass::Unavailable, message));
+            return Err(lost(gateway, lease, record, &message, Vec::new()));
         }
     };
-    if let Err(e) = claim.bind(&batch.id) {
+    if let Err(e) = claim.bind(&batch.id, gateway.now()) {
         log::error(&format!("gateway: batch store: {e}"));
         let message = format!(
             "batch `{}` was created but the batch store could not be written: {e}",
@@ -803,6 +850,51 @@ fn created(
         batch.id, record.client
     ));
     status(record, batch).map_err(|e| refused(502, ErrorClass::Unavailable, e))
+}
+
+/// Reports `error` and `windows` for the lease `lease` of the create of `record`, whose outcome
+/// `message` leaves unknown; its pending record stays, so its key stays refused.
+fn lost(
+    gateway: &Gateway,
+    lease: &str,
+    record: &Record,
+    message: &str,
+    windows: Vec<WindowReport>,
+) -> Refused {
+    gateway.report(lease, Outcome::Error, windows);
+    let (key, login) = (&record.idempotency_key, &record.login);
+    log::warn(&format!(
+        "gateway: batch `{key}` of {} on {login}: outcome unknown: {message}",
+        record.client
+    ));
+    let message = format!(
+        "the outcome of the batch create is unknown ({message}); idempotency_key `{key}` stays \
+         refused"
+    );
+    refused(502, ErrorClass::Unavailable, message)
+}
+
+/// Reports to qbd, as a turn does, that the credential of `login`, whose file has the
+/// fingerprint `fp`, could not be loaded as `e` says, on `lease` when the call holds one; the
+/// answer is 500 `unavailable`, retryable when the failure may pass by itself.
+fn unloaded(
+    gateway: &Gateway,
+    lease: Option<&str>,
+    login: &str,
+    fp: &str,
+    e: &CredError,
+) -> Refused {
+    if e.unusable {
+        gateway.report_unusable(lease, login, fp);
+    } else if let Some(lease) = lease {
+        gateway.report(lease, Outcome::Error, Vec::new());
+    }
+    log::warn(&format!("gateway: batch call on {login}: {e}"));
+    let message = format!("the credential of login `{login}` cannot be used: {e}");
+    (
+        500,
+        GatewayError::new(ErrorClass::Unavailable, !e.unusable, message),
+    )
 }
 
 /// The record of the batch `batch_id` that `client`, the gateway's own uid when `own`, may use.
@@ -868,7 +960,8 @@ pub(super) fn results<'g>(
     // Held from before the vendor request to the settlement, so a concurrent read settles
     // nothing.
     let unsettled = store.settling(batch_id);
-    let answer = request(gateway, entry, &path, None).map_err(fault_refused)?;
+    let answer =
+        request(gateway, entry, &path, None).map_err(|f| fault_refused(gateway, entry, f))?;
     Ok(Results {
         gateway,
         batch_id: batch_id.to_owned(),
@@ -1130,7 +1223,8 @@ pub(super) fn cancel(
     let config = gateway.config();
     let entry = batch_login(&config, &record)?;
     let path = format!("{BATCHES_PATH}/{batch_id}/cancel");
-    let status = answered(&record, call(gateway, entry, &path, Some(Vec::new())))?;
+    let sent = call(gateway, entry, &path, Some(Vec::new()));
+    let status = answered(gateway, (entry, &record), sent)?;
     log::info(&format!(
         "gateway: batch {batch_id} of {client} cancel asked on {}",
         record.login
@@ -1146,10 +1240,8 @@ pub(super) fn cancel(
 fn read(gateway: &Gateway, record: &Record, batch_id: &str) -> Result<BatchStatus, Refused> {
     let config = gateway.config();
     let entry = batch_login(&config, record)?;
-    answered(
-        record,
-        call(gateway, entry, &format!("{BATCHES_PATH}/{batch_id}"), None),
-    )
+    let sent = call(gateway, entry, &format!("{BATCHES_PATH}/{batch_id}"), None);
+    answered(gateway, (entry, record), sent)
 }
 
 /// The login of `config` that created the batch of `record`.
@@ -1169,21 +1261,30 @@ fn batch_login<'c>(
     })
 }
 
-/// The status of `record`'s batch from the vendor's answer `sent`.
+/// The status of `record`'s batch from the vendor's answer `sent` through `entry`.
 ///
 /// # Errors
-/// The vendor's refusal, 502 no answer or one without a batch.
-fn answered(record: &Record, sent: Sent) -> Result<BatchStatus, Refused> {
-    let (batch, _) = sent.map_err(fault_refused)?;
+/// As [`fault_refused`]; 502 an answer without a batch.
+fn answered(
+    gateway: &Gateway,
+    (entry, record): (&GatewayLogin, &Record),
+    sent: Sent,
+) -> Result<BatchStatus, Refused> {
+    let (batch, _) = sent.map_err(|f| fault_refused(gateway, entry, f))?;
     status(record, batch).map_err(|e| refused(502, ErrorClass::Unavailable, e))
 }
 
-/// The answer of a vendor request that ended in `fault`.
-fn fault_refused(fault: Fault) -> Refused {
+/// The answer of a vendor request through `entry` without a lease that ended in `fault`: the
+/// vendor's refusal, 500 a credential that could not be loaded, 502 no answer.
+fn fault_refused(gateway: &Gateway, entry: &GatewayLogin, fault: Fault) -> Refused {
     match fault {
-        Fault::Failed(f) => {
+        Fault::Failed(f) | Fault::TimedOut(f) => {
             let e = refusal(&f).1;
             (e.class.http_status(), e)
+        }
+        Fault::Credential(e) => {
+            let fp = creds::fingerprint(&entry.credentials);
+            unloaded(gateway, None, &entry.name, &fp, &e)
         }
         Fault::Unsent(message) | Fault::Lost(message) => {
             refused(502, ErrorClass::Unavailable, message)
@@ -1199,7 +1300,7 @@ mod tests {
     fn a_store_keeps_its_records_across_opens() {
         let dir = crate::testdir::new("batches");
         let file = dir.join("batches.json");
-        let store = Store::open(&file).unwrap();
+        let store = Store::open(&file, 1_800_000_000).unwrap();
         let Ok(Found::Claimed(claim)) = store.claim("client-a", "key-1", "aa") else {
             panic!("a fresh key is claimed");
         };
@@ -1216,13 +1317,13 @@ mod tests {
             settled: None,
         };
         assert_eq!(claim.pending(record.clone(), |_| true), Ok(true));
-        claim.bind("msgbatch_1").unwrap();
+        claim.bind("msgbatch_1", 1_800_000_000).unwrap();
         drop(claim);
         let mode = std::os::unix::fs::PermissionsExt::mode(
             &std::fs::metadata(&file).unwrap().permissions(),
         );
         assert_eq!(mode & 0o777, 0o600);
-        let again = Store::open(&file).unwrap();
+        let again = Store::open(&file, 1_800_000_000).unwrap();
         let bound = Record {
             batch_id: Some("msgbatch_1".into()),
             ..record
@@ -1237,7 +1338,7 @@ mod tests {
             Ok(Found::Claimed(_))
         ));
         std::fs::write(&file, "{}").unwrap();
-        let e = Store::open(&file).err().unwrap();
+        let e = Store::open(&file, 1_800_000_000).err().unwrap();
         assert!(e.contains("not a batch store"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1245,8 +1346,8 @@ mod tests {
     #[test]
     fn a_lost_create_reserves_for_a_day_or_until_a_release_and_a_running_one_until_it_ends() {
         let dir = crate::testdir::new("batches-lost");
-        let store = Store::open(&dir.join("batches.json")).unwrap();
         let at = 1_800_000_000;
+        let store = Store::open(&dir.join("batches.json"), at).unwrap();
         let record = |key: &str, usd: f64| Record {
             batch_id: None,
             client: "client-a".into(),
@@ -1264,7 +1365,7 @@ mod tests {
         };
         assert_eq!(lost.pending(record("key-1", 2.5), |_| true), Ok(true));
         assert_eq!(store.reserved("login-1", at + LOST_RESERVE_S + 1), 2.5);
-        store.release_lost("login-1").unwrap();
+        store.release_lost("login-1", at).unwrap();
         assert_eq!(
             store.reserved("login-1", at),
             2.5,
@@ -1278,7 +1379,7 @@ mod tests {
             panic!("a fresh key is claimed");
         };
         assert_eq!(created.pending(record("key-2", 1.0), |_| true), Ok(true));
-        created.bind("msgbatch_1").unwrap();
+        created.bind("msgbatch_1", at).unwrap();
         drop(created);
         assert_eq!(store.reserved("login-1", at + LOST_RESERVE_S), 3.5);
         assert_eq!(
@@ -1286,9 +1387,9 @@ mod tests {
             1.0,
             "a created batch reserves until it settles"
         );
-        store.release_lost("login-1").unwrap();
+        store.release_lost("login-1", at).unwrap();
         assert_eq!(store.reserved("login-1", at), 1.0);
-        let again = Store::open(&dir.join("batches.json")).unwrap();
+        let again = Store::open(&dir.join("batches.json"), at).unwrap();
         assert_eq!(again.reserved("login-1", at), 1.0, "the release is stored");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1296,8 +1397,8 @@ mod tests {
     #[test]
     fn the_expiry_of_a_lost_create_is_the_first_second_its_reserve_stops_counting() {
         let dir = crate::testdir::new("batches-expiry");
-        let store = Store::open(&dir.join("batches.json")).unwrap();
         let at = 1_800_000_000;
+        let store = Store::open(&dir.join("batches.json"), at).unwrap();
         let Ok(Found::Claimed(claim)) = store.claim("client-a", "key-1", "aa") else {
             panic!("a fresh key is claimed");
         };
@@ -1322,6 +1423,94 @@ mod tests {
         assert_eq!(store.expired(at, end), ["login-1"]);
         assert_eq!(store.next_expiry(end), None);
         assert_eq!(store.expired(end, u64::MAX), Vec::<String>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn records_past_the_retention_go_on_open_and_on_save_and_free_their_keys() {
+        const DAY: u64 = 86_400;
+        let dir = crate::testdir::new("batches-retention");
+        let file = dir.join("batches.json");
+        let now = 1_800_000_000;
+        let record =
+            |key: &str, batch_id: Option<&str>, created_at: u64, settled: Option<u64>| Record {
+                batch_id: batch_id.map(str::to_owned),
+                client: "client-a".into(),
+                route: "batch".into(),
+                login: "login-1".into(),
+                model: "model-large".into(),
+                idempotency_key: key.into(),
+                body_sha256: "aa".into(),
+                created_at,
+                reserve_usd: None,
+                settled: settled.map(|at| Settlement { at, usd: Some(1.0) }),
+            };
+        let stored = Stored {
+            batches: vec![
+                record(
+                    "settled-old",
+                    Some("b1"),
+                    now - 40 * DAY,
+                    Some(now - 30 * DAY - 1),
+                ),
+                record(
+                    "settled-new",
+                    Some("b2"),
+                    now - 70 * DAY,
+                    Some(now - 29 * DAY),
+                ),
+                record("open-old", Some("b3"), now - 60 * DAY - 1, None),
+                record("lost-old", None, now - 60 * DAY - 1, None),
+                record("lost-new", None, now - 59 * DAY, None),
+                record("open-new", Some("b5"), now - DAY, None),
+            ],
+        };
+        std::fs::write(&file, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+        let store = Store::open(&file, now).unwrap();
+        assert_eq!(store.find("b1"), None);
+        assert_eq!(store.find("b3"), None);
+        assert!(store.find("b2").is_some() && store.find("b5").is_some());
+        for pruned in ["settled-old", "open-old", "lost-old"] {
+            assert!(
+                matches!(store.claim("client-a", pruned, "bb"), Ok(Found::Claimed(_))),
+                "{pruned} is free for another body"
+            );
+        }
+        assert!(matches!(
+            store.claim("client-a", "settled-new", "aa"),
+            Ok(Found::Batch(id, _)) if id == "b2"
+        ));
+        let Err((409, e)) = store.claim("client-a", "settled-new", "bb") else {
+            panic!("a kept key refuses another body");
+        };
+        assert!(e.message.unwrap().contains("another body"));
+        let Err((409, e)) = store.claim("client-a", "lost-new", "aa") else {
+            panic!("a kept lost create refuses its key");
+        };
+        assert!(e.message.unwrap().contains("is unknown"));
+
+        let later = now + 2 * DAY;
+        let Ok(Found::Claimed(claim)) = store.claim("client-a", "fresh", "aa") else {
+            panic!("a fresh key is claimed");
+        };
+        assert_eq!(
+            claim.pending(record("fresh", None, later, None), |_| true),
+            Ok(true)
+        );
+        drop(claim);
+        let written: Stored = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let keys: Vec<&str> = written
+            .batches
+            .iter()
+            .map(|r| r.idempotency_key.as_str())
+            .collect();
+        assert_eq!(keys, ["open-new", "fresh"]);
+        assert_eq!(store.find("b2"), None);
+        assert!(matches!(
+            store.claim("client-a", "lost-new", "bb"),
+            Ok(Found::Claimed(_))
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -405,10 +405,10 @@ Types are in `crates/qb-proto/src/gateway.rs`, examples in
 | `POST /v1/model/spend/reset` | `SpendReset` | 200 `LoginSpend`, 400 a login without `spend_cap`, 403 a caller other than the gateway's own uid, 500 the spend file could not be written |
 | `GET /v1/model/audit` | — | 200 `AuditAnswer`, 400 a bad query, 403 a caller other than the gateway's own uid, 404 no `audit_file` |
 | `GET /v1/model/usage` | — | 200 `UsageAnswer`, 400 a bad query or more than 10 000 rows, 403 a caller other than the gateway's own uid, 404 no `[usage]` |
-| `POST /v1/model/batches` | `BatchSubmit` | 200 `BatchStatus`, 400 a body that does not validate, an unknown or chain route or one without an `api_key` Anthropic login, a capped login's model without a `[prices]` entry, 404 no `[batches]`, 409 a key used with another body, of unknown outcome or still running, 413 a body over `max_request_bytes`, 429 a reserve past the login's `spend_cap`, 500 the store could not be written, 502 the create was not sent or its outcome is unknown; a pick that does not run and the vendor's refusal answer their class |
-| `GET /v1/model/batches/{batch_id}` | — | 200 `BatchStatus`, 403 another caller's batch, 404 no `[batches]` or an unknown batch, 409 the batch's login is no longer an `api_key` Anthropic login of the config, 502 no answer with a batch; the vendor's refusal answers its class |
-| `GET /v1/model/batches/{batch_id}/results` | — | 200 chunked `application/x-ndjson`, the vendor's results lines as it sent them; 403, 404 and 502 as for the status, 409 a batch that has not ended or whose login is no longer an `api_key` Anthropic login of the config; the vendor's refusal answers its class |
-| `POST /v1/model/batches/{batch_id}/cancel` | empty | 200 `BatchStatus`, 400 a body; 403, 404, 409 and 502 as for the status; the vendor's refusal answers its class |
+| `POST /v1/model/batches` | `BatchSubmit` | 200 `BatchStatus`, 400 a body that does not validate, an unknown or chain route or one without an `api_key` Anthropic login, a capped login's model without a `[prices]` entry, 404 no `[batches]`, 409 a key used with another body, of unknown outcome or still running, 413 a body over `max_request_bytes`, 429 a reserve past the login's `spend_cap`, 500 the store could not be written or the login's credential cannot be used, 502 the create did not reach the vendor, or its outcome is unknown (no answer, or a 504 or 524); a pick that does not run and the vendor's refusal answer their class |
+| `GET /v1/model/batches/{batch_id}` | — | 200 `BatchStatus`, 403 another caller's batch, 404 no `[batches]` or an unknown batch, 409 the batch's login is no longer an `api_key` Anthropic login of the config, 500 the login's credential cannot be used, 502 no answer with a batch; the vendor's refusal answers its class |
+| `GET /v1/model/batches/{batch_id}/results` | — | 200 chunked `application/x-ndjson`, the vendor's results lines as it sent them; 403, 404, 500 and 502 as for the status, 409 a batch that has not ended or whose login is no longer an `api_key` Anthropic login of the config; the vendor's refusal answers its class |
+| `POST /v1/model/batches/{batch_id}/cancel` | empty | 200 `BatchStatus`, 400 a body; 403, 404, 409, 500 and 502 as for the status; the vendor's refusal answers its class |
 | `POST /v1/model/clients/{name}/rotate` | — | 200 `ClientRotateAnswer`, 403 a caller other than the gateway's own uid, 404 no such named client, 409 a client with `token_sha256`, 500 a file could not be written |
 | `GET /v1/model/config/routes` | — | 200 `ConfigRoutes` with an `ETag`, 403 a caller other than the gateway's own uid, 500 the config file cannot be read or does not validate |
 | `PUT /v1/model/config/routes` | `ConfigRoutesPut` with `If-Match` | 200 `ConfigRoutesWritten`, 400 a body or candidate file that does not validate, 403 a caller other than the gateway's own uid, 412 `If-Match` is not the file's hash, 428 no `If-Match`, 500 a file could not be read or written |
@@ -1212,7 +1212,10 @@ million. A model without a `[prices]` entry is 400 `bad_request` naming the miss
 ([`GET /v1/model/spend`](#get-v1modelspend-and-post-v1modelspendreset)) plus this reserve would
 pass the cap, the submit is 429 `quota_exhausted` with `resets_at` the month's end, nothing is
 stored or sent, and the lease is released with `error` and the login's `spend` window, as for a
-turn at its cap. The check and the write of the pending record are one step of the store, so
+turn at its cap. A pending record that cannot be written is 500 `unavailable` naming the batch
+store: nothing is sent, and the lease is released with `error`, the outcome a turn reports for a
+pick that never reached an adapter, which marks nothing in `qbd`. The check and the write of
+the pending record are one step of the store, so
 concurrent submits see each other's reserves. After the write the gateway reports the login's
 `spend` window to `qbd`; a refused or unsent create removes the record, its reserve with it, and
 reports the window again. One pick only: a login that cannot take the reserve is not replaced by
@@ -1229,11 +1232,18 @@ A batch the vendor created is bound to its id in the store before the 200 answer
 `processing_status` is `in_progress`, `canceling` or `ended`; `ended_at` comes once it ended. The
 times are the vendor's, in Unix seconds. A vendor error answers the class it maps to as for a
 turn, `retry_after` and `resets_at` included, with the status of that class; the pending record
-goes and the key may be used again. A create that never went out, as when the login's
-credential cannot be read, is 502 `unavailable` and frees the key too. A create without an answer
-that tells its outcome (the connection failed, or a 200 without a batch) is 502 `unavailable` and
-keeps the pending record, so the key stays refused rather than create a second paid batch. Such a
-record, with no batch id and no running submit, is a lost create: the gateway can never settle
+goes and the key may be used again. A login whose credential file cannot be read or is unusable
+gets the reports a turn sends for an unusable credential file
+([Attempts and rotation](#attempts-and-rotation)): `http_401` for the lease and one more for the
+login, so `qbd` skips it until a new credential is announced. The submit is 500 `unavailable`
+naming the login, nothing is sent, and the key is freed. A create whose request failed before
+any of its bytes left the gateway, in the host name lookup, the TCP connect or the TLS
+handshake, is 502 `unavailable`, reported `error`, and frees the key too. A create without an
+answer that tells its outcome is 502 `unavailable` and keeps the pending record, so the key
+stays refused rather than create a second paid batch: a request that failed after the connection
+was made, a 200 without a batch, or a 504 or 524, the gateway timeout of an intermediary that
+may hide a create the vendor made. Such a record, with no batch id and no running submit, is a
+lost create: the gateway can never settle
 it, so on a capped login its reserve counts toward the cap only until 24 hours, the vendor's
 batch lifetime, are past its submit, or until a spend reset of the login
 ([`POST /v1/model/spend/reset`](#get-v1modelspend-and-post-v1modelspendreset)) releases it. The
@@ -1251,7 +1261,9 @@ created it, without a pick and without a report, also when its route changed or 
 unknown id is 404 `bad_request`; another caller's batch is 403 `auth`, except for the gateway's
 own uid; a login no longer in the config, or no longer an `api_key` Anthropic login, is 409
 `unavailable` naming it. A vendor error answers its class with that class's status; no answer, or
-one without a batch, is 502 `unavailable`.
+one without a batch, is 502 `unavailable`. A credential that cannot be read or is unusable is
+500 `unavailable` naming the login, and `qbd` gets two `http_401` reports for the login, so it
+skips the login as after a turn's unusable credential file.
 
 `GET /v1/model/batches/{batch_id}/results` first reads the batch's status as above, with the same
 answers for an unknown id, another caller's batch or a gone login. A batch that has not ended is
@@ -1311,3 +1323,9 @@ the submit, on a capped login `reserve_usd`, the submit's reserve until a spend 
 lost create's, and, once settled, `settled`:
 the time of the settlement and the batch's `usd` (absent without a price); never a credential or prompt text. No answer, log line or store record holds the
 key.
+
+The store keeps a settled record for 30 days after its settlement and an unsettled one, with or
+without a batch id, for 60 days after its submit, past the vendor's results lifetime, when it can
+no longer be settled. Older records are dropped when the gateway opens the store and at each
+write of it. That retention is the idempotency window: until its record is dropped a key answers
+or refuses as above, and after it the key is free for a new batch.
