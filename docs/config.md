@@ -377,7 +377,9 @@ comments inside the items are lost. It keeps the old file as `<config>.bak-<unix
 0600, and writes the new one by a rename in the config file's directory, mode 0600: a config
 path that is a symlink becomes a regular 0600 file, and the symlink's target keeps the old
 bytes. `routes` given as an inline array, or an item whose `[[routes.chain]]` follows another
-table, cannot be edited this way.
+table, cannot be edited this way. `PATCH /v1/model/config/routes/{alias}` sets a pin's `effort` or a
+chain's steps in place and keeps the comments inside the items
+([api.md](api.md#patch-v1modelconfigroutesalias)).
 
 `qbd` needs a `[[clients]]` entry for the gateway (by bearer with `qbd_bearer_file`, or by uid
 when `qbd` runs without `PrivateUsers=`) whose `role` is one the routes name, with `admin = true` when the gateway's

@@ -19,9 +19,9 @@ pub mod gateway;
 pub use gateway::{
     ApiFamily, Attempt, AuditAction, AuditAnswer, AuditEntry, AuditResult, BatchCounts,
     BatchProcessing, BatchRequest, BatchStatus, BatchSubmit, Block, CacheMode, CancelAnswer,
-    CancelRequest, ClientRotateAnswer, ConfigRoute, ConfigRoutes, ConfigRoutesPut,
-    ConfigRoutesWritten, ConfigStep, Effort, Elsewhere, ErrorClass, GatewayError, LadderAnswer,
-    LadderCandidateState, LadderStepState, LoginKey, LoginKeyAnswer, LoginOauthCode,
+    CancelRequest, ClientRotateAnswer, ConfigRoute, ConfigRoutePatch, ConfigRoutes,
+    ConfigRoutesPut, ConfigRoutesWritten, ConfigStep, Effort, Elsewhere, ErrorClass, GatewayError,
+    LadderAnswer, LadderCandidateState, LadderStepState, LoginKey, LoginKeyAnswer, LoginOauthCode,
     LoginOauthSigned, LoginOauthStarted, LoginSpend, MediaType, Message, NativeApi, NativeTool,
     OauthPaste, Object, ReloadAnswer, Role, RouteInfo, RouteState, RouteStatus, RoutesAnswer,
     SpendAnswer, SpendReset, StopReason, StreamEvent, Thinking, Tool, ToolCall, TurnRequest,
@@ -87,7 +87,8 @@ pub mod paths {
     /// loopback client's `token_file`; only the gateway's own uid.
     pub const MODEL_CLIENTS: &str = "/v1/model/clients";
     /// Gateway, `GET` and `PUT`: the `[[routes]]` of the gateway's config file, read and
-    /// replaced; only the gateway's own uid.
+    /// replaced; `PATCH` of `{MODEL_CONFIG_ROUTES}/{alias}`: one route edited in place; only the
+    /// gateway's own uid.
     pub const MODEL_CONFIG_ROUTES: &str = "/v1/model/config/routes";
     /// Gateway, `POST` to `{MODEL_LOGINS}/{name}/key`: write a new key to an `api_key` login's
     /// credential file; to `{MODEL_LOGINS}/{name}/oauth/start` and `.../oauth/code`: sign an

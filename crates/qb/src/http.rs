@@ -16,7 +16,7 @@ const MAX_HEADERS: usize = 32;
 /// `MAX_HEAD + READ_CHUNK` never reallocates.
 pub const READ_CHUNK: usize = 2048;
 
-/// Request method. Only `GET`, `POST` and `PUT` are routed.
+/// Request method. Only `GET`, `POST`, `PUT` and `PATCH` are routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     /// `GET`
@@ -25,17 +25,31 @@ pub enum Method {
     Post,
     /// `PUT`
     Put,
+    /// `PATCH`
+    Patch,
     /// Anything else.
     Other,
 }
 
 impl Method {
+    /// The method of the request line's `name`.
+    fn of(name: Option<&str>) -> Self {
+        match name {
+            Some("GET") => Self::Get,
+            Some("POST") => Self::Post,
+            Some("PUT") => Self::Put,
+            Some("PATCH") => Self::Patch,
+            _ => Self::Other,
+        }
+    }
+
     /// The method's name in a log line.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
             Self::Put => "PUT",
+            Self::Patch => "PATCH",
             Self::Other => "other",
         }
     }
@@ -74,7 +88,7 @@ pub enum ReadError {
         /// Declared body bytes not read yet.
         unread: usize,
     },
-    /// `POST` or `PUT` without `Content-Length`.
+    /// `POST`, `PUT` or `PATCH` without `Content-Length`.
     LengthRequired,
     /// The head was refused by the caller's check; the body is not read.
     Refused {
@@ -128,12 +142,7 @@ pub fn read_request_limited<R: Read>(
         let mut req = httparse::Request::new(&mut headers);
         match req.parse(buf) {
             Ok(httparse::Status::Complete(head_len)) => {
-                let method = match req.method {
-                    Some("GET") => Method::Get,
-                    Some("POST") => Method::Post,
-                    Some("PUT") => Method::Put,
-                    _ => Method::Other,
-                };
+                let method = Method::of(req.method);
                 let raw_path = req.path.unwrap_or("/");
                 let (path, query) = match raw_path.split_once('?') {
                     Some((path, query)) => (path, Some(query)),
@@ -166,7 +175,9 @@ pub fn read_request_limited<R: Read>(
                         if_match = Some(v.trim());
                     }
                 }
-                if matches!(method, Method::Post | Method::Put) && content_length.is_none() {
+                if matches!(method, Method::Post | Method::Put | Method::Patch)
+                    && content_length.is_none()
+                {
                     return Err(ReadError::LengthRequired);
                 }
                 let want = content_length.unwrap_or(0);

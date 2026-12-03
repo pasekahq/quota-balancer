@@ -412,6 +412,7 @@ Types are in `crates/qb-proto/src/gateway.rs`, examples in
 | `POST /v1/model/clients/{name}/rotate` | — | 200 `ClientRotateAnswer`, 403 a caller other than the gateway's own uid, 404 no such named client, 409 a client with `token_sha256`, 500 a file could not be written |
 | `GET /v1/model/config/routes` | — | 200 `ConfigRoutes` with an `ETag`, 403 a caller other than the gateway's own uid, 500 the config file cannot be read or does not validate |
 | `PUT /v1/model/config/routes` | `ConfigRoutesPut` with `If-Match` | 200 `ConfigRoutesWritten`, 400 a body or candidate file that does not validate, 403 a caller other than the gateway's own uid, 412 `If-Match` is not the file's hash, 428 no `If-Match`, 500 a file could not be read or written |
+| `PATCH /v1/model/config/routes/{alias}` | `ConfigRoutePatch` with `If-Match` | 200 `ConfigRoutesWritten`, 400 a body or candidate file that does not validate or a field that does not fit the route's kind, 403 a caller other than the gateway's own uid, 404 no such route, 412 `If-Match` is not the file's hash, 428 no `If-Match`, 500 a file could not be read or written |
 | `POST /v1/model/logins/{name}/key` | `LoginKey` | 200 `LoginKeyAnswer`, 400 a body or key that does not validate, 403 a caller other than the gateway's own uid, 404 no such login, 409 a login that is not `api_key`, 413 a body over 8 KiB, 500 a file could not be read or written |
 | `POST /v1/model/logins/{name}/oauth/start` | — | 200 `LoginOauthStarted`, 400 a request with a body, 403 a caller other than the gateway's own uid, 404 no such login, 409 an `api_key` login, 500 the random source failed |
 | `POST /v1/model/logins/{name}/oauth/code` | `LoginOauthCode` | 200 `LoginOauthSigned`, 400 a body that does not validate or a paste without a code or with another state, 403 a caller other than the gateway's own uid, 404 no such login, 409 an `api_key` login, no live sign-in or a login changed since the start, 413 a body over 8 KiB, 502 the token endpoint refused the code or could not be asked, 500 a file could not be read or written |
@@ -817,7 +818,7 @@ appends one JSON line per admin action to that file, creating it with mode 0600,
 |---|---|
 | `at` | Unix time of the action |
 | `actor` | `uid:<n>` for a unix socket caller, `signal` for a SIGHUP reload |
-| `action` | `reload`, `spend_reset`, `client_rotate`, `config_routes` (a `PUT /v1/model/config/routes` with `routes`, or whose body does not parse), `config_spend_caps` (one with `spend_caps` only), `login_key` (a `POST /v1/model/logins/{name}/key`), `login_oauth_start` (a `POST /v1/model/logins/{name}/oauth/start`), `login_oauth_code` (a `POST /v1/model/logins/{name}/oauth/code`), `admin_roles` (a `PUT /v1/admin/roles`), `admin_reload` (a `POST /v1/admin/reload`) or `admin_logins_reset` (a `POST /v1/admin/logins/reset`) |
+| `action` | `reload`, `spend_reset`, `client_rotate`, `config_routes` (a `PUT /v1/model/config/routes` with `routes`, or whose body does not parse, or a `PATCH /v1/model/config/routes/{alias}`), `config_spend_caps` (one with `spend_caps` only), `login_key` (a `POST /v1/model/logins/{name}/key`), `login_oauth_start` (a `POST /v1/model/logins/{name}/oauth/start`), `login_oauth_code` (a `POST /v1/model/logins/{name}/oauth/code`), `admin_roles` (a `PUT /v1/admin/roles`), `admin_reload` (a `POST /v1/admin/reload`) or `admin_logins_reset` (a `POST /v1/admin/logins/reset`) |
 | `object` | the config file of a reload or a config edit, the login of a spend reset, a key replacement or a sign-in, the client of a rotation, `qbd_socket` of a request to `qbd`'s admin API; absent when a refused request named none |
 | `result` | `ok` when the action answered 200, else `refused` |
 | `reason` | with `refused`: the refusal's message, such as the reload's `<file>: <field>: <reason>` |
@@ -827,8 +828,8 @@ appends one JSON line per admin action to that file, creating it with mode 0600,
 | `key_sha256_prefix` | a key replacement that went through: the first 12 hex characters of the new key's SHA-256 |
 
 Every reload, by `POST /v1/model/reload` or SIGHUP, and every `POST /v1/model/spend/reset`,
-`POST /v1/model/clients/{name}/rotate` and `PUT /v1/model/config/routes` that reaches its handler
-is recorded, refusals included: another uid's 403, a missing or stale `If-Match`, a body that does
+`POST /v1/model/clients/{name}/rotate`, `PUT /v1/model/config/routes` and
+`PATCH /v1/model/config/routes/{alias}` that reaches its handler is recorded, refusals included: another uid's 403, a missing or stale `If-Match`, a body that does
 not parse, a config that does not validate, an unknown client. Every request to
 `/v1/model/logins/{name}/key`, `/v1/model/logins/{name}/oauth/start` and
 `/v1/model/logins/{name}/oauth/code` of a caller of the gateway is recorded, also one whose body
@@ -1049,6 +1050,42 @@ replaced the file is 500 `unavailable` with the message `<file> was replaced but
 candidate and the backup is kept, so a reload installs the candidate and the backup restores the
 old file. The gateway removes the new backup only when a failed write left the file unchanged,
 and no other backup.
+
+### `PATCH /v1/model/config/routes/{alias}`
+
+Changes one `[[routes]]` item of the config file in place, keeping every comment: the reasoning
+effort of a pin route or the steps of a chain route. Only the gateway's own uid may call it: any
+other caller gets 403 `auth` and an audit line; the loopback listener answers 404. Another
+method is 405 `bad_request`.
+
+The body is a `ConfigRoutePatch` with `effort`, `chain` or both, unknown fields refused, a body
+with neither 400 `bad_request`:
+
+```json
+{"chain": [{"vendor": "vendor-a", "model": "model-a"},
+           {"vendor": "vendor-c", "model": "model-c", "effort": "low"}]}
+```
+
+`effort` is the new effort of a pin route (`vendor` and `model`): the value of its `effort` key
+is replaced, or the line `effort = "<effort>"` is added after the line of the item's last value.
+`chain` is the new list of a chain route's steps, in order: each step the route has keeps its
+place and its `vendor`, `model` and `effort` values are replaced, added after its last value or,
+for an `effort` the step no longer has, removed; steps beyond the new last one are removed with
+their lines; new steps follow the last one in the chain's own form, inline tables or
+`[[routes.chain]]` tables. Only the text of a value that changes is rewritten, and text is
+added or removed only for added or removed keys and steps; a value equal to the file's changes
+no byte, and comments inside and between items, key order, blank lines and every other route stay
+byte for byte. A field that does not fit the route's kind is 400 `bad_request` naming it and
+the kind, for example `` `chain` does not fit route `fast`, a pin route ``; an alias the file
+has no item for is 404 `bad_request`; an empty `chain` is 400 `bad_request`. A route's kind,
+alias, role, difficulty, `logins`, `client_effort` and `expected_minutes`, and adding or removing
+a route, are edited with `PUT`.
+
+`If-Match`, the reload lock, the validation of the candidate file, the backup, the atomic write,
+the reload and the answer are those of `PUT`, with refusals of the candidate as
+``route `<alias>` refused: <file>: <field>: <reason>``. A file whose `routes` are an inline array, or
+with a table outside `routes` between an item and its `[[routes.chain]]`, is 400 `bad_request`.
+The audit records each request as `config_routes`.
 
 ### `qbd`'s admin API: `GET`/`PUT /v1/admin/roles`, `POST /v1/admin/reload` and `POST /v1/admin/logins/reset`
 

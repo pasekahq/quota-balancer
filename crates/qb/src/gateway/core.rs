@@ -13,13 +13,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use qb_proto::{
-    ApiFamily, Attempt, AuditAction, AuditEntry, Block, ClientRotateAnswer, ConfigRoutes,
-    ConfigRoutesPut, ConfigRoutesWritten, Decision, ErrorClass, GatewayError, LadderAnswer,
-    LadderCandidateState, LadderStepState, LoginKeyAnswer, LoginOauthSigned, LoginOauthStarted,
-    LoginSpend, LoginStatus, OauthPaste, Outcome, PickRequest, PickResponse, ReloadAnswer,
-    ReportRequest, RolesResponse, RouteInfo, RouteState, RouteStatus, RoutesAnswer, SpendAnswer,
-    StopReason, StreamEvent, TurnRequest, Usage, UsageLine, WindowReport, gateway::MAX_NAME,
-    gateway::MAX_USAGE_TOOLS, paths, validate_login_key,
+    ApiFamily, Attempt, AuditAction, AuditEntry, Block, ClientRotateAnswer, ConfigRoutePatch,
+    ConfigRoutes, ConfigRoutesPut, ConfigRoutesWritten, Decision, ErrorClass, GatewayError,
+    LadderAnswer, LadderCandidateState, LadderStepState, LoginKeyAnswer, LoginOauthSigned,
+    LoginOauthStarted, LoginSpend, LoginStatus, OauthPaste, Outcome, PickRequest, PickResponse,
+    ReloadAnswer, ReportRequest, RolesResponse, RouteInfo, RouteState, RouteStatus, RoutesAnswer,
+    SpendAnswer, StopReason, StreamEvent, TurnRequest, Usage, UsageLine, WindowReport,
+    gateway::MAX_NAME, gateway::MAX_USAGE_TOOLS, paths, validate_login_key,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -30,6 +30,7 @@ use super::batches::Store;
 use super::config::{
     Api, ClientEffort, ClientToken, CredentialKind, GatewayConfig, GatewayLogin, Route,
 };
+use super::config_edit::{self, Unpatched};
 use super::creds::{self, CredError, CredentialStore, Kind, Refresher, Written};
 use super::front::Caller;
 use super::signin::SignIn;
@@ -39,7 +40,7 @@ use super::upstream::{
     CancelToken, Credential, Failure, FailureKind, Finished, Flow, Picked, Upstream,
 };
 use super::vendor;
-use super::{audit, config_edit, secret_body, usage};
+use super::{audit, secret_body, usage};
 use crate::config::{BearerHash, Error};
 use crate::rewrite::{self, Unwritten, write_atomic};
 use crate::sandbox::{file_dir, gateway_files};
@@ -323,6 +324,11 @@ fn body_error(e: &serde_json::Error, field: &str) -> String {
             e.column()
         )
     }
+}
+
+/// A 400 `bad_request` refusal with `message`.
+fn invalid(message: String) -> Refusal {
+    Refusal::new(400, ErrorClass::BadRequest, message)
 }
 
 /// The audit action of a config edit of body `put`: `config_spend_caps` when it carries only
@@ -772,29 +778,100 @@ impl Gateway {
 
     /// Edits the config file as the [`qb_proto::ConfigRoutesPut`] `body` for `actor` asks, when
     /// `if_match` is the file's hash, and reloads it: its `[[routes]]` replaced, `spend_cap`s set
-    /// or removed. The candidate file must pass a reload's checks; the old file is kept as a
-    /// 0600 backup, the new one written atomically. A candidate equal to the file is neither
-    /// written nor reloaded and has no backup. Serialised with reloads and rotations; logs
-    /// one line and records one audit entry either way, `config_spend_caps` for a body of
-    /// `spend_caps` only and `config_routes` otherwise.
+    /// or removed. Audited as `config_spend_caps` for a body of `spend_caps` only and
+    /// `config_routes` otherwise; otherwise as [`Self::edit_config`].
     ///
     /// # Errors
-    /// 428 without `if_match`, 412 when it is not the file's hash, 400 for a body or candidate
-    /// that does not validate, 500 when a file cannot be read or written. The file, its backups
-    /// and the running config stay as they were, except that a failed write which replaced the
-    /// file keeps the backup.
+    /// As [`Self::edit_config`].
     pub fn put_config(
         &self,
         actor: &str,
         if_match: Option<&str>,
         body: &[u8],
     ) -> Result<ConfigRoutesWritten, Refusal> {
-        let _one = lock(&self.reloading);
         let put = serde_json::from_slice::<ConfigRoutesPut>(body).map_err(|e| e.to_string());
         let action = edit_action(put.as_ref().ok());
+        self.edit_config(actor, action, if_match, |file, text| {
+            let put = put.map_err(invalid)?;
+            let what = match (&put.routes, &put.spend_caps) {
+                (None, None) => return Err(invalid("give `routes`, `spend_caps` or both".into())),
+                (Some(_), _) => "routes",
+                (None, Some(_)) => "spend_caps",
+            };
+            let refused = |e: Error| invalid(format!("{what} refused: {e}"));
+            let mut candidate = text.to_owned();
+            if let Some(routes) = &put.routes {
+                let items = config_edit::render(routes);
+                candidate = config_edit::splice(file, &candidate, &items).map_err(refused)?;
+            }
+            if let Some(caps) = &put.spend_caps {
+                candidate = config_edit::set_spend_caps(file, &candidate, caps).map_err(refused)?;
+            }
+            Ok((candidate, what.to_owned()))
+        })
+    }
+
+    /// Edits the route `alias` of the config file in place as the
+    /// [`qb_proto::ConfigRoutePatch`] `body` for `actor` asks, when `if_match` is the file's hash,
+    /// and reloads it. Audited as `config_routes`; otherwise as [`Self::edit_config`].
+    ///
+    /// # Errors
+    /// As [`Self::edit_config`]; 404 an unknown alias, 400 a field that does not fit the route's
+    /// kind.
+    pub fn patch_route(
+        &self,
+        actor: &str,
+        alias: &str,
+        if_match: Option<&str>,
+        body: &[u8],
+    ) -> Result<ConfigRoutesWritten, Refusal> {
+        self.edit_config(actor, AuditAction::ConfigRoutes, if_match, |file, text| {
+            let patch = serde_json::from_slice::<ConfigRoutePatch>(body)
+                .map_err(|e| invalid(e.to_string()))?;
+            if patch.effort.is_none() && patch.chain.is_none() {
+                return Err(invalid("give `effort`, `chain` or both".into()));
+            }
+            let what = format!("route `{alias}`");
+            let candidate =
+                config_edit::patch_route(file, text, alias, &patch).map_err(|e| match e {
+                    Unpatched::NoRoute => Refusal::new(
+                        404,
+                        ErrorClass::BadRequest,
+                        format!("{} has no route `{alias}`", file.display()),
+                    ),
+                    Unpatched::Misfit { field, kind } => invalid(format!(
+                        "`{field}` does not fit route `{alias}`, a {} route",
+                        kind.as_str()
+                    )),
+                    Unpatched::Refused(e) => invalid(format!("{what} refused: {e}")),
+                })?;
+            Ok((candidate, what))
+        })
+    }
+
+    /// Writes the candidate `edit` makes of the config file's path and text for `actor`, when
+    /// `if_match` is the file's hash, and reloads it; `edit` also names what it changes for a
+    /// refusal of the candidate. The candidate file must pass a reload's checks; the old file is
+    /// kept as a 0600 backup, the new one written atomically. A candidate equal to the file is
+    /// neither written nor reloaded and has no backup. Serialised with reloads and rotations;
+    /// logs one line and records one audit entry of `action` either way.
+    ///
+    /// # Errors
+    /// 428 without `if_match`, 412 when it is not the file's hash, 400 for a body or candidate
+    /// that does not validate, `edit`'s refusal, 500 when a file cannot be read or written. The
+    /// file, its backups and the running config stay as they were, except that a failed write
+    /// which replaced the file keeps the backup.
+    fn edit_config(
+        &self,
+        actor: &str,
+        action: AuditAction,
+        if_match: Option<&str>,
+        edit: impl FnOnce(&Path, &str) -> Result<(String, String), Refusal>,
+    ) -> Result<ConfigRoutesWritten, Refusal> {
+        let _one = lock(&self.reloading);
         let object = Some(self.startup.file.display().to_string());
         let mut entry = audit::entry(actor, action, object);
-        match self.write_config(if_match, put, &mut entry) {
+        match self.write_config(if_match, edit, &mut entry) {
             Ok(written) => {
                 let file = self.startup.file.display();
                 log::info(&match &written.backup {
@@ -817,17 +894,16 @@ impl Gateway {
         }
     }
 
-    /// The steps of [`Self::put_config`] under `reloading` for the decoded body `put`, filling
-    /// the hashes and backup of `entry`.
+    /// The steps of [`Self::edit_config`] under `reloading`, filling the hashes and backup of
+    /// `entry`.
     fn write_config(
         &self,
         if_match: Option<&str>,
-        put: Result<ConfigRoutesPut, String>,
+        edit: impl FnOnce(&Path, &str) -> Result<(String, String), Refusal>,
         entry: &mut AuditEntry,
     ) -> Result<ConfigRoutesWritten, Refusal> {
         let file = &self.startup.file;
         let failed = |message: String| Refusal::new(500, ErrorClass::Unavailable, message);
-        let invalid = |message: String| Refusal::new(400, ErrorClass::BadRequest, message);
         let text = std::fs::read_to_string(file)
             .map_err(|e| failed(format!("cannot read {}: {e}", file.display())))?;
         let before = sha256::hex(sha256::digest(text.as_bytes()));
@@ -841,26 +917,10 @@ impl Gateway {
             let message = format!("`If-Match` is not the config file's sha256 {before}");
             return Err(Refusal::new(412, ErrorClass::BadRequest, message));
         }
-        let put = put.map_err(invalid)?;
-        let what = match (&put.routes, &put.spend_caps) {
-            (None, None) => return Err(invalid("give `routes`, `spend_caps` or both".into())),
-            (Some(_), _) => "routes",
-            (None, Some(_)) => "spend_caps",
-        };
-        let refused = |e: String| invalid(format!("{what} refused: {e}"));
-        let mut candidate = text.clone();
-        if let Some(routes) = &put.routes {
-            let items = config_edit::render(routes);
-            candidate = config_edit::splice(file, &candidate, &items)
-                .map_err(|e| refused(e.to_string()))?;
-        }
-        if let Some(caps) = &put.spend_caps {
-            candidate = config_edit::set_spend_caps(file, &candidate, caps)
-                .map_err(|e| refused(e.to_string()))?;
-        }
+        let (candidate, what) = edit(file, &text)?;
         let (config, current) = self
             .admissible(super::config::parse(file, &candidate))
-            .map_err(refused)?;
+            .map_err(|e| invalid(format!("{what} refused: {e}")))?;
         if candidate == text {
             return Ok(ConfigRoutesWritten {
                 sha256: before,

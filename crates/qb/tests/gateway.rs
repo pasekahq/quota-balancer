@@ -51,7 +51,7 @@ use zeroize::Zeroizing;
 
 mod common;
 
-use common::http::{chunks, etag, finish, put, send, sha256_hex};
+use common::http::{chunks, etag, finish, patch, put, send, sha256_hex};
 use common::pkce::{param, params, s256};
 use common::vendor::{Answer, Received, Vendor, fixture_of};
 use common::{Daemon, line_with, start_daemon, stderr_lines, temp_dir, wait_for};
@@ -8944,6 +8944,271 @@ fn only_the_gateway_s_own_uid_reads_or_replaces_the_routes_and_only_on_the_unix_
         );
     }
     assert_eq!(aliases(&r.gw), ["chat", "spare"]);
+}
+
+/// Routes after `chain_rig`'s `chat`: a pin with comments inside, a chain of
+/// `[[routes.chain]]` tables with comments inside its steps, a comment between them.
+const PATCHED_ROUTES: &str = "[[routes]]
+alias = \"pin\"
+role = \"gateway\" # the role
+# inside pin
+vendor = \"vendor-a\"
+model = \"model-a\"
+effort = \"low\" # pin effort
+
+# between pin and steps
+[[routes]]
+alias = \"steps\"
+role = \"gateway\"
+# inside steps
+[[routes.chain]]
+vendor = \"vendor-a\" # first vendor
+model = \"model-a\"
+# between the steps
+[[routes.chain]]
+# inside step two
+vendor = \"vendor-b\"
+model = \"model-b\" # second model
+# after steps
+";
+
+/// The route path of `alias`.
+fn route_path(alias: &str) -> String {
+    format!("{}/{alias}", paths::MODEL_CONFIG_ROUTES)
+}
+
+/// `PATCH` of `body` to the route `alias` on `gw` that must answer 200: the answer.
+fn patched(gw: &Path, alias: &str, if_match: &str, body: &Value) -> ConfigRoutesWritten {
+    let (status, answer) = patch(gw, &route_path(alias), Some(if_match), &body.to_string());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&answer));
+    serde_json::from_slice(&answer).unwrap()
+}
+
+/// `PATCH` of `body` to the route `alias` on `gw` that must be refused: the status and the
+/// error.
+fn patch_error(gw: &Path, alias: &str, if_match: Option<&str>, body: &str) -> (u16, GatewayError) {
+    let (status, answer) = patch(gw, &route_path(alias), if_match, body);
+    let e = serde_json::from_slice(&answer)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&answer)));
+    (status, e)
+}
+
+/// `text` with `from`, which it holds once, replaced by `to`.
+fn once(text: &str, from: &str, to: &str) -> String {
+    assert_eq!(text.matches(from).count(), 1, "{from:?} in {text}");
+    text.replace(from, to)
+}
+
+#[test]
+fn a_patch_sets_a_step_model_and_a_pin_effort_in_place_and_the_gateway_serves_them() {
+    let audit = audit_path();
+    let extra = format!("{}{PATCHED_ROUTES}", audit_key(&audit));
+    let r = chain_rig_with(QBD_THREE_VENDORS, None, &extra);
+    let file = config_file(&r.gw);
+    let before = std::fs::read_to_string(&file).unwrap();
+    let (_, etag) = config_routes(&r.gw);
+
+    let chain = json!({"chain": [
+        {"vendor": "vendor-a", "model": "model-a"},
+        {"vendor": "vendor-b", "model": "model-c"},
+    ]});
+    let first = patched(&r.gw, "steps", &etag, &chain);
+    let pin = patched(&r.gw, "pin", &first.sha256, &json!({"effort": "high"}));
+
+    let after = std::fs::read_to_string(&file).unwrap();
+    let want = once(
+        &once(
+            &before,
+            "model = \"model-b\" # second model",
+            "model = \"model-c\" # second model",
+        ),
+        "effort = \"low\" # pin effort",
+        "effort = \"high\" # pin effort",
+    );
+    assert_eq!(after, want);
+    assert_eq!(pin.sha256, sha256_hex(&after));
+
+    let mut body = turn_body("turn-1");
+    body["route"] = json!("pin");
+    let (_, _, events) = turn(&r.gw, &body);
+    assert_eq!(kinds(&events), ["route login-1", "text_delta", "stop End"]);
+    assert_eq!(
+        r.fake.picked.lock().unwrap().clone(),
+        [("vendor-a".into(), "model-a".into(), Some("high".into()))],
+        "the reloaded pin's effort"
+    );
+
+    let entries = audit_answer(&r.gw, "").entries;
+    let file_name = file.display().to_string();
+    let actor = format!("uid:{}", own_uid());
+    let ok = (
+        actor.as_str(),
+        AuditAction::ConfigRoutes,
+        Some(file_name.as_str()),
+        AuditResult::Ok,
+        None,
+    );
+    assert_eq!(audit_rows(&entries), [ok, ok]);
+    let backups: Vec<_> = entries.iter().map(|e| e.backup.clone()).collect();
+    assert_eq!(backups, [first.backup, pin.backup]);
+}
+
+#[test]
+fn a_patch_appends_or_removes_steps_and_keeps_the_comments_of_kept_steps_and_other_routes() {
+    let routes = "[[routes]]
+alias = \"two\"
+role = \"gateway\"
+chain = [
+  # first step
+  { vendor = \"vendor-a\", model = \"model-a\" }, # one
+  { vendor = \"vendor-b\", model = \"model-b\" }, # two
+]
+# between
+";
+    let extra = format!("{routes}{PATCHED_ROUTES}");
+    let r = chain_rig_with(QBD_THREE_VENDORS, None, &extra);
+    let file = config_file(&r.gw);
+    let before = std::fs::read_to_string(&file).unwrap();
+    let (_, etag) = config_routes(&r.gw);
+
+    let three = json!({"chain": [
+        {"vendor": "vendor-a", "model": "model-a"},
+        {"vendor": "vendor-b", "model": "model-b"},
+        {"vendor": "vendor-c", "model": "model-c", "effort": "low"},
+    ]});
+    let written = patched(&r.gw, "two", &etag, &three);
+    let one = json!({"chain": [{"vendor": "vendor-a", "model": "model-a"}]});
+    patched(&r.gw, "steps", &written.sha256, &one);
+
+    let after = std::fs::read_to_string(&file).unwrap();
+    let want = once(
+        &once(
+            &before,
+            "\"model-b\" }, # two\n",
+            "\"model-b\" }, # two\n  { vendor = \"vendor-c\", model = \"model-c\", effort = \
+             \"low\" },\n",
+        ),
+        "[[routes.chain]]\n# inside step two\nvendor = \"vendor-b\"\nmodel = \"model-b\" # \
+         second model\n",
+        "",
+    );
+    assert_eq!(after, want);
+    let (got, _) = config_routes(&r.gw);
+    let chains: Vec<_> = got
+        .routes
+        .iter()
+        .map(|r| (r.alias.as_str(), r.chain.as_ref().map(Vec::len)))
+        .collect();
+    assert_eq!(
+        chains,
+        [
+            ("chat", Some(3)),
+            ("two", Some(3)),
+            ("pin", None),
+            ("steps", Some(1))
+        ]
+    );
+}
+
+#[test]
+fn a_refused_patch_leaves_the_file_alone_and_names_its_reason() {
+    let audit = audit_path();
+    let extra = format!("{}{PATCHED_ROUTES}", audit_key(&audit));
+    let r = chain_rig_with(QBD_THREE_VENDORS, None, &extra);
+    let file = config_file(&r.gw);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let (got, _) = config_routes(&r.gw);
+    let sha = Some(got.sha256.as_str());
+    let effort = r#"{"effort": "high"}"#;
+
+    let (status, e) = patch_error(&r.gw, "pin", None, effort);
+    assert_eq!((status, e.class), (428, ErrorClass::BadRequest), "{e:?}");
+    let (status, e) = patch_error(&r.gw, "pin", Some(&"0".repeat(64)), effort);
+    assert_eq!((status, e.class), (412, ErrorClass::BadRequest), "{e:?}");
+    let (status, e) = patch_error(&r.gw, "nine", sha, effort);
+    assert_eq!((status, e.class), (404, ErrorClass::BadRequest), "{e:?}");
+    let refused = |alias: &str, body: &str| {
+        let (status, e) = patch_error(&r.gw, alias, sha, body);
+        assert_eq!((status, e.class), (400, ErrorClass::BadRequest), "{e:?}");
+        e.message.unwrap()
+    };
+    assert_eq!(
+        refused("steps", effort),
+        "`effort` does not fit route `steps`, a chain route"
+    );
+    let step = r#"{"vendor": "vendor-a", "model": "model-a"}"#;
+    assert_eq!(
+        refused("pin", &format!(r#"{{"chain": [{step}]}}"#)),
+        "`chain` does not fit route `pin`, a pin route"
+    );
+    assert_eq!(
+        refused("chat", r#"{"chain": []}"#),
+        format!(
+            "route `chat` refused: {}: routes[0].chain: needs at least one step",
+            file.display()
+        )
+    );
+    let nine = [step; 9].join(", ");
+    let message = refused("chat", &format!(r#"{{"chain": [{nine}]}}"#));
+    let field = format!(
+        "route `chat` refused: {}: routes[0].chain: must have 1 to 8 steps, found 9 (line ",
+        file.display()
+    );
+    assert!(message.starts_with(&field), "{message}");
+    let message = refused("pin", r#"{"effort": "high", "model": "model-b"}"#);
+    assert!(message.contains("unknown field `model`"), "{message}");
+    assert_eq!(refused("pin", "{}"), "give `effort`, `chain` or both");
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    assert_eq!(backups(&r.gw), Vec::<PathBuf>::new());
+    let entries = audit_answer(&r.gw, "").entries;
+    let results: Vec<_> = entries.iter().map(|e| (e.action, e.result)).collect();
+    assert_eq!(
+        results,
+        [(AuditAction::ConfigRoutes, AuditResult::Refused); 9]
+    );
+}
+
+#[test]
+fn only_the_gateway_s_own_uid_patches_a_route() {
+    let audit = audit_path();
+    let extra = format!(
+        "{}[[clients]]\nname = \"client-a\"\nuid = {}\n",
+        audit_key(&audit),
+        own_uid()
+    );
+    let r = rig_as(4, &key_files(), &extra, own_uid() + 1);
+    let file = config_file(&r.gw);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let (status, e) = patch_error(
+        &r.gw,
+        "spare",
+        Some(&sha256_hex(&text)),
+        r#"{"effort": "high"}"#,
+    );
+    assert_eq!((status, e.class), (403, ErrorClass::Auth), "{e:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    let entries: Vec<AuditEntry> = std::fs::read_to_string(&audit)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let actor = format!("uid:{}", own_uid());
+    let config = file.display().to_string();
+    assert_eq!(
+        audit_rows(&entries),
+        [(
+            actor.as_str(),
+            AuditAction::ConfigRoutes,
+            Some(config.as_str()),
+            AuditResult::Refused,
+            Some("only the gateway's own uid may read or edit the config's routes and spend caps"),
+        )]
+    );
+
+    let r = rig();
+    let (status, _) = call(&r.gw, "PUT", &route_path("spare"), "{}");
+    assert_eq!(status, 405);
 }
 
 /// The body of a `PUT` of `spend_caps` only.

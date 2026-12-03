@@ -650,9 +650,9 @@ fn health(started: Instant) -> HealthResponse {
     }
 }
 
-/// Answers `req` from `caller`, the peer of `uid`, when its path names a client or a login, an
-/// admin endpoint of the gateway's own uid `own_uid`, or is `/v1/model/batches` or a batch's,
-/// whose results copy `watch` watches; false for another path.
+/// Answers `req` from `caller`, the peer of `uid`, when its path names a client, a login or a
+/// route of the config file, an admin endpoint of the gateway's own uid `own_uid`, or is
+/// `/v1/model/batches` or a batch's, whose results copy `watch` watches; false for another path.
 fn named(
     stream: &mut Conn,
     gateway: &Gateway,
@@ -675,6 +675,8 @@ fn named(
         } else {
             reject(stream, 405, ErrorClass::BadRequest, "method not allowed");
         }
+    } else if let Some(alias) = config_route_target(&req.path) {
+        patch_config_route(stream, gateway, alias, req, &actor, own);
     } else {
         return false;
     }
@@ -825,10 +827,44 @@ fn put_config_routes(
         gateway.record(&audit::refused(entry, CONFIG_OWNER));
         return reject(stream, 403, ErrorClass::Auth, CONFIG_OWNER);
     }
-    match gateway.put_config(actor, req.if_match.as_deref(), &req.body) {
-        Ok(answer) => reply(stream, 200, &answer),
-        Err(r) => reject(stream, r.status, r.class, &r.message),
+    respond(
+        stream,
+        gateway.put_config(actor, req.if_match.as_deref(), &req.body),
+    );
+}
+
+/// The alias of a `/v1/model/config/routes/{alias}` path.
+fn config_route_target(path: &str) -> Option<&str> {
+    let alias = path
+        .strip_prefix(paths::MODEL_CONFIG_ROUTES)?
+        .strip_prefix('/')?;
+    (!alias.is_empty() && !alias.contains('/')).then_some(alias)
+}
+
+/// Answers `req` of `actor` to `/v1/model/config/routes/{alias}`, which only the gateway's `own`
+/// uid may `PATCH`.
+fn patch_config_route(
+    stream: &mut Conn,
+    gateway: &Gateway,
+    alias: &str,
+    req: &http::Request,
+    actor: &str,
+    own: bool,
+) {
+    if !own {
+        let object = Some(gateway.config().file.display().to_string());
+        let entry = audit::entry(actor, AuditAction::ConfigRoutes, object);
+        gateway.record(&audit::refused(entry, CONFIG_OWNER));
+        return reject(stream, 403, ErrorClass::Auth, CONFIG_OWNER);
     }
+    if req.method != Method::Patch {
+        return reject(stream, 405, ErrorClass::BadRequest, "method not allowed");
+    }
+    let if_match = req.if_match.as_deref();
+    respond(
+        stream,
+        gateway.patch_route(actor, alias, if_match, &req.body),
+    );
 }
 
 /// Answers `req` of the peer of `uid` to one of `qbd`'s admin endpoints with `qbd`'s answer, which

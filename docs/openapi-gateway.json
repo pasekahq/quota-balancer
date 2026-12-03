@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "qb model gateway (C4)",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "description": "The model gateway of quota-balancer, `qb gateway`: one model turn per request on a route alias, streamed as NDJSON events. The gateway picks a login through qbd, holds and refreshes its credential, moves to another login before the client has seen any event, and reports what it observed to qbd. Invariants: thinking blocks of another vendor than the picked one are dropped; tool-call ids pass through unchanged; vendor identity headers and prompt prefixes are added by the gateway, never by the client. Decisions: docs/adr/0001-model-gateway.md; prose contract: docs/api.md."
   },
   "x-transport": {
@@ -786,6 +786,64 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ConfigRoutesPut"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The file holds the edit and the gateway serves it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigRoutesWritten"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Refused; `class` is authoritative, the status is informative.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/model/config/routes/{alias}": {
+      "patch": {
+        "operationId": "configRoutePatch",
+        "summary": "Edit one `[[routes]]` item of the config file in place and reload it, every comment kept: `effort` sets the effort of a pin route, replacing its value or adding the line `effort = \"<effort>\"` after the item's last value line; `chain` replaces the steps of a chain route, each kept step edited value by value, surplus steps removed with their lines, new steps appended after the last one in the chain's own form (inline tables or `[[routes.chain]]` tables). Only the text of a value that changes is rewritten, and text is added or removed only for added or removed keys and steps; a value equal to the file's changes no byte. A body needs one of them or both. A field that does not fit the route's kind is 400 `bad_request` (`` `chain` does not fit route `<alias>`, a pin route ``), an alias the file has no item for 404 `bad_request`, an empty `chain` 400 `bad_request`. `If-Match`, the validation of the candidate file (refused as ``route `<alias>` refused: <file>: <field>: <reason>``), the backup, the atomic write, the reload and the answer are those of `PUT /v1/model/config/routes`. Audited as `config_routes`. Only the gateway's own uid, 403 for any other caller; not served on the loopback listener. 428 `bad_request` without `If-Match`, 412 `bad_request` when it is not the file's current hash, 500 `unavailable` when a file cannot be read or written.",
+        "parameters": [
+          {
+            "name": "alias",
+            "in": "path",
+            "required": true,
+            "description": "Alias of the route.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "The config file's hex SHA-256 as `GET /v1/model/config/routes` answered it, with or without the double quotes of its `ETag`.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigRoutePatch"
               }
             }
           }
@@ -2136,7 +2194,7 @@
       },
       "AuditAction": {
         "type": "string",
-        "description": "An admin action: `reload` the config file read again, by `POST /v1/model/reload` or SIGHUP; `spend_reset` a login's spend count set to zero; `client_rotate` a fresh token written to a named loopback client's `token_file`; `config_routes` the config file's `[[routes]]` replaced, with any `spend_caps` set, by `PUT /v1/model/config/routes` and reloaded, also for a body that does not parse; `config_spend_caps` the `spend_cap`s of logins set or removed by a `PUT /v1/model/config/routes` of `spend_caps` only and reloaded; `login_key` a new key written to an `api_key` login's credential file by `POST /v1/model/logins/{name}/key`; `login_oauth_start` a sign-in of an OAuth login started by `POST /v1/model/logins/{name}/oauth/start`; `login_oauth_code` a sign-in's code exchanged and the new tokens written to the login's credential file by `POST /v1/model/logins/{name}/oauth/code`. `admin_roles` qbd's `roles_file` replaced by a `PUT /v1/admin/roles` forwarded to qbd; `admin_reload` qbd's config files read again by a `POST /v1/admin/reload` forwarded to qbd; `admin_logins_reset` auth marks of qbd's logins cleared by a `POST /v1/admin/logins/reset` forwarded to qbd.",
+        "description": "An admin action: `reload` the config file read again, by `POST /v1/model/reload` or SIGHUP; `spend_reset` a login's spend count set to zero; `client_rotate` a fresh token written to a named loopback client's `token_file`; `config_routes` the config file's `[[routes]]` replaced, with any `spend_caps` set, by `PUT /v1/model/config/routes`, also for a body that does not parse, or one route edited in place by `PATCH /v1/model/config/routes/{alias}`, and reloaded; `config_spend_caps` the `spend_cap`s of logins set or removed by a `PUT /v1/model/config/routes` of `spend_caps` only and reloaded; `login_key` a new key written to an `api_key` login's credential file by `POST /v1/model/logins/{name}/key`; `login_oauth_start` a sign-in of an OAuth login started by `POST /v1/model/logins/{name}/oauth/start`; `login_oauth_code` a sign-in's code exchanged and the new tokens written to the login's credential file by `POST /v1/model/logins/{name}/oauth/code`. `admin_roles` qbd's `roles_file` replaced by a `PUT /v1/admin/roles` forwarded to qbd; `admin_reload` qbd's config files read again by a `POST /v1/admin/reload` forwarded to qbd; `admin_logins_reset` auth marks of qbd's logins cleared by a `POST /v1/admin/logins/reset` forwarded to qbd.",
         "enum": [
           "reload",
           "spend_reset",
@@ -2734,9 +2792,29 @@
         },
         "minProperties": 1
       },
+      "ConfigRoutePatch": {
+        "type": "object",
+        "description": "Request of `PATCH /v1/model/config/routes/{alias}`.",
+        "additionalProperties": false,
+        "properties": {
+          "effort": {
+            "type": "string",
+            "description": "Reasoning effort of a pin route."
+          },
+          "chain": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigStep"
+            },
+            "minItems": 1,
+            "description": "The steps of a chain route in order, replacing its steps. The candidate's validation refuses more than 8."
+          }
+        },
+        "minProperties": 1
+      },
       "ConfigRoutesWritten": {
         "type": "object",
-        "description": "Answer of `PUT /v1/model/config/routes`.",
+        "description": "Answer of `PUT /v1/model/config/routes` and `PATCH /v1/model/config/routes/{alias}`.",
         "properties": {
           "sha256": {
             "type": "string",

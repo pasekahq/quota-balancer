@@ -5,13 +5,13 @@
 
 use qb_proto::{
     ApiFamily, AuditAction, AuditAnswer, AuditResult, BatchCounts, BatchProcessing, BatchStatus,
-    BatchSubmit, Block, CacheMode, CancelAnswer, CancelRequest, ClientRotateAnswer, ConfigRoutes,
-    ConfigRoutesPut, ConfigRoutesWritten, Effort, Elsewhere, ErrorClass, GatewayError,
-    HealthStatus, LadderAnswer, LoginKey, LoginKeyAnswer, LoginOauthCode, LoginOauthSigned,
-    LoginOauthStarted, LoginStatus, MediaType, Message, NativeApi, OauthPaste, Object, Outcome,
-    ReloadAnswer, Role, RolesSource, RouteInfo, RouteState, RoutesAnswer, SpendAnswer, SpendReset,
-    StopReason, StreamEvent, Thinking, ToolCall, TurnRequest, Usage, UsageAnswer, UsageBucket,
-    UsageGroupBy, UsageLine, UsageQuery, UsdSource,
+    BatchSubmit, Block, CacheMode, CancelAnswer, CancelRequest, ClientRotateAnswer,
+    ConfigRoutePatch, ConfigRoutes, ConfigRoutesPut, ConfigRoutesWritten, Effort, Elsewhere,
+    ErrorClass, GatewayError, HealthStatus, LadderAnswer, LoginKey, LoginKeyAnswer, LoginOauthCode,
+    LoginOauthSigned, LoginOauthStarted, LoginStatus, MediaType, Message, NativeApi, OauthPaste,
+    Object, Outcome, ReloadAnswer, Role, RolesSource, RouteInfo, RouteState, RoutesAnswer,
+    SpendAnswer, SpendReset, StopReason, StreamEvent, Thinking, ToolCall, TurnRequest, Usage,
+    UsageAnswer, UsageBucket, UsageGroupBy, UsageLine, UsageQuery, UsdSource,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -409,6 +409,25 @@ fn config_routes() {
     );
     let unchanged: ConfigRoutesWritten = roundtrip("gateway_config_routes_unchanged.json");
     assert_eq!(unchanged.backup, None);
+    let patch: ConfigRoutePatch = roundtrip("gateway_config_route_patch.json");
+    let steps: Vec<_> = patch
+        .chain
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.vendor, s.effort))
+        .collect();
+    assert_eq!(
+        (patch.effort, steps),
+        (
+            None,
+            vec![
+                ("vendor-a".into(), None),
+                ("vendor-b".into(), Some("high".into()))
+            ]
+        )
+    );
+    let patch: ConfigRoutePatch = roundtrip("gateway_config_route_patch_effort.json");
+    assert_eq!((patch.effort.as_deref(), patch.chain), (Some("low"), None));
 }
 
 #[test]
@@ -651,6 +670,7 @@ fn invalid_fixtures_are_rejected() {
             "CancelRequest" => rejected(&raw, |_: CancelRequest| true),
             "BatchSubmit" => rejected(&raw, |b: BatchSubmit| b.validate().is_ok()),
             "ConfigRoutesPut" => rejected(&raw, |_: ConfigRoutesPut| true),
+            "ConfigRoutePatch" => rejected(&raw, |_: ConfigRoutePatch| true),
             "LoginKey" => rejected(&raw, |k: LoginKey| k.validate().is_ok()),
             "LoginOauthCode" => rejected(&raw, |_: LoginOauthCode| true),
             "Error" => rejected(&raw, |_: GatewayError| true),
