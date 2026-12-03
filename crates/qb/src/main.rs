@@ -26,7 +26,7 @@ use qb::hooks::Runner;
 use qb::journal::{self, Journal};
 use qb::{
     DEFAULT_CONFIG, DEFAULT_SOCKET, agent, api, client, config, listen, log, sandbox, server,
-    stream,
+    stream, units,
 };
 use qb_core::Core;
 use qb_proto::{
@@ -117,6 +117,13 @@ COMMANDS:
                                         without a daemon and print the /v1/state JSON at T
                                         (default: the last record's time), then the
                                         PickResponse to the PickRequest JSON; writes nothing
+    units check <UNIT_FILE>...          compare each installed unit file with the unit of the
+                                        same name this release ships (qbd.service, qbd.socket,
+                                        qb-agent.service, qb-gateway.service), directive by
+                                        directive, and print each missing, extra or changed
+                                        directive or `no drift`; reads only the files named
+                                        (no drop-ins) and writes nothing: apply a change by
+                                        hand or in a drop-in; exit 1 on drift
     version                             print the version and the git revision built from
 
 OPTIONS:
@@ -137,6 +144,8 @@ enum Cmd {
     Simulate(Simulate),
     LoginImport(LoginImport),
     Login(LoginSignIn),
+    /// `qb units check`: installed unit files to compare with the shipped ones.
+    UnitsCheck(Vec<PathBuf>),
     Call(Call),
     Version,
     Help,
@@ -247,6 +256,7 @@ fn parse(as_qbd: bool) -> Result<Args, lexopt::Error> {
     let (mut at, mut sim_pick) = (None, None);
     let mut from_stream = None;
     let mut login_args: Vec<OsString> = Vec::new();
+    let mut units_args: Vec<OsString> = Vec::new();
     let (mut format, mut source_file, mut provider, mut entry, mut var) =
         (None, None, None, None, None);
     let mut force = false;
@@ -299,6 +309,7 @@ fn parse(as_qbd: bool) -> Result<Args, lexopt::Error> {
             }
             Value(v) if sub == Some("spend") && spend_args.len() < 2 => spend_args.push(v),
             Value(v) if sub == Some("batch") && batch_args.len() < 2 => batch_args.push(v),
+            Value(v) if sub == Some("units") => units_args.push(v),
             Long("route") if sub == Some("batch") => batch_route = Some(string(p.value()?)?),
             Long("key") if sub == Some("batch") => batch_key = Some(string(p.value()?)?),
             Long("timeout") if sub == Some("batch") => {
@@ -495,6 +506,12 @@ fn parse(as_qbd: bool) -> Result<Args, lexopt::Error> {
             })
         }
         Some("version") => Cmd::Version,
+        Some("units") => match units_args.split_first() {
+            Some((check, files)) if check == "check" && !files.is_empty() => {
+                Cmd::UnitsCheck(files.iter().map(PathBuf::from).collect())
+            }
+            _ => return Err("expected `units check <UNIT_FILE>...`".into()),
+        },
         Some("why") => {
             let lease = operand.ok_or("a lease id is required")?;
             Cmd::Call(Call::Why(string(lease)?))
@@ -585,6 +602,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
         Cmd::Simulate(sim) => simulate(sim),
         Cmd::LoginImport(req) => login_import(&req),
         Cmd::Login(req) => login(&req),
+        Cmd::UnitsCheck(files) => units_check(&files),
         Cmd::Call(call) => {
             let bearer = bearer(args.bearer_file)?;
             let socket = args.socket.as_path();
@@ -770,6 +788,49 @@ fn printed(socket: &Path, answer: io::Result<(u16, Vec<u8>)>) -> Result<ExitCode
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    })
+}
+
+/// Prints the drift of each installed unit file in `files` from the shipped unit of its name,
+/// or `<unit>: no drift`: exit 0 without drift, 1 with any.
+///
+/// # Errors
+/// A file whose name no shipped unit has, or that cannot be read or parsed, naming it; checked
+/// for every file before anything is printed.
+fn units_check(files: &[PathBuf]) -> Result<ExitCode, String> {
+    let mut reports = Vec::with_capacity(files.len());
+    for file in files {
+        let path = file.display();
+        let (name, shipped) = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| Some((n, units::shipped(n)?)))
+            .ok_or_else(|| {
+                let names: Vec<_> = units::names().collect();
+                format!(
+                    "{path}: not a unit this release ships ({})",
+                    names.join(", ")
+                )
+            })?;
+        let installed = std::fs::read_to_string(file).map_err(|e| format!("{path}: {e}"))?;
+        let lines = units::drift(name, shipped, &installed).map_err(|e| format!("{path}: {e}"))?;
+        reports.push((name, lines));
+    }
+    let mut out = io::stdout().lock();
+    let mut drifted = false;
+    for (name, lines) in reports {
+        if lines.is_empty() {
+            let _ = writeln!(out, "{name}: no drift");
+        }
+        for line in &lines {
+            let _ = writeln!(out, "{line}");
+        }
+        drifted |= !lines.is_empty();
+    }
+    Ok(if drifted {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     })
 }
 

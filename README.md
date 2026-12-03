@@ -157,6 +157,25 @@ The gateway runs as `qb-gateway.service`, a user unit of the credential owner re
 [docs/runbooks/hermes-secretary-cutover.md](docs/runbooks/hermes-secretary-cutover.md) installs it
 next to a Hermes agent and switches that agent's Anthropic provider to it.
 
+### Upgrade
+
+1. Replace the binary, `qbd`'s first and then the gateway's and the agents' where they run
+   from different copies: a gateway needs a `qbd` at least as new as itself.
+2. Compare the installed units with the ones the new binary ships:
+   `qb units check /etc/systemd/system/qbd.service /etc/systemd/system/qbd.socket` and, as the
+   credential owner, `qb units check ~/.config/systemd/user/qb-agent.service
+   ~/.config/systemd/user/qb-gateway.service`. Each missing, extra or changed directive is one
+   line naming the unit, section and directive with the shipped and installed values; exit 1
+   when any unit drifts, 0 with `<unit>: no drift` for each.
+3. Apply the reported changes you want by hand in the unit file, or in a drop-in
+   (`<unit>.d/*.conf`). A drift that is your own edit (user, socket mode, paths) stays.
+4. `systemctl daemon-reload` (`systemctl --user daemon-reload` for user units), then restart
+   `qbd` and the gateway or agent.
+
+`qb units check` only reports: the units are templates you edit, so replacing them could undo a
+deliberate change. It reads only the files it is given and writes nothing; drop-ins are the place
+for local changes and are not part of the check.
+
 ## Terms of service
 
 Use `qb` only with your own subscriptions and keys, for your own work. It does not share, relay
