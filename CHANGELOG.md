@@ -25,6 +25,10 @@ made and verified is in [docs/release.md](docs/release.md).
   or replaces a chain route's steps in the gateway config file, rewriting only the values that
   change and keeping every comment; same `If-Match`, validation, backup, reload and audit as the
   `PUT`. `openapi-gateway.json` 1.3.0.
+- **Unit drift check**: `qb units check <UNIT_FILE>...` compares installed unit files with the
+  `qbd.service`, `qbd.socket`, `qb-agent.service` and `qb-gateway.service` the binary ships,
+  directive by directive, and prints each missing, extra or changed directive with both values;
+  exit 1 on drift. It reports only and writes nothing. README "Upgrade" gives the steps.
 
 ### Fixed
 

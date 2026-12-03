@@ -31,6 +31,7 @@ mod sha256;
 pub mod stream;
 #[cfg(test)]
 mod testdir;
+pub mod units;
 
 /// Socket path used when neither `--socket` nor `QB_SOCKET` is given.
 pub const DEFAULT_SOCKET: &str = "/run/qb/qb.sock";
