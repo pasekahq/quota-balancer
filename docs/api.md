@@ -788,7 +788,11 @@ spend` sends the `GET`, which answers each capped login of the current config in
 `spent_usd` counts the month's turns and settled message batches
 ([Message batches](#message-batches)). `reserved_usd` is the sum of the open reserves of the
 login's unsettled batches submitted in the month, pending creates included, a lost create's for
-24 hours; the cap counts `spent_usd + reserved_usd`. Each USD value that is zero is `0.0`.
+24 hours; the cap counts `spent_usd + reserved_usd`. Each USD value that is zero is `0.0`. Within
+a second after a lost create's 24 hours pass, the gateway reports the login's `spend` window
+without that reserve to `qbd` by itself, with no request needed; at its start it reports the
+window of each capped login, so a gateway started after that expiry reports it without the
+reserve at once.
 `period_end` is the next UTC month's start, when the count starts again from zero. `qb --socket
 <gateway socket> spend reset <login>` sends `{"login": "key-1"}`: the login's count becomes zero,
 the reserves of its lost creates are released at once and for good, the gateway reports its

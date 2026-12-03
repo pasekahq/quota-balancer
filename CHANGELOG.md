@@ -29,6 +29,10 @@ made and verified is in [docs/release.md](docs/release.md).
   end; `POST /v1/model/spend/reset` also releases those reserves at once and for good, while
   created batches keep theirs until they settle. The spend answers give a zero USD value as
   `0.0`, never `-0.0`.
+- **Spend windows in `qbd`**: the gateway reports a capped login's `spend` window to `qbd` within
+  a second after a lost batch create's reserve expires, and each capped login's window at its
+  start, so `qbd` no longer holds a login at its cap until the month's end for a reserve the
+  gateway dropped.
 
 ## [0.3.0] - 2026-11-30
 

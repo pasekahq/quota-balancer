@@ -494,8 +494,9 @@ each adapter call, whatever `qbd` picked, and the turn moves on as after a usage
 first event, to another login or the next chain step, else ends `quota_exhausted` with
 `resets_at` at the next month's start. The gateway reports the count to `qbd` as the login's
 window `spend` (`utilization` = (spent + reserved) / cap, at most 1, `resets_at` = the next
-month's start) after every call on the login, every batch submit's stored or removed reserve and
-every batch settlement, so `qbd` stops picking it and
+month's start) at its start, after every call on the login, every batch submit's stored or
+removed reserve and every batch settlement, and when a lost batch create's reserve stops counting
+([api.md](api.md#get-v1modelspend-and-post-v1modelspendreset)), so `qbd` stops picking it and
 `GET /v1/model/routes` shows the route `exhausted` with that reset. `qbd` keeps only windows its vendor declares, so give the capped API-key logins a `qbd`
 vendor of their own that declares `spend`, and no uncapped login:
 

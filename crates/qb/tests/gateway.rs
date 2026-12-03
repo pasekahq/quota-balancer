@@ -11408,7 +11408,7 @@ fn batch_file(dir: &Path) -> PathBuf {
 
 /// A gateway as `gateway_uid` with the Anthropic adapter, on the qbd `qbd`, its files in `dir`:
 /// the credential files `files`, the login keys `logins`, and `extra`: its top-level keys first,
-/// its tables appended; its socket.
+/// its tables appended; its spend clock `clock_offset` seconds ahead; its socket.
 fn batch_gateway(
     dir: &Path,
     qbd: &Path,
@@ -11416,6 +11416,7 @@ fn batch_gateway(
     logins: &[String; 2],
     extra: &str,
     gateway_uid: u32,
+    clock_offset: i64,
 ) -> PathBuf {
     credentials(dir, files);
     let (top, tables) = split_top(extra);
@@ -11423,15 +11424,19 @@ fn batch_gateway(
     let text = format!("{top}\n{toml}");
     let upstreams: Upstreams = vec![(Api::Anthropic, Box::new(Anthropic::new()))];
     let refresher = Box::new(Counting(Arc::default()));
-    serve_gateway(&text, upstreams, refresher, gateway_uid, None)
+    serve_gateway_with(&text, upstreams, refresher, gateway_uid, None, |g| {
+        g.clock_offset(clock_offset)
+    })
 }
 
-/// A gateway with `[batches]` in its own directory, on a qbd of [`QBD`] and a scripted vendor.
+/// A gateway with `[batches]` in its own directory, on a qbd of [`QBD`] and a scripted vendor;
+/// its spend clock is `clock_offset` seconds ahead.
 struct BatchRig {
     dir: PathBuf,
     qbd: PathBuf,
     gw: PathBuf,
     vendor: Vendor,
+    clock_offset: i64,
 }
 
 /// A [`BatchRig`] whose gateway runs as `gateway_uid` with `extra` and a store that holds
@@ -11454,12 +11459,13 @@ fn batch_rig(
         "{extra}\n[batches]\nfile = \"{}\"\n",
         batch_file(&dir).display()
     );
-    let gw = batch_gateway(&dir, &qbd, files, &logins(&vendor), &extra, gateway_uid);
+    let gw = batch_gateway(&dir, &qbd, files, &logins(&vendor), &extra, gateway_uid, 0);
     BatchRig {
         dir,
         qbd,
         gw,
         vendor,
+        clock_offset: 0,
     }
 }
 
@@ -11935,6 +11941,7 @@ fn a_restarted_gateway_reads_the_batches_of_its_store() {
         &two_keys(&b.vendor),
         &store,
         own_uid(),
+        0,
     );
     b.vendor.answer(message_batch("msgbatch_01", true));
     let read = batch_status(batch_of(&restarted, "msgbatch_01"));
@@ -12236,6 +12243,11 @@ const CAPPED_ROUTE: &str = "\n[[routes]]\nalias = \"capped\"\nrole = \"gateway\"
 /// 10, 1 and 4 USD per million input, output, cache read and cache write tokens, the usage ledger
 /// is `usage.jsonl` and the store holds `records` when the gateway starts.
 fn settle_rig(records: &[Value]) -> BatchRig {
+    settle_rig_at(records, 0)
+}
+
+/// A [`settle_rig`] whose gateway's spend clock is `clock_offset` seconds ahead.
+fn settle_rig_at(records: &[Value], clock_offset: i64) -> BatchRig {
     let vendor = Vendor::start();
     let dir = temp_dir("gws");
     let five_hour = "windows = [{ name = \"five_hour\", length_s = 18000, t_burn_s = 1800 }]";
@@ -12253,12 +12265,21 @@ fn settle_rig(records: &[Value]) -> BatchRig {
     );
     let [key_1, key_2] = two_keys(&vendor);
     let logins = [format!("{key_1}\nspend_cap = 10.0"), key_2];
-    let gw = batch_gateway(&dir, &qbd, &key_files(), &logins, &extra, own_uid());
+    let gw = batch_gateway(
+        &dir,
+        &qbd,
+        &key_files(),
+        &logins,
+        &extra,
+        own_uid(),
+        clock_offset,
+    );
     BatchRig {
         dir,
         qbd,
         gw,
         vendor,
+        clock_offset,
     }
 }
 
@@ -12277,12 +12298,13 @@ fn restart_settle_rig(b: &BatchRig, socket: &str) -> PathBuf {
         })
         .collect();
     let upstreams: Upstreams = vec![(Api::Anthropic, Box::new(Anthropic::new()))];
-    serve_gateway(
+    serve_gateway_with(
         &config,
         upstreams,
         Box::new(Counting(Arc::default())),
         own_uid(),
         None,
+        |g| g.clock_offset(b.clock_offset),
     )
 }
 
@@ -12734,9 +12756,47 @@ fn spend_text(gw: &Path) -> String {
     String::from_utf8(body).unwrap()
 }
 
+/// The spend clock offset that puts a gateway on the 15th of the current UTC month, so a day
+/// before and after it stay in its month.
+fn mid_month() -> i64 {
+    let now = unix_now();
+    let mid = qb::gateway::spend::month(now).0 + 14 * 86_400;
+    i64::try_from(mid).unwrap() - i64::try_from(now).unwrap()
+}
+
+/// Unix time on a spend clock `offset` seconds ahead.
+fn clock_at(offset: i64) -> u64 {
+    unix_now().saturating_add_signed(offset)
+}
+
+/// A lost create of `key` on login-1 stored at `created_at` with a reserve of `usd`.
+fn lost_record(key: &str, created_at: u64, usd: f64) -> Value {
+    let mut record = batch_record(None, "client-a", "capped", "login-1", key, "00");
+    record["created_at"] = json!(created_at);
+    record["reserve_usd"] = json!(usd);
+    record
+}
+
+/// Waits up to 5 s for the `spend` window of `login` in the qbd on `qbd` to be reported and
+/// `used` to hold of it; its utilization.
+fn until_spend(qbd: &Path, login: &str, used: impl Fn(f64) -> bool) -> f64 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (now, resets_at) = spend_window(qbd, login);
+        if resets_at.is_some() && used(now) {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the spend window of {login} stays {now}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_lost_create_holds_its_reserve_for_a_day_after_its_submit() {
-    let b = settle_rig(&[]);
+    let b = settle_rig_at(&[], mid_month());
     let lost = capped_body("key-lost", &[600_000, 600_000]);
     lost_create(&b, &b.gw, &lost);
     let (spent, reserved) = spend_and_reserve(&b.gw, "login-1");
@@ -12747,7 +12807,7 @@ fn a_lost_create_holds_its_reserve_for_a_day_after_its_submit() {
     assert_eq!(e.class, ErrorClass::QuotaExhausted);
 
     let mut records = batch_records(&b.dir);
-    records[0]["created_at"] = json!(unix_now() - 86_401);
+    records[0]["created_at"] = json!(clock_at(b.clock_offset) - 86_401);
     std::fs::write(
         batch_file(&b.dir),
         json!({ "batches": records }).to_string(),
@@ -12767,6 +12827,28 @@ fn a_lost_create_holds_its_reserve_for_a_day_after_its_submit() {
         batch_records(&b.dir)[0]["reserve_usd"],
         records[0]["reserve_usd"]
     );
+}
+
+#[test]
+fn qbd_learns_of_a_lost_create_s_expired_reserve_without_a_request() {
+    let offset = mid_month();
+    let lost = lost_record("key-lost", clock_at(offset) - 86_398, 10.0);
+    let b = settle_rig_at(&[lost], offset);
+    let held = until_spend(&b.qbd, "login-1", |used| used >= 1.0);
+    assert_eq!(held, 1.0, "the start report counts the reserve");
+    let after = until_spend(&b.qbd, "login-1", |used| used < 1.0);
+    assert_eq!(after, 0.0);
+    assert_eq!(batch_calls(&b.vendor), []);
+}
+
+#[test]
+fn a_gateway_started_after_a_lost_create_s_day_reports_the_window_without_its_reserve() {
+    let offset = mid_month();
+    let now = clock_at(offset);
+    let expired = lost_record("key-old", now - 86_401, 10.0);
+    let open = lost_record("key-new", now - 3_600, 4.0);
+    let b = settle_rig_at(&[expired, open], offset);
+    assert_usd(until_spend(&b.qbd, "login-1", |_| true), 0.4);
 }
 
 #[test]
