@@ -225,7 +225,7 @@
     "/v1/model/spend/reset": {
       "post": {
         "operationId": "spendReset",
-        "summary": "Set a capped login's spend count to zero and report its `spend` window to qbd, so the login runs again; only the gateway's own uid, 403 for any other caller. 400 `bad_request` for a login without a `spend_cap`, 500 `unavailable` when the spend file cannot be written.",
+        "summary": "Set a capped login's spend count to zero, release the reserves of its lost batch creates and report its `spend` window to qbd, so the login runs again; only the gateway's own uid, 403 for any other caller. 400 `bad_request` for a login without a `spend_cap`, 500 `unavailable` when the spend file or the batch store cannot be written.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1942,7 +1942,7 @@
           "reserved_usd": {
             "type": "number",
             "minimum": 0,
-            "description": "USD the login's unsettled message batches submitted this month reserve, pending creates included. Absent in an answer of an older gateway."
+            "description": "USD the open reserves of the login's unsettled message batches submitted this month, pending creates included, a lost create's for 24 hours. Absent in an answer of an older gateway."
           },
           "cap_usd": {
             "type": "number",
