@@ -1,6 +1,7 @@
-//! The config file edit of `PUT /v1/model/config/routes`: routes rendered as `[[routes]]` tables
+//! The config file edits of `PUT /v1/model/config/routes`: routes rendered as `[[routes]]` tables
 //! and spliced over the file's `[[routes]]` items, and `spend_cap` values of `[[logins]]` set,
-//! added or removed in place; every other byte is kept.
+//! added or removed in place; and of `PATCH /v1/model/config/routes/{alias}`: one route's values
+//! set, added or removed in place. Every other byte is kept.
 //!
 //! An item spans from its `[[routes]]` header to the end of the line of its last value, so
 //! comments and blank lines after that line stay, and comments inside an item go with it.
@@ -10,7 +11,7 @@ use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
 
-use qb_proto::{ConfigRoute, ConfigStep};
+use qb_proto::{ConfigRoute, ConfigRoutePatch, ConfigStep};
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
@@ -71,16 +72,7 @@ pub fn render(routes: &[ConfigRoute]) -> String {
         if let Some(chain) = &r.chain {
             out.push_str("chain = [\n");
             for s in chain {
-                let _ = write!(
-                    out,
-                    "  {{ vendor = {}, model = {}",
-                    basic(&s.vendor),
-                    basic(&s.model)
-                );
-                if let Some(effort) = &s.effort {
-                    let _ = write!(out, ", effort = {}", basic(effort));
-                }
-                out.push_str(" },\n");
+                let _ = writeln!(out, "  {},", inline_step(s));
             }
             out.push_str("]\n");
         }
@@ -101,6 +93,31 @@ pub fn render(routes: &[ConfigRoute]) -> String {
 /// Appends the line `name = "<value>"`.
 fn key(out: &mut String, name: &str, value: &str) {
     let _ = writeln!(out, "{name} = {}", basic(value));
+}
+
+/// `step` as a TOML inline table.
+fn inline_step(step: &ConfigStep) -> String {
+    let mut out = format!(
+        "{{ vendor = {}, model = {}",
+        basic(&step.vendor),
+        basic(&step.model)
+    );
+    if let Some(effort) = &step.effort {
+        let _ = write!(out, ", effort = {}", basic(effort));
+    }
+    out.push_str(" }");
+    out
+}
+
+/// `step` as a `[[routes.chain]]` table.
+fn table_step(step: &ConfigStep) -> String {
+    let mut out = "[[routes.chain]]\n".to_owned();
+    key(&mut out, "vendor", &step.vendor);
+    key(&mut out, "model", &step.model);
+    if let Some(effort) = &step.effort {
+        key(&mut out, "effort", effort);
+    }
+    out
 }
 
 /// `text`, the config file `file`, with its `[[routes]]` items replaced by `items` at the place
@@ -136,7 +153,15 @@ pub fn splice(file: &Path, text: &str, items: &str) -> Result<String, Error> {
 /// `text` is not TOML, its `routes` are not `[[routes]]` tables, or a key outside `routes` lies
 /// within an item, as a table placed between an item and its sub-tables does.
 fn item_ranges(file: &Path, text: &str) -> Result<Vec<Range<usize>>, Error> {
-    let doc = parse(file, text)?;
+    ranges_of(file, text, &parse(file, text)?)
+}
+
+/// [`item_ranges`] of `doc`, the parse of `text`.
+fn ranges_of(
+    file: &Path,
+    text: &str,
+    doc: &Spanned<DeTable<'_>>,
+) -> Result<Vec<Range<usize>>, Error> {
     let Some(routes) = doc.get_ref().get("routes") else {
         return Ok(Vec::new());
     };
@@ -177,6 +202,11 @@ fn item_ranges(file: &Path, text: &str) -> Result<Vec<Range<usize>>, Error> {
 
 fn parse<'t>(file: &Path, text: &'t str) -> Result<Spanned<DeTable<'t>>, Error> {
     DeTable::parse(text).map_err(|e| toml_error(file, text, String::new(), &e))
+}
+
+/// The start of the line of `text` that holds byte `at`.
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |n| n + 1)
 }
 
 /// The end of the line of `text` that holds byte `at`, past its newline.
@@ -249,7 +279,7 @@ pub fn set_spend_caps(
     .flatten()
     .filter_map(|l| Some((l, l.get_ref().as_table()?)))
     .collect();
-    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut edits: Vec<Edit> = Vec::new();
     for (name, cap) in caps {
         let named = |(_, t): &&(_, &DeTable<'_>)| {
             t.get("name").and_then(|n| n.get_ref().as_str()) == Some(name.as_str())
@@ -270,7 +300,7 @@ pub fn set_spend_caps(
         match (key, cap) {
             (Some((_, v)), Some(cap)) => edits.push((v.span(), float(*cap))),
             (Some((k, v)), None) => {
-                let start = text[..k.span().start].rfind('\n').map_or(0, |n| n + 1);
+                let start = line_start(text, k.span().start);
                 edits.push((start..line_end(text, v.span().end), String::new()));
             }
             (None, Some(cap)) => {
@@ -281,12 +311,284 @@ pub fn set_spend_caps(
             (None, None) => {}
         }
     }
-    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
-    let mut out = text.to_owned();
+    Ok(apply(text, edits))
+}
+
+/// `text` with each range of `edits` replaced by its text; the ranges do not overlap, and
+/// insertions at one place keep the order of `edits`.
+fn apply(text: &str, mut edits: Vec<Edit>) -> String {
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
     for (range, with) in edits {
-        out.replace_range(range, &with);
+        out.push_str(&text[at..range.start]);
+        out.push_str(&with);
+        at = range.end;
     }
-    Ok(out)
+    out.push_str(&text[at..]);
+    out
+}
+
+/// What the keys of a `[[routes]]` item make it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteKind {
+    /// `difficulty`: a ladder step of a role.
+    Ladder,
+    /// `vendor` and `model`.
+    Pin,
+    /// `chain`.
+    Chain,
+}
+
+impl RouteKind {
+    /// The kind's name in a message.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ladder => "ladder",
+            Self::Pin => "pin",
+            Self::Chain => "chain",
+        }
+    }
+}
+
+/// Why [`patch_route`] made no candidate.
+#[derive(Debug)]
+pub enum Unpatched {
+    /// No `[[routes]]` item has the alias.
+    NoRoute,
+    /// The patch's `field` does not fit the route of kind `kind`.
+    Misfit {
+        /// `effort` or `chain`.
+        field: &'static str,
+        /// The route's kind.
+        kind: RouteKind,
+    },
+    /// The file or the patch cannot be edited this way.
+    Refused(Error),
+}
+
+/// Whether a `chain` holds inline tables or `[[routes.chain]]` tables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Inline,
+    Tables,
+}
+
+/// An edit: the range of the text it replaces and the text that replaces it.
+type Edit = (Range<usize>, String);
+
+/// `text`, the config file `file`, with the `[[routes]]` item `alias` edited as `patch` asks:
+/// a pin's `effort` value set, or added as a line after the item's last value line; a chain's
+/// kept steps edited value by value, surplus steps removed and new ones appended in the chain's
+/// own form. A value equal to the file's changes no byte.
+///
+/// # Errors
+/// [`Unpatched::NoRoute`] an unknown alias, [`Unpatched::Misfit`] a field of another route kind,
+/// [`Unpatched::Refused`] a `chain` without steps or a file [`splice`] refuses.
+pub fn patch_route(
+    file: &Path,
+    text: &str,
+    alias: &str,
+    patch: &ConfigRoutePatch,
+) -> Result<String, Unpatched> {
+    let doc = parse(file, text).map_err(Unpatched::Refused)?;
+    ranges_of(file, text, &doc).map_err(Unpatched::Refused)?;
+    let (at, item, table) = doc
+        .get_ref()
+        .get("routes")
+        .and_then(|r| r.get_ref().as_array())
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, item)| Some((i, item, item.get_ref().as_table()?)))
+        .find(|(_, _, t)| t.get("alias").and_then(|a| a.get_ref().as_str()) == Some(alias))
+        .ok_or(Unpatched::NoRoute)?;
+    let chain = table.get("chain");
+    let kind = match (chain, table.get("difficulty")) {
+        (Some(_), _) => RouteKind::Chain,
+        (None, Some(_)) => RouteKind::Ladder,
+        (None, None) => RouteKind::Pin,
+    };
+    let mut edits = Vec::new();
+    if let Some(effort) = &patch.effort {
+        if kind != RouteKind::Pin {
+            return Err(Unpatched::Misfit {
+                field: "effort",
+                kind,
+            });
+        }
+        set_key(
+            text,
+            (item, table),
+            "effort",
+            Some(effort),
+            Form::Tables,
+            &mut edits,
+        );
+    }
+    if let Some(steps) = &patch.chain {
+        let Some(chain) = chain else {
+            return Err(Unpatched::Misfit {
+                field: "chain",
+                kind,
+            });
+        };
+        let refused = |reason: &str| {
+            Unpatched::Refused(Error {
+                file: file.to_owned(),
+                field: format!("routes[{at}].chain"),
+                reason: reason.into(),
+            })
+        };
+        if steps.is_empty() {
+            return Err(refused("needs at least one step"));
+        }
+        let old = chain
+            .get_ref()
+            .as_array()
+            .ok_or_else(|| refused("only an array of steps can be edited"))?;
+        let old: Vec<_> = old
+            .iter()
+            .map(|s| Some((s, s.get_ref().as_table()?)))
+            .collect::<Option<_>>()
+            .ok_or_else(|| refused("only steps that are tables can be edited"))?;
+        set_steps(text, chain, &old, steps, &mut edits);
+    }
+    Ok(apply(text, edits))
+}
+
+/// Pushes onto `edits` the edits that make the chain `chain`, of steps `old`, the steps `new`.
+fn set_steps(
+    text: &str,
+    chain: &Spanned<DeValue<'_>>,
+    old: &[(&Spanned<DeValue<'_>>, &DeTable<'_>)],
+    new: &[ConfigStep],
+    edits: &mut Vec<Edit>,
+) {
+    let form = match old.first() {
+        Some((s, _)) if text[s.span().start..].starts_with("[[") => Form::Tables,
+        _ => Form::Inline,
+    };
+    for (&step, s) in old.iter().zip(new) {
+        set_key(text, step, "vendor", Some(&s.vendor), form, edits);
+        set_key(text, step, "model", Some(&s.model), form, edits);
+        set_key(text, step, "effort", s.effort.as_deref(), form, edits);
+    }
+    let Some(&(last, _)) = old.last() else {
+        let steps: Vec<_> = new.iter().map(inline_step).collect();
+        let at = chain.span().start + 1;
+        edits.push((at..at, steps.join(", ")));
+        return;
+    };
+    let last = last.span();
+    if let Some(&(first, _)) = old.get(new.len()) {
+        let first = first.span();
+        let range = match form {
+            Form::Tables => {
+                line_start(text, first.start)..line_end(text, last_end(old[old.len() - 1].0))
+            }
+            Form::Inline if alone(text, &first) && alone(text, &last) => {
+                line_start(text, first.start)..line_end(text, last.end)
+            }
+            Form::Inline => old[new.len() - 1].0.span().end..last.end,
+        };
+        edits.push((range, String::new()));
+        return;
+    }
+    let added = &new[old.len()..];
+    if added.is_empty() {
+        return;
+    }
+    match form {
+        Form::Tables => {
+            let at = line_end(text, last_end(old[old.len() - 1].0));
+            let newline = if text[..at].ends_with('\n') { "" } else { "\n" };
+            let steps: String = added.iter().map(table_step).collect();
+            edits.push((at..at, format!("{newline}{steps}")));
+        }
+        Form::Inline if alone(text, &last) => {
+            if !text[last.end..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with(',')
+            {
+                edits.push((last.end..last.end, ",".into()));
+            }
+            let indent = &text[line_start(text, last.start)..last.start];
+            let at = line_end(text, last.end);
+            let mut steps = String::new();
+            for s in added {
+                let _ = writeln!(steps, "{indent}{},", inline_step(s));
+            }
+            edits.push((at..at, steps));
+        }
+        Form::Inline => {
+            let mut steps = String::new();
+            for s in added {
+                let _ = write!(steps, ", {}", inline_step(s));
+            }
+            edits.push((last.end..last.end, steps));
+        }
+    }
+}
+
+/// Whether the array element at `span` of `text` has its lines to itself: only blanks before it,
+/// only its comma, blanks and a comment after it.
+fn alone(text: &str, span: &Range<usize>) -> bool {
+    let before = &text[line_start(text, span.start)..span.start];
+    let after = text[span.end..line_end(text, span.end)].trim_start();
+    let after = after.strip_prefix(',').unwrap_or(after).trim_start();
+    before.trim().is_empty() && (after.is_empty() || after.starts_with('#'))
+}
+
+/// Pushes onto `edits` the edit that gives the key `name` of the table `owner` of form `form`
+/// the string `value`, or removes it for `None`; none when it already has it.
+fn set_key(
+    text: &str,
+    (owner, table): (&Spanned<DeValue<'_>>, &DeTable<'_>),
+    name: &str,
+    value: Option<&str>,
+    form: Form,
+    edits: &mut Vec<Edit>,
+) {
+    let mut keys: Vec<_> = table.iter().collect();
+    keys.sort_by_key(|(k, _)| k.span().start);
+    let at = keys.iter().position(|(k, _)| &**k.get_ref() == name);
+    let edit = match (at, value) {
+        (Some(i), Some(value)) if keys[i].1.get_ref().as_str() == Some(value) => return,
+        (Some(i), Some(value)) => (keys[i].1.span(), basic(value)),
+        (Some(i), None) => {
+            let (k, v) = keys[i];
+            let range = match (form, keys.get(i + 1), i.checked_sub(1)) {
+                (Form::Tables, ..) => {
+                    line_start(text, k.span().start)..line_end(text, v.span().end)
+                }
+                (Form::Inline, Some((next, _)), _) => k.span().start..next.span().start,
+                (Form::Inline, None, Some(prev)) => last_end(keys[prev].1)..v.span().end,
+                (Form::Inline, None, None) => k.span().start..v.span().end,
+            };
+            (range, String::new())
+        }
+        (None, Some(value)) => {
+            let line = format!("{name} = {}", basic(value));
+            match (form, keys.last()) {
+                (Form::Tables, _) => {
+                    let at = line_end(text, last_end(owner));
+                    let newline = if text[..at].ends_with('\n') { "" } else { "\n" };
+                    (at..at, format!("{newline}{line}\n"))
+                }
+                (Form::Inline, Some((_, v))) => {
+                    let at = last_end(v);
+                    (at..at, format!(", {line}"))
+                }
+                (Form::Inline, None) => {
+                    let at = owner.span().start + 1;
+                    (at..at, format!(" {line},"))
+                }
+            }
+        }
+        (None, None) => return,
+    };
+    edits.push(edit);
 }
 
 #[cfg(test)]
@@ -442,6 +744,199 @@ mod tests {
             capped(inline, &[("key-1", Some(1.0))]).unwrap_err(),
             "gw.toml: logins: login `key-1` is not a `[[logins]]` table"
         );
+    }
+
+    fn patched(text: &str, alias: &str, patch: &ConfigRoutePatch) -> Result<String, Unpatched> {
+        patch_route(Path::new("gw.toml"), text, alias, patch)
+    }
+
+    fn steps(steps: &[(&str, &str, Option<&str>)]) -> ConfigRoutePatch {
+        let chain = steps
+            .iter()
+            .map(|(v, m, e)| ConfigStep {
+                vendor: (*v).into(),
+                model: (*m).into(),
+                effort: e.map(str::to_owned),
+            })
+            .collect();
+        ConfigRoutePatch {
+            effort: None,
+            chain: Some(chain),
+        }
+    }
+
+    fn effort(effort: &str) -> ConfigRoutePatch {
+        ConfigRoutePatch {
+            effort: Some(effort.into()),
+            chain: None,
+        }
+    }
+
+    const ROUTES: &str = "socket = \"/s\"\n\n# pin next\n[[routes]]\nalias = \"pin\" # the pin\n\
+                          role = \"r\"\n# inside pin\nvendor = \"v1\"\nmodel = 'm1'\n\
+                          effort = \"low\" # pin effort\n\n# between\n[[routes]]\n\
+                          alias = \"tables\"\nrole = \"r\"\n# before steps\n[[routes.chain]]\n\
+                          vendor = \"v1\" # first\nmodel = \"m1\"\n\n# step two\n\
+                          [[routes.chain]]\n# inside step two\nvendor = \"v2\"\n\
+                          model = \"m2\" # second model\neffort = \"high\"\n# after tables\n\
+                          [[routes]]\nalias = \"inline\"\nrole = \"r\"\nchain = [\n\
+                          \x20 { vendor = \"v1\", model = \"m1\" }, # one\n\
+                          \x20 { vendor = \"v2\", model = \"m2\", effort = \"low\" },\n]\n\
+                          # tail\n[[routes]]\nalias = \"bare\"\nrole = \"r\"\nvendor = \"v1\"\n\
+                          model = \"m1\"";
+
+    #[test]
+    fn values_are_replaced_in_place_and_equal_ones_change_no_byte() {
+        let got = patched(ROUTES, "pin", &effort("medium")).unwrap();
+        assert_eq!(
+            got,
+            ROUTES.replace("effort = \"low\" # pin", "effort = \"medium\" # pin")
+        );
+        let patch = steps(&[("v1", "m1", None), ("v2", "m9", Some("high"))]);
+        let got = patched(ROUTES, "tables", &patch).unwrap();
+        assert_eq!(
+            got,
+            ROUTES.replace("model = \"m2\" # second", "model = \"m9\" # second")
+        );
+        let patch = steps(&[("v1", "m1", None), ("v3", "m2", Some("low"))]);
+        let got = patched(ROUTES, "inline", &patch).unwrap();
+        assert_eq!(
+            got,
+            ROUTES.replace(
+                "{ vendor = \"v2\", model = \"m2\", effort = \"low\" }",
+                "{ vendor = \"v3\", model = \"m2\", effort = \"low\" }"
+            )
+        );
+        let same = steps(&[("v1", "m1", None), ("v2", "m2", Some("high"))]);
+        assert_eq!(patched(ROUTES, "tables", &same).unwrap(), ROUTES);
+        assert_eq!(patched(ROUTES, "pin", &effort("low")).unwrap(), ROUTES);
+    }
+
+    #[test]
+    fn a_missing_effort_is_added_as_a_line_or_an_inline_key_and_a_dropped_one_removed() {
+        let got = patched(ROUTES, "bare", &effort("high")).unwrap();
+        assert_eq!(got, format!("{ROUTES}\neffort = \"high\"\n"));
+        let patch = steps(&[("v1", "m1", Some("low")), ("v2", "m2", None)]);
+        let got = patched(ROUTES, "tables", &patch).unwrap();
+        let want = ROUTES
+            .replace(
+                "model = \"m1\"\n\n# step two",
+                "model = \"m1\"\neffort = \"low\"\n\n# step two",
+            )
+            .replace("effort = \"high\"\n# after", "# after");
+        assert_eq!(got, want);
+        let got = patched(ROUTES, "inline", &patch).unwrap();
+        let want = ROUTES
+            .replace(
+                "{ vendor = \"v1\", model = \"m1\" }",
+                "{ vendor = \"v1\", model = \"m1\", effort = \"low\" }",
+            )
+            .replace("model = \"m2\", effort = \"low\" }", "model = \"m2\" }");
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn surplus_steps_go_with_their_lines_and_new_ones_follow_the_last_in_its_form() {
+        let one = steps(&[("v1", "m1", None)]);
+        let three = steps(&[
+            ("v1", "m1", None),
+            ("v2", "m2", Some("high")),
+            ("v3", "m3", None),
+        ]);
+        let got = patched(ROUTES, "tables", &one).unwrap();
+        let want = ROUTES.replace(
+            "[[routes.chain]]\n# inside step two\nvendor = \"v2\"\nmodel = \"m2\" # second \
+             model\neffort = \"high\"\n",
+            "",
+        );
+        assert_eq!(got, want);
+        let got = patched(ROUTES, "tables", &three).unwrap();
+        let want = ROUTES.replace(
+            "effort = \"high\"\n# after",
+            "effort = \"high\"\n[[routes.chain]]\nvendor = \"v3\"\nmodel = \"m3\"\n# after",
+        );
+        assert_eq!(got, want);
+
+        let three = steps(&[
+            ("v1", "m1", None),
+            ("v2", "m2", Some("low")),
+            ("v3", "m3", None),
+        ]);
+        let got = patched(ROUTES, "inline", &one).unwrap();
+        let want = ROUTES.replace(
+            "  { vendor = \"v2\", model = \"m2\", effort = \"low\" },\n",
+            "",
+        );
+        assert_eq!(got, want);
+        let got = patched(ROUTES, "inline", &three).unwrap();
+        let want = ROUTES.replace(
+            "effort = \"low\" },\n]",
+            "effort = \"low\" },\n  { vendor = \"v3\", model = \"m3\" },\n]",
+        );
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_chain_on_one_line_or_a_last_step_without_comma_keeps_its_layout() {
+        let text = "[[routes]]\nalias = \"a\"\nrole = \"r\"\n\
+                    chain = [{ vendor = \"v1\", model = \"m1\" }, { vendor = \"v2\", model = \"m2\" }]\n";
+        let one = steps(&[("v1", "m1", None)]);
+        let three = steps(&[("v1", "m1", None), ("v2", "m2", None), ("v3", "m3", None)]);
+        assert_eq!(
+            patched(text, "a", &one).unwrap(),
+            text.replace(", { vendor = \"v2\", model = \"m2\" }", "")
+        );
+        assert_eq!(
+            patched(text, "a", &three).unwrap(),
+            text.replace(
+                "\"m2\" }]",
+                "\"m2\" }, { vendor = \"v3\", model = \"m3\" }]"
+            )
+        );
+        let text = "[[routes]]\nalias = \"a\"\nrole = \"r\"\nchain = [\n\
+                    \x20 { vendor = \"v1\", model = \"m1\" } # one\n]\n";
+        let two = steps(&[("v1", "m1", None), ("v2", "m2", None)]);
+        assert_eq!(
+            patched(text, "a", &two).unwrap(),
+            text.replace(
+                "\"m1\" } # one\n",
+                "\"m1\" }, # one\n  { vendor = \"v2\", model = \"m2\" },\n"
+            )
+        );
+    }
+
+    #[test]
+    fn an_unknown_alias_a_misfit_field_or_an_empty_chain_is_refused() {
+        let refused = |alias: &str, patch: &ConfigRoutePatch| {
+            let e = patched(ROUTES, alias, patch).unwrap_err();
+            match e {
+                Unpatched::Misfit { field, kind } => format!("{field} {}", kind.as_str()),
+                Unpatched::NoRoute => "no route".into(),
+                Unpatched::Refused(e) => e.to_string(),
+            }
+        };
+        assert_eq!(refused("nine", &effort("low")), "no route");
+        assert_eq!(refused("tables", &effort("low")), "effort chain");
+        assert_eq!(refused("pin", &steps(&[("v", "m", None)])), "chain pin");
+        assert_eq!(
+            refused("inline", &steps(&[])),
+            "gw.toml: routes[2].chain: needs at least one step"
+        );
+        let ladder = "[[routes]]\nalias = \"l\"\nrole = \"r\"\ndifficulty = 1\n";
+        let e = patched(ladder, "l", &effort("low")).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Unpatched::Misfit {
+                    field: "effort",
+                    kind: RouteKind::Ladder
+                }
+            ),
+            "{e:?}"
+        );
+        let inline = "routes = [{ alias = \"a\", role = \"r\", vendor = \"v\", model = \"m\" }]\n";
+        let e = patched(inline, "a", &effort("low")).unwrap_err();
+        assert!(matches!(e, Unpatched::Refused(_)), "{e:?}");
     }
 
     #[test]

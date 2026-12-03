@@ -21,6 +21,10 @@ made and verified is in [docs/release.md](docs/release.md).
   retryable).
 - **Usage per tag**: each usage ledger line of a tagged turn's attempts carries its `tag`, and
   `GET /v1/model/usage` groups by it with `group_by=tag`. `openapi-gateway.json` 1.2.0.
+- **Route edit in place**: `PATCH /v1/model/config/routes/{alias}` sets a pin route's `effort`
+  or replaces a chain route's steps in the gateway config file, rewriting only the values that
+  change and keeping every comment; same `If-Match`, validation, backup, reload and audit as the
+  `PUT`. `openapi-gateway.json` 1.3.0.
 
 ### Fixed
 

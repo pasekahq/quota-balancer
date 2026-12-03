@@ -1,0 +1,6 @@
+{
+  "chain": [
+    { "vendor": "vendor-a", "model": "model-a" },
+    { "vendor": "vendor-b", "model": "model-b", "effort": "high" }
+  ]
+}

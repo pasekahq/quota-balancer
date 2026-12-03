@@ -959,7 +959,20 @@ pub struct ConfigRoutesPut {
     pub spend_caps: Option<BTreeMap<String, Option<f64>>>,
 }
 
-/// `PUT /v1/model/config/routes` response.
+/// `PATCH /v1/model/config/routes/{alias}` request: values of one route changed in place; the
+/// gateway refuses a body with neither.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigRoutePatch {
+    /// Reasoning effort of a pin route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The steps of a chain route in order, replacing its steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<Vec<ConfigStep>>,
+}
+
+/// `PUT /v1/model/config/routes` or `PATCH /v1/model/config/routes/{alias}` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigRoutesWritten {
     /// Hex SHA-256 of the config file written and now serving, or of the file left as it was.
@@ -981,8 +994,8 @@ pub enum AuditAction {
     /// `POST /v1/model/clients/{name}/rotate`: a fresh token written to a named loopback
     /// client's `token_file`.
     ClientRotate,
-    /// `PUT /v1/model/config/routes` with `routes`: the config file's `[[routes]]` replaced,
-    /// with any `spend_caps` set, and reloaded.
+    /// `PUT /v1/model/config/routes` with `routes`, or `PATCH /v1/model/config/routes/{alias}`:
+    /// the config file's `[[routes]]` replaced or one route edited in place, and reloaded.
     ConfigRoutes,
     /// `PUT /v1/model/config/routes` with `spend_caps` only: logins' `spend_cap`s set or removed
     /// in the config file and reloaded.
