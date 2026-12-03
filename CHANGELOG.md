@@ -33,6 +33,11 @@ made and verified is in [docs/release.md](docs/release.md).
   a second after a lost batch create's reserve expires, and each capped login's window at its
   start, so `qbd` no longer holds a login at its cap until the month's end for a reserve the
   gateway dropped.
+- **Batch store**: the store drops a settled record 30 days after its settlement and an unsettled
+  one 60 days after its submit, which bounds the idempotency window. A create answered 504 or 524
+  keeps its key refused like one without an answer, while one that failed before the connection
+  was made frees it. An unusable credential is 500 `unavailable` and marks the login in `qbd` as
+  a turn does, no longer a 502 reported `error`.
 
 ## [0.3.0] - 2026-11-30
 

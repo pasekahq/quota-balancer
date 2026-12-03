@@ -464,8 +464,9 @@ file = "/var/lib/qb-gateway/batches.json"
 | `file` | string | Required. Absolute path of the store, created with mode 0600 in an existing directory and replaced by rename on each change. A file that does not parse as a store stops the start with an error naming it. |
 
 A batch runs only on an `api_key` login of the `anthropic` API family: the vendor refuses
-subscription OAuth tokens for batches. The store holds no credential and no prompt text, and it
-keeps every record; the gateway does not prune it.
+subscription OAuth tokens for batches. The store holds no credential and no prompt text; the
+gateway drops a record once it is past the store's retention
+([Message batches](api.md#message-batches)).
 
 ### Spend caps
 
