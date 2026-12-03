@@ -141,6 +141,7 @@ pub fn decode_request(
             .map(session_key),
         cache,
         request_id: request_id.to_owned(),
+        tag: None,
     };
     turn.validate().map_err(|e| bad(e.0))?;
     Ok(FrontRequest {
@@ -740,6 +741,7 @@ pub fn error_body(e: &GatewayError) -> ErrorBody {
         ErrorClass::ContextTooLong => ("invalid_request_error", "prompt is too long"),
         ErrorClass::Cancelled => ("api_error", "the turn was cancelled"),
         ErrorClass::NoRoute => ("api_error", "no login of the route can serve this request"),
+        ErrorClass::NoLoginForTag => ("api_error", "no login of the tag can serve this request"),
     };
     let detail = e.message.as_deref().filter(|m| !m.is_empty());
     let message = match (e.class, detail) {
@@ -759,7 +761,8 @@ pub const NO_RETRY_AFTER_S: u64 = 300;
 /// `resets_at` for `quota_exhausted` (and `x-should-retry: false` beyond [`NO_RETRY_AFTER_S`]),
 /// 529 for `overloaded`, 400 for `bad_request` and `context_too_long`, 502 for `unavailable`
 /// and for `auth`, which is the vendor rejecting the gateway's credential, not the client's;
-/// `cancelled` (409) and `no_route` (503) carry `x-should-retry: false`, since a retry cannot help.
+/// `cancelled` (409), `no_route` and `no_login_for_tag` (503) carry `x-should-retry: false`,
+/// since a retry cannot help.
 pub fn error_response(e: &GatewayError, now: u64) -> ErrorResponse {
     let status = match e.class {
         ErrorClass::Overloaded => 529,
@@ -774,7 +777,7 @@ pub fn error_response(e: &GatewayError, now: u64) -> ErrorResponse {
         _ => e.retry_after,
     };
     let should_retry = match e.class {
-        ErrorClass::Cancelled | ErrorClass::NoRoute => Some(false),
+        ErrorClass::Cancelled | ErrorClass::NoRoute | ErrorClass::NoLoginForTag => Some(false),
         ErrorClass::QuotaExhausted => retry_after
             .is_some_and(|s| s > NO_RETRY_AFTER_S)
             .then_some(false),

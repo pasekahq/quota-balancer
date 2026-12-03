@@ -272,7 +272,7 @@ Example: [`deploy/examples/gateway.toml`](../deploy/examples/gateway.toml), with
 [`deploy/examples/qbd.toml`](../deploy/examples/qbd.toml); [Examples](#examples) takes the login
 and route shapes out of them one at a time.
 
-Top-level keys come before the tables (`[[clients]]`, `[[logins]]`, `[[routes]]`,
+Top-level keys come before the tables (`[[clients]]`, `[[logins]]`, `[[routes]]`, `[tags]`,
 `[openai_models]`, `[prices]`, `[usage]`, `[batches]`, `[fronts]`):
 
 | Key | Type | Meaning |
@@ -384,6 +384,19 @@ when `qbd` runs without `PrivateUsers=`) whose `role` is one the routes name, wi
 own uid is to reach `qbd`'s admin API through it ([api.md](api.md#qbds-admin-api-getput-v1adminroles-and-post-v1adminreload)).
 One such entry serves every route: `qbd` picks for the role a request names, not for the
 caller's declared role, so the other roles the routes name need no client of their own.
+
+`[tags]`, optional: tags a turn may name in `tag` ([api.md](api.md#post-v1modelturn)), each
+bound to logins of this file. A key is a tag name, `^[a-z][a-z0-9_-]{0,63}$`; its value is an
+array of 1 to 32 distinct `[[logins]]` names, of any kind. A tagged turn runs only on its
+route's logins (`logins`, else every login) that the tag binds, on every pick, retry and chain
+step; a tag unknown to the file or binding none of them refuses the turn with
+`no_login_for_tag`. The gateway knows no tag the file does not declare.
+
+```toml
+[tags]
+team-a = ["login-key-1"]
+team-b = ["login-sub-1", "login-sub-2"]
+```
 
 `[openai_models]`, optional: settings of models of the `openai` API family, keyed by model id as
 `qbd` picks it, at most 256. An entry applies to every route and login of `api = "openai"` that
@@ -930,7 +943,7 @@ SIGHUP, `systemctl --user reload qb-gateway` or `qb --socket <gateway socket> re
 ([api.md](api.md#post-v1modelreload)) makes the running gateway read its config file again. The
 new file goes through the same parsing and validation as at startup. A valid file that changes
 no restart-only key becomes the config of every turn admitted from then on: routes and their
-chains, logins and their credential files, `token_url`, `spend_cap`, `max_turns`,
+chains, `[tags]`, logins and their credential files, `token_url`, `spend_cap`, `max_turns`,
 `max_request_bytes`, `max_attempts`, `[openai_models]`, `[prices]`, `[[clients]]`, and `[fronts]`
 but `listen` and `grace_file`, so the fronts'
 `models`, the client tokens (`token_sha256` and `[[fronts.clients]]`), `rotate_grace_s` and the

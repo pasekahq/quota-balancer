@@ -396,7 +396,7 @@ Types are in `crates/qb-proto/src/gateway.rs`, examples in
 
 | Endpoint | Request | Response |
 |---|---|---|
-| `POST /v1/model/turn` | `TurnRequest` | 200 chunked NDJSON of `StreamEvent`; a rejection is an `Error` with 400, 401, 411, 413 or 429 |
+| `POST /v1/model/turn` | `TurnRequest` | 200 chunked NDJSON of `StreamEvent`; a rejection is an `Error` with 400, 401, 411, 413, 429 or 503 |
 | `GET /v1/model/routes` | — | 200 `RoutesAnswer` |
 | `GET /v1/model/ladder?route=<alias>` or `?role=<role>` | — | 200 `LadderAnswer`, 400 a bad query or a pin or chain route, 401 no client token (loopback), 403 a route or role outside a named client's `routes` or the unnamed client token (loopback), 404 an unknown route or role, a role `qbd` does not run or a step it lacks, 503 `qbd` is unreachable |
 | `POST /v1/model/cancel` | `CancelRequest` | 200 `CancelAnswer`, 403 another caller's turn, 404 no such running turn |
@@ -473,7 +473,18 @@ least one, each with at least one block), `max_tokens` (≥ 1) and `request_id`
 (`^[A-Za-z0-9_-]{1,64}$`, unique among running turns). Optional: `system`, `tools`
 (`{name, description, input_schema}`, names unique, and optional `native`, below), `effort`
 (`low|medium|high|max`), `session_key` (1 to 128 bytes), `cache` (`auto`, or `auto_1h` for the vendor's one-hour
-cache lifetime where it has one, else as `auto`).
+cache lifetime where it has one, else as `auto`), `tag` (`^[a-z][a-z0-9_-]{0,63}$`).
+
+A `tag` names a tag of the gateway config's `[tags]` ([config.md](config.md#gateway-config)),
+and the turn runs only on the logins it binds: its pool is the route's logins (the route's
+`logins`, else every login) that the tag binds, and every pick of the turn, on each chain step
+and after a failed attempt, names that pool as `logins`, so the turn never runs on another login
+or route. A tag the config does not declare, or one that binds none of the route's logins, is
+answered 503 `no_login_for_tag` before any pick; a `dead` answer of `qbd` to a pick of a tagged
+turn ends it with `no_login_for_tag` where an untagged one ends with `no_route`. A spent or
+failing pool ends the turn as on an untagged turn (`quota_exhausted` with `resets_at`,
+`unavailable`), judged over the pool's logins only. Without `tag` the turn runs on the route's
+logins.
 
 The effort an attempt sends is the request's `effort`, else the picked candidate's (on a pinned
 route the pin's, on a chain route the step's). On a route with `client_effort = "ignore"`
@@ -510,7 +521,8 @@ the vendor it picks for an attempt, and passes tool-call ids through unchanged.
 Before the turn starts the request is checked; a failure is answered at once: 400
 `bad_request` (invalid JSON, unknown field, broken rule, unknown route alias, an image by
 `path`, a `request_id` already running), 413 over `max_request_bytes`, 429 `overloaded` with
-`retry_after: 1` when `max_turns` turns run already.
+`retry_after: 1` when `max_turns` turns run already, 503 `no_login_for_tag` for a `tag` that is
+unknown or binds none of the route's logins.
 
 The framing refusals of every gateway endpoint are an `Error` of class `bad_request`, not
 retryable, with a `message` and without `retry_after`, `resets_at` or `tried`; on an HTTP
@@ -560,8 +572,8 @@ or `role` and a `pin` of `vendor`, `model` and `effort`, on a chain route the cu
 pin), `run_id` = `session_key` or else
 `request_id`, `on_behalf_of` = the turn's caller name (`uid:<n>`, a `[[clients]]` name,
 `client-token` or a `[[fronts.clients]]` name), `resume_of` = `session_key` when given,
-`expected_minutes` of the route, `logins` = the route's `logins` when it has them, so no attempt
-runs on another login, and
+`expected_minutes` of the route, `logins` = the route's `logins` when it has them, on a tagged
+turn the tag's logins among them, so no attempt runs on another login, and
 `avoid_vendor` after a vendor failure on a ladder or pin route. A `wait` caused by `resume_of` is asked again once
 without it. `qbd` accepts `resume_of` but does not use it yet, so `session_key` only names the
 run: turns of one session are not kept on one login for the prompt cache. The picked login's credential entry gives the credential kind, which selects the
@@ -588,8 +600,9 @@ one refresh did not cure, or an unusable credential file, does not pass by itsel
 lease report the gateway also sends `POST /v1/report {"login", "outcome": "http_401"}`, which
 makes the login `auth_dead` in `qbd`, so the next pick of the same turn skips it. A login that
 failed in a turn is never called again in that turn: after a token refresh that failed in
-transport, which marks nothing in `qbd`, the picks send `logins` without that login (the route's
-`logins`, else every login of the config) while any is left, and when a pick still returns a
+transport, which marks nothing in `qbd`, the picks send `logins` without that login (the turn's
+pool: the route's `logins`, else every login of the config, on a tagged turn the tag's among
+them) while any is left, and when a pick still returns a
 failed login, the lease is
 released with `error`, and on a ladder or pin route the turn ends with the last failure's class,
 as it does when the pick after a failure answers `dead`. So a key login that answers 401 gets
@@ -667,7 +680,8 @@ least 1), and its `resets_at`, if any, is no earlier than the end of that wait.
 | `class` | When | `retryable` |
 |---|---|---|
 | `quota_exhausted` | `qbd` answered `wait`: every candidate waits for a reset or back-off; `resets_at` is the `wait`'s `retry_after`, the nearest time one becomes usable. On a chain route: every step was spent or waiting, `resets_at` the nearest of them | true |
-| `no_route` | `qbd` answered `dead`; on a ladder or pin route only before an attempt of the turn failed | false |
+| `no_route` | `qbd` answered `dead` on an untagged turn; on a ladder or pin route only before an attempt of the turn failed | false |
+| `no_login_for_tag` | the turn's `tag` is unknown or binds none of the route's logins (503 before the turn starts); or `qbd` answered `dead` on a tagged turn, under the condition of `no_route` | false |
 | `auth` | the last login's credential was rejected or unusable; or, as a 401 answer, the caller is not allowed | false |
 | `overloaded` | the vendor asked to back off (`retry_after`), a 429 of the last login, or the gateway's caps | true |
 | `unavailable` | the vendor failed, `qbd` is unreachable, a token refresh could not reach the vendor, or the picked login has no credential entry or adapter (on a chain route only when it is the last step) | true, false for a configuration error |

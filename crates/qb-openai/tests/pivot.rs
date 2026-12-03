@@ -101,6 +101,7 @@ fn anthropic_turn(thinking: Option<Block>) -> TurnRequest {
         session_key: Some("session-1".into()),
         cache: Some(CacheMode::Auto),
         request_id: "turn-1".into(),
+        tag: None,
     }
 }
 

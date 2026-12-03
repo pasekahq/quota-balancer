@@ -51,7 +51,8 @@ pub const ROTATE_GRACE_S: u32 = 3600;
 pub const MAX_ROTATE_GRACE_S: u32 = 604_800;
 
 /// A validated gateway config. Top-level keys come before the `[[clients]]`, `[[logins]]`,
-/// `[[routes]]`, `[openai_models]`, `[prices]`, `[usage]`, `[batches]` and `[fronts]` tables.
+/// `[[routes]]`, `[tags]`, `[openai_models]`, `[prices]`, `[usage]`, `[batches]` and `[fronts]`
+/// tables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GatewayConfig {
     /// The file the config was read from; a reload reads it again.
@@ -78,6 +79,8 @@ pub struct GatewayConfig {
     pub logins: Vec<GatewayLogin>,
     /// Route aliases.
     pub routes: Vec<Route>,
+    /// Tags a turn may name, each with the logins of this config its turns are limited to.
+    pub tags: Vec<Tag>,
     /// Settings of models of the `openai` API family, at most [`MAX_MODELS`].
     pub openai_models: Vec<OpenaiModel>,
     /// Absolute path of the file that counts the spend of the logins with a `spend_cap`; set
@@ -307,6 +310,15 @@ pub struct Route {
     pub logins: Option<Vec<String>>,
 }
 
+/// A tag of `[tags]`: the logins a turn that names it may run on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    /// Name a turn gives as `tag`.
+    pub name: String,
+    /// 1 to [`PICK_LOGINS_MAX`] distinct logins of this config.
+    pub logins: Vec<String>,
+}
+
 /// Whose reasoning effort a route's turns send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientEffort {
@@ -514,6 +526,7 @@ fn walk_config(doc: &DeTable<'_>) -> Result<GatewayConfig, WalkError> {
         clients: Vec::new(),
         logins: Vec::new(),
         routes: Vec::new(),
+        tags: Vec::new(),
         openai_models: Vec::new(),
         spend_file: None,
         audit_file: None,
@@ -533,6 +546,7 @@ fn walk_config(doc: &DeTable<'_>) -> Result<GatewayConfig, WalkError> {
         "clients",
         "logins",
         "routes",
+        "tags",
         "openai_models",
         "spend_file",
         "audit_file",
@@ -566,6 +580,7 @@ fn walk_config(doc: &DeTable<'_>) -> Result<GatewayConfig, WalkError> {
                     c.routes.push(walk_route(&at, t)?);
                 }
             }
+            "tags" => c.tags = walk_tags(at, table(at, v)?)?,
             "openai_models" => c.openai_models = walk_openai_models(at, table(at, v)?)?,
             "spend_file" => c.spend_file = Some(string(at, v)?.into()),
             "audit_file" => c.audit_file = Some(string(at, v)?.into()),
@@ -577,6 +592,19 @@ fn walk_config(doc: &DeTable<'_>) -> Result<GatewayConfig, WalkError> {
         Ok(())
     })?;
     Ok(c)
+}
+
+fn walk_tags(at: &str, t: &DeTable<'_>) -> Result<Vec<Tag>, WalkError> {
+    let mut tags = Vec::new();
+    for (name, logins) in t {
+        let name = name.get_ref().as_ref();
+        let at = format!("{at}.\"{name}\"");
+        tags.push(Tag {
+            name: name.to_owned(),
+            logins: strings(&at, logins)?,
+        });
+    }
+    Ok(tags)
 }
 
 fn walk_openai_models(at: &str, t: &DeTable<'_>) -> Result<Vec<OpenaiModel>, WalkError> {
@@ -1235,6 +1263,13 @@ impl GatewayConfig {
             absolute("batches.file", &b.file)?;
         }
         self.validate_routes()?;
+        for t in &self.tags {
+            let at = format!("tags.\"{}\"", t.name);
+            if !qb_proto::gateway::is_alias(&t.name) {
+                return Err((at, "must match ^[a-z][a-z0-9_-]{0,63}$".into()));
+            }
+            self.validate_logins(&at, &t.logins)?;
+        }
         if self.openai_models.len() > MAX_MODELS {
             let n = self.openai_models.len();
             return Err(too_many("openai_models".into(), n, MAX_MODELS));
@@ -1385,14 +1420,15 @@ impl GatewayConfig {
                 return Err((at, "`effort` belongs to a pin".into()));
             }
             if let Some(logins) = &r.logins {
-                self.validate_route_logins(&format!("{at}.logins"), logins)?;
+                self.validate_logins(&format!("{at}.logins"), logins)?;
             }
         }
         Ok(())
     }
 
-    /// A route's `logins`: 1 to [`PICK_LOGINS_MAX`] distinct names of `[[logins]]` entries.
-    fn validate_route_logins(&self, field: &str, logins: &[String]) -> Result<(), Fault> {
+    /// A route's or a tag's `logins`: 1 to [`PICK_LOGINS_MAX`] distinct names of `[[logins]]`
+    /// entries.
+    fn validate_logins(&self, field: &str, logins: &[String]) -> Result<(), Fault> {
         if logins.is_empty() || logins.len() > PICK_LOGINS_MAX {
             let reason = format!(
                 "must have 1 to {PICK_LOGINS_MAX} names, found {}",
@@ -1438,6 +1474,11 @@ impl GatewayConfig {
     /// The price of `model`, if `prices` has one.
     pub fn price(&self, model: &str) -> Option<&Price> {
         self.prices.iter().find(|p| p.model == model)
+    }
+
+    /// The tag named `name`.
+    pub fn tag(&self, name: &str) -> Option<&Tag> {
+        self.tags.iter().find(|t| t.name == name)
     }
 
     /// The credential entry of `login`.
@@ -1843,6 +1884,52 @@ difficulty = 1
             err,
             "gw.toml: routes[0].client_effort: expected `use` or `ignore` (line 13)"
         );
+    }
+
+    #[test]
+    fn tags_bind_distinct_logins_of_the_file_and_a_bad_tag_is_refused_by_name() {
+        let tags = "[[logins]]\nname = \"login-2\"\nkind = \"api_key\"\napi = \"openai\"\n\
+                    credentials = \"/c.json\"\n\
+                    [tags]\nteam-a = [\"login-1\", \"login-2\"]\nteam-b = [\"login-2\"]\n";
+        let c = check("", tags).unwrap();
+        let read: Vec<_> = c
+            .tags
+            .iter()
+            .map(|t| (t.name.as_str(), t.logins.join(" ")))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("team-a", "login-1 login-2".to_owned()),
+                ("team-b", "login-2".to_owned())
+            ]
+        );
+        assert_eq!(check("", "").unwrap().tags, []);
+        for (tag, want) in [
+            (
+                "team-a = [\"login-9\"]",
+                "tags.\"team-a\": `login-9` is no `[[logins]]` name (line 14)",
+            ),
+            (
+                "team-a = []",
+                "tags.\"team-a\": must have 1 to 32 names, found 0 (line 14)",
+            ),
+            (
+                "team-a = [\"login-1\", \"login-1\"]",
+                "tags.\"team-a\": duplicate name `login-1` (line 14)",
+            ),
+            (
+                "Team-A = [\"login-1\"]",
+                "tags.\"Team-A\": must match ^[a-z][a-z0-9_-]{0,63}$ (line 14)",
+            ),
+            (
+                "team-a = \"login-1\"",
+                "tags.\"team-a\": expected an array of strings, found string (line 14)",
+            ),
+        ] {
+            let err = check("", &format!("[tags]\n{tag}\n")).unwrap_err();
+            assert_eq!(err, format!("gw.toml: {want}"), "{tag}");
+        }
     }
 
     #[test]
