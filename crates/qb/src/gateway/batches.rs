@@ -1042,6 +1042,7 @@ fn settle(
             usd,
             usd_source: usd.map(|_| UsdSource::Prices),
             tools: Vec::new(),
+            tag: None,
         };
         ledger.append(&line, now);
     }

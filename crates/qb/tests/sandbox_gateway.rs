@@ -100,6 +100,7 @@ fn finished(at: u64) -> UsageLine {
         usd: None,
         usd_source: None,
         tools: Vec::new(),
+        tag: None,
     }
 }
 

@@ -1084,7 +1084,7 @@ leaves no line. A line is a `UsageLine`, an attempt's or a batch line:
 {"at": 1800000004, "duration_ms": 3870, "request_id": "turn-1", "client": "client-a",
  "route": "chat", "step": 1, "login": "login-2", "model": "model-b", "outcome": "ok",
  "stop": "tool_use", "input": 1200, "output": 340, "cache_read": 8000, "cache_write": 0,
- "usd": 0.00564, "usd_source": "prices", "tools": ["read_file", "search"]}
+ "usd": 0.00564, "usd_source": "prices", "tools": ["read_file", "search"], "tag": "team-a"}
 {"at": 1800003600, "duration_ms": 0, "request_id": "msgbatch_01", "custom_id": "item-3",
  "batch": true, "client": "client-a", "route": "batch", "step": 0, "login": "key-1",
  "model": "model-b", "outcome": "ok", "stop": "end", "input": 1200, "output": 340,
@@ -1108,6 +1108,7 @@ leaves no line. A line is a `UsageLine`, an attempt's or a batch line:
 | `input`, `output`, `cache_read`, `cache_write` | the attempt's last `usage`, or the batch request's message `usage`; 0 when the vendor reported none |
 | `usd`, `usd_source` | USD of the attempt: the cost the vendor reported (`vendor`), else its usage at the model's `[prices]` entry (`prices`); on a batch line, its usage at half the model's `[prices]` entry (`prices`); both absent when there is neither |
 | `tools` | the sorted unique names of the attempt's tool calls, each cut to 64 bytes, at most 64; empty on a batch line |
+| `tag` | the turn's `tag`, on every attempt line of a tagged turn; absent on an untagged turn's line and on a batch line |
 
 No field holds prompt or answer text, thinking, tool arguments or results, headers or
 credentials. A line that cannot be appended is logged at error priority with the path; the turn
@@ -1126,7 +1127,7 @@ serve it. The parameters are those of `UsageQuery`:
 |---|---|
 | `from` | required; lines with an earlier `at` are left out |
 | `to` | default the time of the request; lines with `at` at or after it are left out; after `from` and at most 400 days later |
-| `group_by` | `client`, `login`, `model`, `route` or `tool`; absent, every line is one group |
+| `group_by` | `client`, `login`, `model`, `route`, `tool` or `tag`; absent, every line is one group |
 | `bucket` | `hour`, `day` or `month`, UTC; absent, the whole window is one bucket |
 
 The answer is a `UsageAnswer`: the window and grouping it used, one row per bucket and group that
@@ -1144,7 +1145,7 @@ not parse as a `UsageLine` or are longer than 64 KiB, which are left out:
 | Row field | Meaning |
 |---|---|
 | `start` | start of the row's UTC hour, day or calendar month, which can lie before `from`; `from` without `bucket` |
-| `group` | the row's client, login, model, route or tool name; absent without `group_by` |
+| `group` | the row's client, login, model, route, tool or tag name; absent without `group_by` |
 | `attempts` | lines counted |
 | `failed` | lines whose `outcome` is not `ok` |
 | `input`, `output`, `cache_read`, `cache_write` | sums of the lines' token counts |
@@ -1153,7 +1154,7 @@ not parse as a `UsageLine` or are longer than 64 KiB, which are left out:
 | `duration_ms` | sum of the lines' `duration_ms` |
 
 A batch line counts as one attempt like a turn's line. With `group_by=tool` a line counts once
-under each of its `tools` and lines without tools are left out, so the rows' sums overlap and do not add up to the window's totals. Sums saturate at
+under each of its `tools` and lines without tools are left out, so the rows' sums overlap and do not add up to the window's totals. With `group_by=tag` lines without a `tag`, batch lines among them, are left out. Sums saturate at
 the largest value of their type.
 
 The gateway reads `usage.file` and the rotated files `<file>.<stamp>` whose stamp is at or after

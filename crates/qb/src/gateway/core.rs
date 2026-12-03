@@ -98,6 +98,7 @@ pub struct Admitted {
     id: u64,
     client: String,
     request_id: String,
+    tag: Option<String>,
     config: Arc<GatewayConfig>,
     route: Route,
     cancel: CancelToken,
@@ -1187,6 +1188,7 @@ impl Gateway {
             id,
             client: client.to_owned(),
             request_id: req.request_id.clone(),
+            tag: req.tag.clone(),
             config,
             route,
             cancel,
@@ -1628,6 +1630,7 @@ impl Gateway {
             usd: usd.map(|u| u.0),
             usd_source: usd.map(|u| u.1),
             tools: relay.tools.iter().take(MAX_USAGE_TOOLS).cloned().collect(),
+            tag: turn.tag.clone(),
         };
         ledger.append(&line, now);
     }

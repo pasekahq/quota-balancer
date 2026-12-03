@@ -306,7 +306,8 @@ fn bucket_start(bucket: Option<UsageBucket>, from: u64, at: u64) -> u64 {
     }
 }
 
-/// The groups `line` counts under: none without `group_by`, each unique tool name for `tool`.
+/// The groups `line` counts under: none without `group_by`, each unique tool name for `tool`,
+/// none for `tag` on an untagged line.
 fn groups(group_by: Option<UsageGroupBy>, line: &UsageLine) -> Vec<Option<String>> {
     let one = |value: &String| vec![Some(value.clone())];
     match group_by {
@@ -319,6 +320,7 @@ fn groups(group_by: Option<UsageGroupBy>, line: &UsageLine) -> Vec<Option<String
             let tools: BTreeSet<&String> = line.tools.iter().collect();
             tools.into_iter().map(|t| Some(t.clone())).collect()
         }
+        Some(UsageGroupBy::Tag) => line.tag.iter().map(|t| Some(t.clone())).collect(),
     }
 }
 
@@ -383,6 +385,7 @@ mod tests {
             usd: None,
             usd_source: None,
             tools: Vec::new(),
+            tag: None,
         }
     }
 

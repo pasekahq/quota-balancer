@@ -18,7 +18,9 @@ made and verified is in [docs/release.md](docs/release.md).
   chain steps included, is limited to the route's logins the tag binds; the turn never moves to
   another login. A tag that is unknown or binds no login of the route, and a `dead` answer of
   `qbd` for its logins, end the turn with the new class `no_login_for_tag` (503, not
-  retryable). `openapi-gateway.json` 1.1.0.
+  retryable).
+- **Usage per tag**: each usage ledger line of a tagged turn's attempts carries its `tag`, and
+  `GET /v1/model/usage` groups by it with `group_by=tag`. `openapi-gateway.json` 1.2.0.
 
 ## [0.3.0] - 2026-11-30
 
