@@ -508,6 +508,7 @@ and the body `{"error": {"message", "type", "param", "code"}}`:
 | `overloaded` | 429 | `requests` | `rate_limit_exceeded` | `retry-after` when known |
 | `unavailable` | 503 | `server_error` | `upstream_unavailable` | `retry-after` when known |
 | `no_route` | 503 | `server_error` | `no_route` | `x-should-retry: false` |
+| `no_login_for_tag` | 503 | `server_error` | `no_login_for_tag` | `x-should-retry: false` |
 | `auth` | 502 | `server_error` | `upstream_auth_failed` | `x-should-retry: false` |
 | `bad_request` | 400 | `invalid_request_error` | `null` | — |
 | `context_too_long` | 400 | `invalid_request_error` | `context_length_exceeded` | — |
@@ -522,9 +523,9 @@ Errors inside a stream are labelled the same way, measured from the encoder's `c
 A vendor rejecting the gateway's credential is `502`, not `401`: to an SDK a `401` means the
 client's own key is wrong. `overloaded` is what the core makes of a vendor's rate limit or overload back-off, so it is a
 429 here as on the C4 front, in the shape of OpenAI's own request rate limit.
-`auth`, `cancelled` and `no_route` say `x-should-retry: false`, as OpenAI SDKs otherwise retry
-502, 409 and 503 and a retry would only meet the same rejected credentials, cancelled turn or
-empty route.
+`auth`, `cancelled`, `no_route` and `no_login_for_tag` say `x-should-retry: false`, as OpenAI
+SDKs otherwise retry 502, 409 and 503 and a retry would only meet the same rejected credentials,
+cancelled turn or empty route.
 
 `SseEncoder::started()` tells the front whether bytes went out; before that an error is an HTTP
 error answer. After it the error is in the stream: on the Chat front one

@@ -555,7 +555,7 @@ pub(super) fn submit(gateway: &Gateway, client: &str, body: &[u8]) -> Result<Bat
         pick.model.as_deref(),
         pick.login.as_deref(),
     ) else {
-        let e = unpickable(&pick, alias);
+        let e = unpickable(&pick, alias, None);
         return Err((e.class.http_status(), e));
     };
     let Some(entry) = config.login(login).filter(|l| logins.contains(&l.name)) else {

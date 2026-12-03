@@ -250,6 +250,7 @@ pub fn error_kind(e: &GatewayError, now: u64) -> (&'static str, Option<&'static 
         ErrorClass::ContextTooLong => ("invalid_request_error", Some("context_length_exceeded")),
         ErrorClass::Cancelled => ("server_error", Some("cancelled")),
         ErrorClass::NoRoute => ("server_error", Some("no_route")),
+        ErrorClass::NoLoginForTag => ("server_error", Some("no_login_for_tag")),
     }
 }
 
@@ -265,6 +266,7 @@ pub fn error_body(e: &GatewayError, now: u64) -> ErrorBody {
         ErrorClass::ContextTooLong => "the conversation does not fit the model's context length",
         ErrorClass::Cancelled => "the turn was cancelled",
         ErrorClass::NoRoute => "the route has no candidate that can run",
+        ErrorClass::NoLoginForTag => "no login of the tag can run the route",
     };
     let message = e
         .message
@@ -299,15 +301,15 @@ fn wait_s(e: &GatewayError, now: u64) -> Option<u64> {
 ///   [`QUOTA_RETRY_AFTER_S`]; up to [`NO_RETRY_AFTER_S`] a `rate_limit_exceeded`, beyond it
 ///   `insufficient_quota` with `x-should-retry: false`;
 /// - `overloaded`: 429 `rate_limit_exceeded` with the vendor's `retry-after`;
-/// - `unavailable` and `no_route`: 503; `auth`, which is the vendor rejecting the
+/// - `unavailable`, `no_route` and `no_login_for_tag`: 503; `auth`, which is the vendor rejecting the
 ///   gateway's credential and not the client's, 502;
 /// - `bad_request`, `context_too_long` (`context_length_exceeded`): 400; `cancelled`: 409;
-/// - `auth`, `cancelled` and `no_route` also carry `x-should-retry: false`.
+/// - `auth`, `cancelled`, `no_route` and `no_login_for_tag` also carry `x-should-retry: false`.
 pub fn error_response(e: &GatewayError, now: u64) -> ErrorResponse {
     let status = match e.class {
         // A vendor back-off is `overloaded` in the core, a 429 on the C4 front too.
         ErrorClass::QuotaExhausted | ErrorClass::Overloaded => 429,
-        ErrorClass::Unavailable | ErrorClass::NoRoute => 503,
+        ErrorClass::Unavailable | ErrorClass::NoRoute | ErrorClass::NoLoginForTag => 503,
         ErrorClass::Auth => 502,
         ErrorClass::BadRequest | ErrorClass::ContextTooLong => 400,
         ErrorClass::Cancelled => 409,
@@ -316,7 +318,10 @@ pub fn error_response(e: &GatewayError, now: u64) -> ErrorResponse {
     let should_retry = match e.class {
         ErrorClass::QuotaExhausted => retry_after.is_some_and(|s| s > NO_RETRY_AFTER_S),
         // A retry hits the same rejected credentials, cancelled turn or empty route.
-        ErrorClass::Auth | ErrorClass::Cancelled | ErrorClass::NoRoute => true,
+        ErrorClass::Auth
+        | ErrorClass::Cancelled
+        | ErrorClass::NoRoute
+        | ErrorClass::NoLoginForTag => true,
         _ => false,
     }
     .then_some(false);

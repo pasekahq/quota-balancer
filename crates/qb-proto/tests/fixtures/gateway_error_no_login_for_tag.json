@@ -1,0 +1,1 @@
+{"type": "error", "error": {"class": "no_login_for_tag", "retryable": false, "message": "tag `team-a` has no login of route `chat`"}}

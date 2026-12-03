@@ -64,6 +64,7 @@ fn turn(effort: Effort) -> TurnRequest {
         session_key: Some("conv-7".into()),
         cache: Some(CacheMode::Auto),
         request_id: "turn-1".into(),
+        tag: None,
     }
 }
 

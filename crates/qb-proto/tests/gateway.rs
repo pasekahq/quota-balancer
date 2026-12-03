@@ -68,6 +68,9 @@ fn turn_requests() {
     let hour: TurnRequest = roundtrip("gateway_turn_request_cache_1h.json");
     assert_eq!(hour.validate(), Ok(()));
     assert_eq!(hour.cache, Some(CacheMode::Auto1h));
+    let tagged: TurnRequest = roundtrip("gateway_turn_request_tag.json");
+    assert_eq!(tagged.validate(), Ok(()));
+    assert_eq!(tagged.tag.as_deref(), Some("team-a"));
     let native: TurnRequest = roundtrip("gateway_turn_request_native.json");
     assert_eq!(native.validate(), Ok(()));
     assert_eq!(native.messages[1].role, Role::System);
@@ -134,6 +137,10 @@ fn errors_routes_cancel() {
     for (name, class) in [
         ("gateway_error_cancelled.json", ErrorClass::Cancelled),
         ("gateway_error_no_route.json", ErrorClass::NoRoute),
+        (
+            "gateway_error_no_login_for_tag.json",
+            ErrorClass::NoLoginForTag,
+        ),
     ] {
         let StreamEvent::Error { error } = roundtrip(name) else {
             panic!("not an error event");
@@ -610,6 +617,7 @@ fn around(block: Block) -> TurnRequest {
         session_key: None,
         cache: None,
         request_id: "turn-1".into(),
+        tag: None,
     }
 }
 
@@ -880,7 +888,7 @@ fn typed_enums() -> Vec<(String, Vec<String>)> {
 }
 
 /// Every [`ErrorClass`].
-fn every_class() -> [ErrorClass; 8] {
+fn every_class() -> [ErrorClass; 9] {
     every!(ErrorClass:
         QuotaExhausted,
         Auth,
@@ -890,6 +898,7 @@ fn every_class() -> [ErrorClass; 8] {
         ContextTooLong,
         Cancelled,
         NoRoute,
+        NoLoginForTag,
     )
 }
 

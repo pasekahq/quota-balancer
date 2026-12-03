@@ -217,6 +217,34 @@ fn untried_logins(
     }
 }
 
+/// The logins of `route` that the tag `name` of `config` binds.
+///
+/// # Errors
+/// `no_login_for_tag` when `config` has no such tag or it binds none of the route's logins.
+fn tagged_logins(
+    config: &GatewayConfig,
+    route: &Route,
+    name: &str,
+) -> Result<Vec<String>, GatewayError> {
+    let no_login = |m: String| GatewayError::new(ErrorClass::NoLoginForTag, false, m);
+    let tag = config
+        .tag(name)
+        .ok_or_else(|| no_login(format!("unknown tag `{name}`")))?;
+    let pool: Vec<String> = tag
+        .logins
+        .iter()
+        .filter(|l| route.logins.as_ref().is_none_or(|r| r.contains(l)))
+        .cloned()
+        .collect();
+    if pool.is_empty() {
+        return Err(no_login(format!(
+            "tag `{name}` binds no login of route `{}`",
+            route.alias
+        )));
+    }
+    Ok(pool)
+}
+
 /// The qbd outcome and the client's error class of a failure of `kind`.
 fn classify(kind: FailureKind) -> (Outcome, ErrorClass) {
     match kind {
@@ -1108,18 +1136,23 @@ impl Gateway {
         })
     }
 
-    /// Admits `client`'s turn `req`: valid, a known route, images inline, its `request_id` not
-    /// running, and fewer than `max_turns` turns running.
+    /// Admits `client`'s turn `req`: valid, a known route, a known tag sharing a login with the
+    /// route, images inline, its `request_id` not running, and fewer than `max_turns` turns
+    /// running. A tagged turn's route keeps as `logins` only the tag's.
     ///
     /// # Errors
-    /// `bad_request` for an invalid request, `overloaded` at the turn limit.
+    /// `bad_request` for an invalid request, `no_login_for_tag` for a tag without a login of the
+    /// route, `overloaded` at the turn limit.
     pub fn admit(&self, client: &str, req: &TurnRequest) -> Result<Admitted, GatewayError> {
         req.validate().map_err(|e| bad_request(e.0))?;
         let config = self.config();
-        let route = config
+        let mut route = config
             .route(&req.route)
             .ok_or_else(|| bad_request(format!("unknown route alias `{}`", req.route)))?
             .clone();
+        if let Some(name) = &req.tag {
+            route.logins = Some(tagged_logins(&config, &route, name)?);
+        }
         let by_path = |b: &Block| matches!(b, Block::Image { path: Some(_), .. });
         if req.messages.iter().flat_map(|m| &m.content).any(by_path) {
             return Err(bad_request(
@@ -1266,7 +1299,7 @@ impl Gateway {
             pick.login.clone(),
         ) else {
             if !turn.route.chain.is_empty() {
-                let error = unpickable(&pick, &turn.route.alias);
+                let error = unpickable(&pick, &turn.route.alias, req.tag.as_deref());
                 return Err(next_step(&turn.route, progress, error, emit));
             }
             let error = match progress.tried.last() {
@@ -1281,7 +1314,7 @@ impl Gateway {
                     let message = format!("no other {other} for route `{}`", turn.route.alias);
                     GatewayError::new(last.class, retryable(last.class), message)
                 }
-                _ => unpickable(&pick, &turn.route.alias),
+                _ => unpickable(&pick, &turn.route.alias, req.tag.as_deref()),
             };
             let what = format!("{} ({})", error.class.as_str(), pick.reason);
             return Err(fail(emit, error, progress, &what));
@@ -2429,13 +2462,20 @@ fn nearest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// The error for a pick that is not `run`: `quota_exhausted` until the `retry_after` of a
-/// `wait`, `no_route` for `dead`.
-pub(super) fn unpickable(p: &PickResponse, alias: &str) -> GatewayError {
+/// `wait`, `no_route` for `dead`, `no_login_for_tag` for `dead` on the logins of `tag`.
+pub(super) fn unpickable(p: &PickResponse, alias: &str, tag: Option<&str>) -> GatewayError {
     if p.decision == Decision::Wait {
         let message = format!("every candidate of route `{alias}` waits ({})", p.reason);
         let mut e = GatewayError::new(ErrorClass::QuotaExhausted, true, message);
         e.resets_at = p.retry_after;
         return e;
+    }
+    if let Some(tag) = tag {
+        let message = format!(
+            "no login of tag `{tag}` can run route `{alias}` ({})",
+            p.reason
+        );
+        return GatewayError::new(ErrorClass::NoLoginForTag, false, message);
     }
     let message = format!("qbd has no candidate for route `{alias}` ({})", p.reason);
     GatewayError::new(ErrorClass::NoRoute, false, message)

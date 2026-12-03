@@ -747,6 +747,103 @@ fn a_usage_limit_before_the_first_event_moves_to_the_next_login() {
     assert_eq!(s.leases, Vec::new());
 }
 
+/// A route of [`QBD`]'s role `gateway` limited to login-1, and a tag of each login.
+const TAGS: &str = "[[routes]]\nalias = \"only-1\"\nrole = \"gateway\"\ndifficulty = 1\n\
+                    logins = [\"login-1\"]\n\
+                    [tags]\nteam-1 = [\"login-1\"]\nteam-2 = [\"login-2\"]\n";
+
+/// A [`rig`] with [`TAGS`].
+fn tag_rig() -> Rig {
+    rig_as(4, &key_files(), TAGS, own_uid())
+}
+
+/// A turn on route `alias` with the tag `tag`.
+fn tagged(alias: &str, tag: &str, request_id: &str) -> Value {
+    let mut body = turn_on(alias, request_id);
+    body["tag"] = json!(tag);
+    body
+}
+
+#[test]
+fn a_tagged_turn_runs_on_its_tag_s_login_while_another_login_of_the_route_is_free() {
+    let r = tag_rig();
+    let (_, _, events) = turn(&r.gw, &tagged("chat", "team-2", "turn-1"));
+    assert_eq!(kinds(&events), ["route login-2", "text_delta", "stop End"]);
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-2"));
+    assert_eq!(
+        kinds(&events),
+        ["route login-1", "text_delta", "stop End"],
+        "login-1 is free and picked first without a tag"
+    );
+    assert_eq!(logins_called(&r), ["login-2", "login-1"]);
+}
+
+#[test]
+fn a_tag_unknown_or_without_a_login_of_the_route_is_refused_without_a_pick() {
+    let r = tag_rig();
+    for (alias, tag) in [("only-1", "team-2"), ("chat", "team-9")] {
+        let body = tagged(alias, tag, "turn-1").to_string();
+        let (status, e) = rejection(&r.gw, "POST", paths::MODEL_TURN, &body);
+        assert_eq!(
+            (status, e.class, e.retryable),
+            (503, ErrorClass::NoLoginForTag, false),
+            "{alias} {tag}"
+        );
+        assert_eq!(e.tried, [], "{alias} {tag}");
+    }
+    let body = tagged("chat", "Team-1", "turn-1").to_string();
+    let (status, e) = rejection(&r.gw, "POST", paths::MODEL_TURN, &body);
+    assert_eq!((status, e.class), (400, ErrorClass::BadRequest));
+    assert_eq!(logins_called(&r), Vec::<String>::new());
+    assert_eq!(state(&r.qbd).leases, []);
+
+    let (_, _, events) = turn(&r.gw, &tagged("spare", "team-1", "turn-2"));
+    assert_eq!(
+        kinds(&events),
+        ["error NoLoginForTag"],
+        "qbd answers dead for the tag's logins on a pin of vendor-b"
+    );
+    assert!(!last_error(&events).retryable);
+    assert_eq!(logins_called(&r), Vec::<String>::new());
+}
+
+#[test]
+fn a_tagged_turn_whose_login_fails_never_moves_to_a_login_outside_its_tag() {
+    let r = tag_rig();
+    let resets = unix_now() + 3600;
+    r.fake.script("login-1", usage_limit(resets));
+    for request_id in ["turn-1", "turn-2"] {
+        let (_, _, events) = turn(&r.gw, &tagged("chat", "team-1", request_id));
+        assert_eq!(kinds(&events), ["error QuotaExhausted"], "{request_id}");
+        assert_eq!(last_error(&events).resets_at, Some(resets), "{request_id}");
+    }
+    r.fake.script(
+        "login-2",
+        Script::Fail(Vec::new(), FailureKind::Unavailable, Vec::new()),
+    );
+    let (_, _, events) = turn(&r.gw, &tagged("chat", "team-2", "turn-3"));
+    assert_eq!(kinds(&events), ["error Unavailable"]);
+    assert_eq!(
+        tried(last_error(&events)),
+        [("login-2".to_owned(), ErrorClass::Unavailable)]
+    );
+    assert_eq!(
+        logins_called(&r),
+        ["login-1", "login-2"],
+        "each tag's login once, never the other free login"
+    );
+    assert_eq!(state(&r.qbd).leases, []);
+}
+
+#[test]
+fn an_untagged_turn_moves_across_every_login_of_its_route_beside_tags() {
+    let r = tag_rig();
+    r.fake.script("login-1", usage_limit(unix_now() + 3600));
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-1"));
+    assert_eq!(kinds(&events), ["route login-2", "text_delta", "stop End"]);
+    assert_eq!(logins_called(&r), ["login-1", "login-2"]);
+}
+
 #[test]
 fn a_failure_after_the_first_event_is_an_error_event() {
     let r = rig();

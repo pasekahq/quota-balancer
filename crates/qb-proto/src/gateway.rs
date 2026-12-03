@@ -44,6 +44,9 @@ pub struct TurnRequest {
     pub cache: Option<CacheMode>,
     /// Client-chosen id of the turn, unique among the client's running turns.
     pub request_id: String,
+    /// Tag of the gateway config whose logins alone may run the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
 }
 
 /// Reasoning effort.
@@ -339,6 +342,9 @@ impl TurnRequest {
         if !is_alias(&self.route) {
             return fail("`route` must match ^[a-z][a-z0-9_-]{0,63}$".into());
         }
+        if self.tag.as_deref().is_some_and(|t| !is_alias(t)) {
+            return fail("`tag` must match ^[a-z][a-z0-9_-]{0,63}$".into());
+        }
         if !is_name(&self.request_id) {
             return fail("`request_id` must match ^[A-Za-z0-9_-]{1,64}$".into());
         }
@@ -541,6 +547,8 @@ pub enum ErrorClass {
     Cancelled,
     /// qbd has no candidate the route can ever run on (`dead`).
     NoRoute,
+    /// The turn's `tag` is unknown, or none of its logins can ever run the route.
+    NoLoginForTag,
 }
 
 impl ErrorClass {
@@ -555,6 +563,7 @@ impl ErrorClass {
             Self::ContextTooLong => "context_too_long",
             Self::Cancelled => "cancelled",
             Self::NoRoute => "no_route",
+            Self::NoLoginForTag => "no_login_for_tag",
         }
     }
 
@@ -566,7 +575,7 @@ impl ErrorClass {
             Self::Cancelled => 409,
             Self::QuotaExhausted | Self::Overloaded => 429,
             Self::Unavailable => 502,
-            Self::NoRoute => 503,
+            Self::NoRoute | Self::NoLoginForTag => 503,
         }
     }
 }

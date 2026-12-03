@@ -11,6 +11,15 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+### Added
+
+- **Turn tags**: a `TurnRequest` may name a `tag` of the gateway config's new `[tags]` table,
+  which binds each tag to 1 to 32 of its logins. Every pick of a tagged turn, its retries and
+  chain steps included, is limited to the route's logins the tag binds; the turn never moves to
+  another login. A tag that is unknown or binds no login of the route, and a `dead` answer of
+  `qbd` for its logins, end the turn with the new class `no_login_for_tag` (503, not
+  retryable). `openapi-gateway.json` 1.1.0.
+
 ## [0.3.0] - 2026-11-30
 
 Hybrid post-quantum key exchange on every outbound TLS connection, a quota reset for a login paid

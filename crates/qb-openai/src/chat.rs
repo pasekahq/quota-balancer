@@ -84,6 +84,7 @@ pub fn decode_request(
             .and_then(session_key),
         cache: Some(CacheMode::Auto),
         request_id: request_id.to_owned(),
+        tag: None,
     };
     turn.validate().map_err(|e| bad(e.0))?;
     Ok(FrontRequest {

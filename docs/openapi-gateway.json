@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "qb model gateway (C4)",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "The model gateway of quota-balancer, `qb gateway`: one model turn per request on a route alias, streamed as NDJSON events. The gateway picks a login through qbd, holds and refreshes its credential, moves to another login before the client has seen any event, and reports what it observed to qbd. Invariants: thinking blocks of another vendor than the picked one are dropped; tool-call ids pass through unchanged; vendor identity headers and prompt prefixes are added by the gateway, never by the client. Decisions: docs/adr/0001-model-gateway.md; prose contract: docs/api.md."
   },
   "x-transport": {
@@ -38,7 +38,7 @@
             }
           },
           "default": {
-            "description": "Rejected before the turn started: 400 invalid, 401 caller not allowed (`auth`), 411 no Content-Length, 413 head over 8 KiB or body over `max_request_bytes`, 429 turn or connection cap reached (`overloaded`, `retry_after`). 400, 411 and 413 are all class `bad_request`, not retryable. `class` is authoritative, the status is informative.",
+            "description": "Rejected before the turn started: 400 invalid, 401 caller not allowed (`auth`), 411 no Content-Length, 413 head over 8 KiB or body over `max_request_bytes`, 429 turn or connection cap reached (`overloaded`, `retry_after`), 503 `no_login_for_tag` for a `tag` the config does not declare or whose logins share none with the route's. 400, 411 and 413 are all class `bad_request`, not retryable. `class` is authoritative, the status is informative.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1033,6 +1033,11 @@
             "type": "string",
             "description": "Client-chosen id of this turn, unique among running turns; `POST /v1/model/cancel` names it.",
             "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "tag": {
+            "type": "string",
+            "description": "A tag of the gateway config's `[tags]`: every pick of the turn, retries and chain steps included, is limited to the route's logins that the tag binds, and the turn never runs on another login. `no_login_for_tag` when the tag is unknown, when none of its logins is the route's, or when qbd answers `dead` for them.",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$"
           }
         },
         "required": [
@@ -1626,7 +1631,7 @@
       },
       "ErrorClass": {
         "type": "string",
-        "description": "Failure class: `quota_exhausted` every candidate of the route waits for a reset or back-off (`resets_at` until when, retryable), `auth` a login or the caller was rejected, `unavailable` the vendor or qbd failed, `overloaded` back off (`retry_after`), `bad_request` the request is invalid, `context_too_long` the conversation does not fit the model, `cancelled` the turn was cancelled, `no_route` qbd has no candidate the route can ever run on.",
+        "description": "Failure class: `quota_exhausted` every candidate of the route waits for a reset or back-off (`resets_at` until when, retryable), `auth` a login or the caller was rejected, `unavailable` the vendor or qbd failed, `overloaded` back off (`retry_after`), `bad_request` the request is invalid, `context_too_long` the conversation does not fit the model, `cancelled` the turn was cancelled, `no_route` qbd has no candidate the route can ever run on, `no_login_for_tag` the turn's `tag` is unknown or none of its logins can ever run the route.",
         "enum": [
           "quota_exhausted",
           "auth",
@@ -1635,7 +1640,8 @@
           "bad_request",
           "context_too_long",
           "cancelled",
-          "no_route"
+          "no_route",
+          "no_login_for_tag"
         ]
       },
       "Error": {
