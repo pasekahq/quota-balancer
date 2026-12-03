@@ -38,6 +38,11 @@ made and verified is in [docs/release.md](docs/release.md).
   keeps its key refused like one without an answer, while one that failed before the connection
   was made frees it. An unusable credential is 500 `unavailable` and marks the login in `qbd` as
   a turn does, no longer a 502 reported `error`.
+- **Batch transfer bounds**: `qb batch submit`, `status` and `cancel` give up after 660 s, or
+  `--timeout <seconds>`, and exit 1 naming the socket instead of waiting forever; `qb batch
+  results` names stdout when writing to it fails instead of reporting a cut transfer. A results
+  body is no longer cut at 600 s while it keeps flowing; it breaks after 120 s without a byte, and
+  a caller who hangs up ends the vendor read at once.
 
 ## [0.3.0] - 2026-11-30
 

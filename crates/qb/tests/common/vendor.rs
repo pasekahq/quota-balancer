@@ -20,6 +20,8 @@ pub enum Answer {
     Hold(Vec<u8>),
     /// A 200 chunked stream that sends these bytes as one chunk and closes without the last one.
     Cut(Vec<u8>),
+    /// A 200 chunked stream that sends each piece as one chunk after the pause, then the last one.
+    Drip(Duration, Vec<Vec<u8>>),
     /// The answer, after a pause.
     After(Duration, Box<Answer>),
     /// The answer, once the test sends on the gate's sender or drops it.
@@ -211,6 +213,18 @@ fn answer_with(conn: &mut TcpStream, answer: Answer, closed: &Sender<Instant>) {
             conn.write_all(chunk.as_bytes()).unwrap();
             conn.write_all(&bytes).unwrap();
             conn.write_all(b"\r\n").unwrap();
+        }
+        Answer::Drip(pause, pieces) => {
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/binary\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+            conn.write_all(head.as_bytes()).unwrap();
+            for piece in pieces {
+                std::thread::sleep(pause);
+                conn.write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+                    .unwrap();
+                conn.write_all(&piece).unwrap();
+                conn.write_all(b"\r\n").unwrap();
+            }
+            conn.write_all(b"0\r\n\r\n").unwrap();
         }
         Answer::After(pause, answer) => {
             std::thread::sleep(pause);

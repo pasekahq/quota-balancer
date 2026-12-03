@@ -38,6 +38,7 @@ use super::tokens::{self, ClientTokens};
 use super::upstream::{
     CancelToken, Credential, Failure, FailureKind, Finished, Flow, Picked, Upstream,
 };
+use super::vendor;
 use super::{audit, config_edit, secret_body, usage};
 use crate::config::{BearerHash, Error};
 use crate::rewrite::{self, Unwritten, write_atomic};
@@ -166,6 +167,8 @@ pub struct Gateway {
     sign_in_expiry: u64,
     /// Seconds the clock of the spend counts and batch records is ahead of the system's.
     clock_offset: i64,
+    /// The bound of one batch request to the vendor and the silence that cuts a results body.
+    pub(super) batch_bounds: (Duration, Duration),
     /// The credential fingerprint of each login that qbd last took from an announcement.
     announced: Mutex<HashMap<String, String>>,
 }
@@ -579,6 +582,7 @@ impl Gateway {
             sign_ins: Mutex::new(Vec::new()),
             sign_in_expiry: SIGN_IN_EXPIRY_S,
             clock_offset: 0,
+            batch_bounds: (vendor::ATTEMPT_TIMEOUT, vendor::RESULTS_IDLE_TIMEOUT),
             announced: Mutex::new(HashMap::new()),
         })
     }
@@ -604,6 +608,15 @@ impl Gateway {
     #[must_use]
     pub fn clock_offset(mut self, seconds: i64) -> Self {
         self.clock_offset = seconds;
+        self
+    }
+
+    /// The gateway whose batch requests are bounded by `attempt` instead of
+    /// [`vendor::ATTEMPT_TIMEOUT`] and whose results bodies are cut by `idle` of silence instead
+    /// of [`vendor::RESULTS_IDLE_TIMEOUT`].
+    #[must_use]
+    pub fn batch_bounds(mut self, attempt: Duration, idle: Duration) -> Self {
+        self.batch_bounds = (attempt, idle);
         self
     }
 

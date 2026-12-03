@@ -1287,14 +1287,26 @@ as for a batch that already ended, answers its class with that class's status.
 The status, the results and the cancel take no pick and send no lease report to `qbd`; the
 status and the cancel leave the store as it is.
 
+Each vendor request of the create, the status and the cancel is bounded by 10 s for its connect
+and 600 s in all. A results body has no bound on its total time: the results request and the
+head of its answer are bounded by 600 s each, and a read of the answer that gets no byte for
+120 s breaks it, so a body that keeps flowing is copied whole and one that stalls ends as a cut
+transfer. While it reads the results the gateway watches the caller's connection: a caller who
+hangs up shuts the vendor connection down when the gateway's main thread sees the hang-up,
+without waiting for the 120 s.
+
 The CLI sends these four requests to the gateway on `--socket`. `qb batch submit --route <alias>
 --key <idempotency_key> <file>` reads `file` (`-` for stdin) as JSONL, one `BatchRequest`
 (`{"custom_id": ..., "params": {...}}`) per non-empty line, and posts them as one submit; a line
 that does not parse or a submit that does not validate exits 2, naming the line number or the
 `custom_id`, and nothing is sent. `qb batch status <batch_id>` and `qb batch cancel <batch_id>`
-print the answer. `qb batch results <batch_id>` writes the body of a 200 to stdout as it arrives
-and exits 0 after the last chunk; a cut transfer exits 1 with a message on stderr, the lines
-already written kept. Each prints a refusal's JSON and exits 1 on a non-2xx answer.
+print the answer. Submit, status and cancel wait 660 s for the answer, the gateway's 610 s
+bound of its vendor request and a margin for its calls to `qbd`, or `--timeout <seconds>`; with
+no answer by then they exit 1 naming the socket and the timeout. `qb batch results <batch_id>`
+writes the body of a 200 to stdout as it arrives and exits 0 after the last chunk; a cut transfer
+exits 1 with a message on stderr, the lines already written kept, and a write to stdout that
+fails, such as into a closed pipe, exits 1 naming stdout and the error. Each prints a refusal's
+JSON and exits 1 on a non-2xx answer.
 
 The first results read of a batch that reaches the end of the vendor's body settles the batch.
 As it copies the body the gateway reads each line's `custom_id`, `type`, and for a succeeded
@@ -1310,7 +1322,7 @@ settlement, like one at zero, still releases the reserve. A results read of an u
 holds the batch's settlement from before its results request until it settles or ends; a
 concurrent read of the same batch copies the body and settles nothing, and a read whose spend
 count or store write fails lets the hold go, so a later read settles the batch. A body that breaks, a caller
-that stops reading, or a line that does not parse as a result (logged once with the batch id and
+that stops reading or hangs up, or a line that does not parse as a result (logged once with the batch id and
 the line number; the copy goes on) settles nothing, and a later complete read settles the batch.
 A settled batch's later results reads copy the body and change nothing, also after a restart. A
 crash, or a store that cannot be written, before the record is marked leaves the batch unsettled
