@@ -347,9 +347,6 @@ gateway confined itself to the old one; restart the gateway`, which the gateway 
 of a turn that ends after such a load carries, and a batch call answers. The login stays marked
 unusable in `qbd` until the restarted gateway announces its credential.
 
-An OAuth token (`oauth_anthropic`, `chatgpt_oauth`) expiring within 60 s{"type": "api_key", "key": "..."}
-```
-
 An OAuth token (`oauth_anthropic`, `chatgpt_oauth`) expiring within 60 s, or rejected by the
 vendor, is refreshed and the file replaced atomically (temporary 0600 file in the same
 directory, fsync, rename, fsync of the directory); one refresh per file runs at a time, and a
