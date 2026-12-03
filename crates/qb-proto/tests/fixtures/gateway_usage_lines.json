@@ -14,7 +14,8 @@
     "output": 0,
     "cache_read": 0,
     "cache_write": 0,
-    "tools": []
+    "tools": [],
+    "tag": "team-a"
   },
   {
     "at": 1800000004,
@@ -33,7 +34,8 @@
     "cache_write": 0,
     "usd": 0.00564,
     "usd_source": "prices",
-    "tools": ["read_file", "search"]
+    "tools": ["read_file", "search"],
+    "tag": "team-a"
   },
   {
     "at": 1800000060,

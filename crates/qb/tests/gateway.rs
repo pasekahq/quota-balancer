@@ -43,7 +43,8 @@ use qb_proto::{
     ConfigStep, ErrorClass, GatewayError, LoginKeyAnswer, LoginOauthSigned, LoginOauthStarted,
     LoginSpend, LoginStatus, OauthPaste, Outcome, ReloadAnswer, RouteState, RouteStatus,
     RoutesAnswer, SpendAnswer, StateResponse, StopReason, StreamEvent, Thinking, ToolCall,
-    TurnRequest, Usage, UsageAnswer, UsageLine, UsageRow, UsdSource, WindowReport, paths,
+    TurnRequest, Usage, UsageAnswer, UsageGroupBy, UsageLine, UsageRow, UsdSource, WindowReport,
+    paths,
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -842,6 +843,38 @@ fn an_untagged_turn_moves_across_every_login_of_its_route_beside_tags() {
     let (_, _, events) = turn(&r.gw, &turn_body("turn-1"));
     assert_eq!(kinds(&events), ["route login-2", "text_delta", "stop End"]);
     assert_eq!(logins_called(&r), ["login-1", "login-2"]);
+}
+
+#[test]
+fn every_attempt_line_of_a_tagged_turn_carries_its_tag_and_an_untagged_turn_s_none() {
+    let ledger = temp_dir("usage").join("usage.jsonl");
+    let extra = format!(
+        "[tags]\nteam-1 = [\"login-1\", \"login-2\"]\n{}",
+        usage_table(&ledger, 1 << 20)
+    );
+    let r = rig_as(4, &key_files(), &extra, own_uid());
+    r.fake.script("login-1", usage_limit(unix_now() + 3600));
+    let (_, _, events) = turn(&r.gw, &tagged("chat", "team-1", "turn-1"));
+    assert_eq!(kinds(&events), ["route login-2", "text_delta", "stop End"]);
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-2"));
+    assert_eq!(kinds(&events), ["route login-2", "text_delta", "stop End"]);
+
+    let lines: Vec<_> = usage_lines(&ledger)
+        .into_iter()
+        .map(|l| (l.request_id, l.login, l.tag))
+        .collect();
+    let team = Some("team-1".to_owned());
+    assert_eq!(
+        lines,
+        [
+            ("turn-1".to_owned(), "login-1".to_owned(), team.clone()),
+            ("turn-1".to_owned(), "login-2".to_owned(), team),
+            ("turn-2".to_owned(), "login-2".to_owned(), None),
+        ]
+    );
+    let text = std::fs::read_to_string(&ledger).unwrap();
+    let untagged = text.lines().find(|l| l.contains("\"turn-2\"")).unwrap();
+    assert!(!untagged.contains("\"tag\""), "{untagged}");
 }
 
 #[test]
@@ -2968,6 +3001,7 @@ fn ledger_line(at: u64, edit: impl FnOnce(&mut UsageLine)) -> String {
         usd: None,
         usd_source: None,
         tools: Vec::new(),
+        tag: None,
     };
     edit(&mut line);
     serde_json::to_string(&line).unwrap()
@@ -3017,6 +3051,7 @@ fn usage_rig() -> Rig {
             l.usd_source = Some(UsdSource::Prices);
             l.tools = vec!["read_file".into(), "search".into()];
             l.duration_ms = 1000;
+            l.tag = Some("team-1".into());
         }),
         // 2024-02-29T00:00:00Z
         ledger_line(1_709_164_800, |l| {
@@ -3039,6 +3074,7 @@ fn usage_rig() -> Rig {
             l.usd_source = Some(UsdSource::Vendor);
             l.tools = vec!["search".into()];
             l.duration_ms = 300;
+            l.tag = Some("team-2".into());
         }),
         // 2024-03-01T00:00:00Z
         ledger_line(1_709_251_200, |l| {
@@ -3052,6 +3088,7 @@ fn usage_rig() -> Rig {
             l.usd_source = Some(UsdSource::Prices);
             l.tools = vec!["search".into(), "search".into()];
             l.duration_ms = 400;
+            l.tag = Some("team-1".into());
         }),
         // 2024-03-31T23:59:59Z
         ledger_line(1_711_929_599, |l| {
@@ -3171,6 +3208,27 @@ fn usage_rows_are_grouped_by_client_login_model_route_or_each_tool() {
         input,
         [100, 160],
         "an attempt counts once under each of its tools"
+    );
+}
+
+#[test]
+fn usage_rows_by_tag_sum_each_tag_s_lines_and_leave_untagged_lines_out() {
+    let r = usage_rig();
+    let answer = usage_answer(
+        &r.gw,
+        &format!("?from={USAGE_FROM}&to={USAGE_TO}&group_by=tag"),
+    );
+    assert_eq!(answer.group_by, Some(UsageGroupBy::Tag));
+    assert_eq!(answer.skipped, 0);
+    let rows: Vec<_> = answer
+        .rows
+        .iter()
+        .map(|r| (r.group.as_deref(), r.attempts, r.usd))
+        .collect();
+    assert_eq!(
+        rows,
+        [(Some("team-1"), 2, 0.625), (Some("team-2"), 1, 0.25)],
+        "the two untagged lines of the window count in no row"
     );
 }
 
@@ -3381,7 +3439,7 @@ fn a_bad_usage_query_or_too_many_rows_is_400_naming_the_cause() {
         ),
         (
             "?from=1&to=2&group_by=user".into(),
-            "`group_by` must be one of client, login, model, route, tool",
+            "`group_by` must be one of client, login, model, route, tool, tag",
         ),
         (
             "?from=1&to=2&bucket=week".into(),
@@ -12319,6 +12377,7 @@ fn a_complete_results_read_settles_the_succeeded_requests_once() {
         usd: Some(usd),
         usd_source: Some(UsdSource::Prices),
         tools: Vec::new(),
+        tag: None,
     };
     let first = Usage {
         input: 1000,

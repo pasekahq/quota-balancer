@@ -467,6 +467,8 @@ fn usage_lines() {
         ]
     );
     assert_eq!(lines[0].usd, None);
+    let tags: Vec<_> = lines.iter().map(|l| l.tag.as_deref()).collect();
+    assert_eq!(tags, [Some("team-a"), Some("team-a"), None, None]);
 }
 
 #[test]
@@ -789,7 +791,7 @@ fn every_event() -> [StreamEvent; 7] {
 /// of its qb-proto type.
 fn typed_enums() -> Vec<(String, Vec<String>)> {
     let schema = |name: &str| format!("/components/schemas/{name}");
-    let group_by = every!(UsageGroupBy: Client, Login, Model, Route, Tool);
+    let group_by = every!(UsageGroupBy: Client, Login, Model, Route, Tool, Tag);
     assert_eq!(group_by, UsageGroupBy::ALL, "`ALL` lists every grouping");
     let bucket = every!(UsageBucket: Hour, Day, Month);
     assert_eq!(bucket, UsageBucket::ALL, "`ALL` lists every bucket");

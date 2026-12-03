@@ -1125,6 +1125,9 @@ pub struct UsageLine {
     /// Sorted unique names of the attempt's tool calls, each at most [`MAX_NAME`] bytes, at most
     /// [`MAX_USAGE_TOOLS`].
     pub tools: Vec<String>,
+    /// The turn's `tag`; absent on an untagged turn's line and on a batch line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
 }
 
 /// What the rows of a usage aggregate are grouped by.
@@ -1142,16 +1145,19 @@ pub enum UsageGroupBy {
     /// Each tool name of the attempt; an attempt counts once under each and not at all without
     /// tools, so the rows' sums overlap.
     Tool,
+    /// The turn's tag; an attempt of an untagged turn counts in no row.
+    Tag,
 }
 
 impl UsageGroupBy {
     /// Every grouping, in wire order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Client,
         Self::Login,
         Self::Model,
         Self::Route,
         Self::Tool,
+        Self::Tag,
     ];
 
     /// The wire name, e.g. `login`.
@@ -1162,6 +1168,7 @@ impl UsageGroupBy {
             Self::Model => "model",
             Self::Route => "route",
             Self::Tool => "tool",
+            Self::Tag => "tag",
         }
     }
 }

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "qb model gateway (C4)",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "description": "The model gateway of quota-balancer, `qb gateway`: one model turn per request on a route alias, streamed as NDJSON events. The gateway picks a login through qbd, holds and refreshes its credential, moves to another login before the client has seen any event, and reports what it observed to qbd. Invariants: thinking blocks of another vendor than the picked one are dropped; tool-call ids pass through unchanged; vendor identity headers and prompt prefixes are added by the gateway, never by the client. Decisions: docs/adr/0001-model-gateway.md; prose contract: docs/api.md."
   },
   "x-transport": {
@@ -2244,13 +2244,14 @@
       },
       "UsageGroupBy": {
         "type": "string",
-        "description": "What usage rows are grouped by: the turn's `client`, the attempt's `login` or `model`, the turn's `route`, or each `tool` name of the attempt, under which an attempt counts once per name and not at all without tools, so the rows' sums overlap.",
+        "description": "What usage rows are grouped by: the turn's `client`, the attempt's `login` or `model`, the turn's `route`, each `tool` name of the attempt, under which an attempt counts once per name and not at all without tools, so the rows' sums overlap, or the turn's `tag`, under which an attempt of an untagged turn counts not at all.",
         "enum": [
           "client",
           "login",
           "model",
           "route",
-          "tool"
+          "tool",
+          "tag"
         ]
       },
       "UsageBucket": {
@@ -2274,7 +2275,7 @@
           },
           "group": {
             "type": "string",
-            "description": "The row's client, login, model, route or tool name; absent without `group_by`."
+            "description": "The row's client, login, model, route, tool or tag name; absent without `group_by`."
           },
           "attempts": {
             "type": "integer",
