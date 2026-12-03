@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use qb::auth::Gate;
 use qb::client::Streamed;
@@ -19,6 +20,7 @@ use qb::gateway::import::{self, HermesProvider, Source};
 use qb::gateway::oauth::OauthRefresher;
 use qb::gateway::openai_upstream::Openai;
 use qb::gateway::signin::SignIn;
+use qb::gateway::vendor::{ATTEMPT_TIMEOUT, CONNECT_TIMEOUT};
 use qb::hangup::Hangup;
 use qb::hooks::Runner;
 use qb::journal::{self, Journal};
@@ -57,16 +59,22 @@ COMMANDS:
     spend                               GET /v1/model/spend: the month's spend, cap and period
                                         end of each capped login of the gateway on --socket
     spend reset <LOGIN>                 POST /v1/model/spend/reset: set LOGIN's count to zero
-    batch submit --route ALIAS --key KEY <FILE>
+    batch submit --route ALIAS --key KEY [--timeout S] <FILE>
                                         POST /v1/model/batches: one Message Batch of the JSONL
                                         in FILE (- = stdin), one object of `custom_id` and
                                         `params` per non-empty line, checked before anything
                                         is sent; exit 2 naming a bad line or custom_id
-    batch status <BATCH_ID>             GET /v1/model/batches/<BATCH_ID>
+    batch status [--timeout S] <BATCH_ID>
+                                        GET /v1/model/batches/<BATCH_ID>
     batch results <BATCH_ID>            GET /v1/model/batches/<BATCH_ID>/results: write the
                                         result lines to stdout as they arrive; exit 1 when the
-                                        transfer is cut, keeping the lines written
-    batch cancel <BATCH_ID>             POST /v1/model/batches/<BATCH_ID>/cancel
+                                        transfer is cut, keeping the lines written, or when
+                                        stdout fails
+    batch cancel [--timeout S] <BATCH_ID>
+                                        POST /v1/model/batches/<BATCH_ID>/cancel
+                                        submit, status and cancel wait S seconds (default 660,
+                                        above the gateway's vendor bounds) for the answer;
+                                        exit 1 naming the socket when it does not come
     login import --config PATH --from FORMAT --source PATH [--provider P] [--entry E]
          [--var NAME] [--force] <LOGIN>
                                         copy the credential in the file --source into the
@@ -152,14 +160,21 @@ enum Call {
         route: String,
         key: String,
         file: PathBuf,
+        timeout: Duration,
     },
-    BatchStatus(String),
+    BatchStatus(String, Duration),
     BatchResults(String),
-    BatchCancel(String),
+    BatchCancel(String, Duration),
 }
 
 const BATCH_USAGE: &str = "expected `batch submit --route ALIAS --key KEY <FILE>` or \
                            `batch status|results|cancel <BATCH_ID>`";
+
+/// How long `qb batch submit|status|cancel` waits for the answer: above the gateway's bound of
+/// the one vendor request each makes, the margin covering its calls to qbd.
+const BATCH_TIMEOUT: Duration = CONNECT_TIMEOUT
+    .saturating_add(ATTEMPT_TIMEOUT)
+    .saturating_add(Duration::from_secs(50));
 
 struct Simulate {
     config: PathBuf,
@@ -228,7 +243,7 @@ fn parse(as_qbd: bool) -> Result<Args, lexopt::Error> {
     let mut operand: Option<OsString> = None;
     let mut spend_args: Vec<OsString> = Vec::new();
     let mut batch_args: Vec<OsString> = Vec::new();
-    let (mut batch_route, mut batch_key) = (None, None);
+    let (mut batch_route, mut batch_key, mut batch_timeout) = (None, None, None);
     let (mut at, mut sim_pick) = (None, None);
     let mut from_stream = None;
     let mut login_args: Vec<OsString> = Vec::new();
@@ -286,6 +301,13 @@ fn parse(as_qbd: bool) -> Result<Args, lexopt::Error> {
             Value(v) if sub == Some("batch") && batch_args.len() < 2 => batch_args.push(v),
             Long("route") if sub == Some("batch") => batch_route = Some(string(p.value()?)?),
             Long("key") if sub == Some("batch") => batch_key = Some(string(p.value()?)?),
+            Long("timeout") if sub == Some("batch") => {
+                let seconds: u64 = p.value()?.parse()?;
+                if seconds == 0 {
+                    return Err("--timeout must be at least 1 second".into());
+                }
+                batch_timeout = Some(Duration::from_secs(seconds));
+            }
             Value(v)
                 if sub == Some("login")
                     && (login_args.len() < 2
@@ -367,11 +389,17 @@ fn parse(as_qbd: bool) -> Result<Args, lexopt::Error> {
         },
         Some("batch") => {
             let [verb, operand] = <[OsString; 2]>::try_from(batch_args).map_err(|_| BATCH_USAGE)?;
-            match (string(verb)?.as_str(), batch_route, batch_key) {
+            let verb = string(verb)?;
+            if verb == "results" && batch_timeout.is_some() {
+                return Err("--timeout goes with `batch submit`, `status` and `cancel`".into());
+            }
+            let timeout = batch_timeout.unwrap_or(BATCH_TIMEOUT);
+            match (verb.as_str(), batch_route, batch_key) {
                 ("submit", Some(route), Some(key)) => Cmd::Call(Call::BatchSubmit {
                     route,
                     key,
                     file: PathBuf::from(operand),
+                    timeout,
                 }),
                 ("submit", _, _) => return Err("`batch submit` needs --route and --key".into()),
                 (_, Some(_), _) | (_, _, Some(_)) => {
@@ -387,9 +415,9 @@ fn parse(as_qbd: bool) -> Result<Args, lexopt::Error> {
                         .into());
                     }
                     Cmd::Call(match verb {
-                        "status" => Call::BatchStatus(id),
+                        "status" => Call::BatchStatus(id, timeout),
                         "results" => Call::BatchResults(id),
-                        "cancel" => Call::BatchCancel(id),
+                        "cancel" => Call::BatchCancel(id, timeout),
                         _ => return Err(BATCH_USAGE.into()),
                     })
                 }
@@ -566,12 +594,10 @@ fn run(args: Args) -> Result<ExitCode, String> {
                     client::call(socket, method, path, body, bearer.as_deref()),
                 )
             };
-            // The gateway's own vendor timeouts bound a batch request.
-            let parked = |method, path: &str, body: Option<&[u8]>| {
-                printed(
-                    socket,
-                    client::call_parked(socket, method, path, body, bearer.as_deref()),
-                )
+            let bounded = |method, path: &str, body: Option<&[u8]>, timeout| {
+                let answer =
+                    client::call_within(socket, method, path, body, bearer.as_deref(), timeout);
+                printed_in_time(socket, answer)
             };
             let batch = |id: &str, tail: &str| format!("{}/{id}{tail}", paths::MODEL_BATCHES);
             match call {
@@ -605,12 +631,20 @@ fn run(args: Args) -> Result<ExitCode, String> {
                     req.windows = event.windows;
                     send("POST", paths::REPORT, Some(&encode(&req)?))
                 }
-                Call::BatchSubmit { route, key, file } => {
+                Call::BatchSubmit {
+                    route,
+                    key,
+                    file,
+                    timeout,
+                } => {
                     let submit = batch_submit(route, key, &file)?;
-                    parked("POST", paths::MODEL_BATCHES, Some(&encode(&submit)?))
+                    let body = encode(&submit)?;
+                    bounded("POST", paths::MODEL_BATCHES, Some(&body), timeout)
                 }
-                Call::BatchStatus(id) => parked("GET", &batch(&id, ""), None),
-                Call::BatchCancel(id) => parked("POST", &batch(&id, "/cancel"), Some(b"")),
+                Call::BatchStatus(id, timeout) => bounded("GET", &batch(&id, ""), None, timeout),
+                Call::BatchCancel(id, timeout) => {
+                    bounded("POST", &batch(&id, "/cancel"), Some(b""), timeout)
+                }
                 Call::BatchResults(id) => {
                     batch_results(socket, bearer.as_deref(), &id, &batch(&id, "/results"))
                 }
@@ -683,7 +717,8 @@ fn batch_submit(route: String, key: String, file: &Path) -> Result<BatchSubmit, 
 }
 
 /// Copies the results of batch `id` at `path` to stdout as they arrive: exit 0 after the last
-/// chunk, 1 when the transfer is cut or the answer is not a 2xx, whose body is printed.
+/// chunk, 1 when the transfer is cut, stdout fails or the answer is not a 2xx, whose body is
+/// printed.
 ///
 /// # Errors
 /// The connection's error before the answer's head, naming `socket`.
@@ -702,7 +737,23 @@ fn batch_results(
             log::error(&format!("qb: results of batch {id} cut: {e}"));
             Ok(ExitCode::from(1))
         }
+        Streamed::Unwritten(e) => {
+            log::error(&format!("qb: results of batch {id}: stdout: {e}"));
+            Ok(ExitCode::from(1))
+        }
         Streamed::Refused(status, body) => printed(socket, Ok((status, body))),
+    }
+}
+
+/// [`printed`] of an `answer` from `socket` that may have timed out: exit 1 naming `socket` and
+/// the timeout.
+fn printed_in_time(socket: &Path, answer: io::Result<(u16, Vec<u8>)>) -> Result<ExitCode, String> {
+    match answer {
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            log::error(&format!("qb: {}: {e}", socket.display()));
+            Ok(ExitCode::from(1))
+        }
+        answer => printed(socket, answer),
     }
 }
 

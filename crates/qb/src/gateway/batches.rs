@@ -523,13 +523,15 @@ enum Fault {
 /// A batch object the vendor answered with 200, and the rate-limit windows of its answer.
 type Sent = Result<(MessageBatch, Vec<WindowReport>), Fault>;
 
-/// Sends a request of the Message Batches API at `path` below the base URL of `login`: a `POST`
-/// of `body`, else a `GET`. The vendor's 200 answer with its body unread.
+/// Sends a request of the Message Batches API at `path` below the base URL of `login` on an agent
+/// of `config` that `cancel` shuts down: a `POST` of `body`, else a `GET`. The vendor's 200
+/// answer with its body unread.
 fn request(
     gateway: &Gateway,
     login: &GatewayLogin,
     path: &str,
     body: Option<Vec<u8>>,
+    (config, cancel): (&ureq::config::Config, &CancelToken),
 ) -> Result<vendor::Answer, Fault> {
     let credential = gateway
         .credential(login, unix_now())
@@ -549,12 +551,10 @@ fn request(
         secret_header: AuthMode::ApiKey.secret_header(),
         body: body.unwrap_or_default(),
     };
-    let config = vendor::attempt_config();
-    let cancel = CancelToken::new();
     let sent = if post {
-        vendor::post(&config, request, credential.secret(), &cancel)
+        vendor::post(config, request, credential.secret(), cancel)
     } else {
-        vendor::get(&config, &request, credential.secret(), &cancel)
+        vendor::get(config, &request, credential.secret(), cancel)
     };
     let mut answer = sent.map_err(|b| {
         let message = redact(b.failure, &credential).message;
@@ -568,7 +568,7 @@ fn request(
         return Ok(answer);
     }
     let lost = |f: Failure| Fault::Lost(redact(f, &credential).message);
-    let body = answer.short_body(&cancel).map_err(lost)?;
+    let body = answer.short_body(cancel).map_err(lost)?;
     let f = limits::classify_response(answer.status, &answer.headers(), &body);
     let f = redact(anthropic::failure(f), &credential);
     if matches!(answer.status, 504 | 524) {
@@ -577,12 +577,14 @@ fn request(
     Err(Fault::Failed(f))
 }
 
-/// [`request`] whose 200 answer is a batch object.
+/// [`request`] whose 200 answer is a batch object, bounded by the gateway's batch attempt bound.
 fn call(gateway: &Gateway, login: &GatewayLogin, path: &str, body: Option<Vec<u8>>) -> Sent {
-    let mut answer = request(gateway, login, path, body)?;
+    let config = vendor::attempt_within(gateway.batch_bounds.0);
+    let cancel = CancelToken::new();
+    let mut answer = request(gateway, login, path, body, (&config, &cancel))?;
     let windows = limits::rate_limits(&answer.headers()).windows;
     let body = answer
-        .short_body(&CancelToken::new())
+        .short_body(&cancel)
         .map_err(|f| Fault::Lost(f.message))?;
     let batch = serde_json::from_slice::<MessageBatch>(&body)
         .map_err(|e| Fault::Lost(format!("the vendor answered 200 without a batch: {e}")))?;
@@ -933,7 +935,8 @@ pub(super) fn get(
 
 /// Answers `GET /v1/model/batches/{batch_id}/results` of `client`, the gateway's own uid when
 /// `own`: the body of the vendor's results of the ended batch, read as it arrives from the base
-/// URL of the login that created it.
+/// URL of the login that created it on a connection that `cancel` shuts down. A read that gets
+/// no byte within the gateway's idle bound fails; the body has no bound on its total time.
 ///
 /// # Errors
 /// As [`owned`] and [`read`]; 409 a batch that has not ended, the vendor's refusal, 502 no
@@ -943,6 +946,7 @@ pub(super) fn results<'g>(
     client: &str,
     own: bool,
     batch_id: &str,
+    cancel: &CancelToken,
 ) -> Result<Results<'g, impl Read>, Refused> {
     let record = owned(gateway, client, own, batch_id)?;
     let status = read(gateway, &record, batch_id)?;
@@ -960,22 +964,27 @@ pub(super) fn results<'g>(
     // Held from before the vendor request to the settlement, so a concurrent read settles
     // nothing.
     let unsettled = store.settling(batch_id);
-    let answer =
-        request(gateway, entry, &path, None).map_err(|f| fault_refused(gateway, entry, f))?;
+    let (attempt, idle) = gateway.batch_bounds;
+    let config = vendor::streaming_config(attempt, idle);
+    let answer = request(gateway, entry, &path, None, (&config, cancel))
+        .map_err(|f| fault_refused(gateway, entry, f))?;
     Ok(Results {
         gateway,
         batch_id: batch_id.to_owned(),
         body: answer.into_reader(),
+        cancel: cancel.clone(),
         unsettled,
     })
 }
 
-/// The vendor's results body of an ended batch, and the batch's record and the hold on its
-/// settlement while it is unsettled and no other read holds it.
+/// The vendor's results body of an ended batch, the token that ends its read when the caller
+/// hangs up, and the batch's record and the hold on its settlement while it is unsettled and no
+/// other read holds it.
 pub(super) struct Results<'g, R> {
     gateway: &'g Gateway,
     batch_id: String,
     body: R,
+    cancel: CancelToken,
     unsettled: Option<(Record, Settling<'g>)>,
 }
 
@@ -983,7 +992,7 @@ pub(super) struct Results<'g, R> {
 pub(super) enum Cut {
     /// The vendor's body broke.
     Vendor(io::Error),
-    /// The caller's side could not be written.
+    /// The caller's side could not be written, or the caller hung up.
     Caller,
 }
 
@@ -993,7 +1002,7 @@ impl<R: Read> Results<'_, R> {
     /// before it returns.
     ///
     /// # Errors
-    /// The body broke or `send` failed; nothing is settled.
+    /// The body broke, `send` failed or the caller hung up; nothing is settled.
     pub(super) fn copy(self, send: impl FnMut(&[u8]) -> io::Result<()>) -> Result<(), Cut> {
         let tee = Tee {
             body: self.body,
@@ -1001,13 +1010,23 @@ impl<R: Read> Results<'_, R> {
             cut: None,
         };
         let mut reader = BufReader::with_capacity(RESULTS_CHUNK, tee);
+        // A cancel shuts the vendor connection down, which may read as the end of the body.
+        let hung_up = || {
+            if self.cancel.is_cancelled() {
+                Err(Cut::Caller)
+            } else {
+                Ok(())
+            }
+        };
         let Some((record, hold)) = self.unsettled else {
-            return drain(&mut reader);
+            drain(&mut reader)?;
+            return hung_up();
         };
         let Ok(read) = read_results(&mut reader) else {
             return Err(cut_of(&mut reader));
         };
         drain(&mut reader)?;
+        hung_up()?;
         let id = &self.batch_id;
         match read {
             Ok(billed) => settle(self.gateway, (&record, &hold), id, billed),

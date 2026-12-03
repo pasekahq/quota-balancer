@@ -581,7 +581,7 @@ fn handle(mut stream: Conn, gateway: &Gateway, watch: &Watch, own_uid: u32, star
             return unreadable(&mut stream, &e, limit.get(), dialect.get());
         }
     };
-    if named(&mut stream, gateway, &req, &caller.name, uid, own_uid) {
+    if named(&mut stream, gateway, watch, &req, &caller, uid, own_uid) {
         // A batch submit may have stored a create of unknown outcome, whose expiry the main
         // thread sleeps until.
         watch.ring();
@@ -651,19 +651,20 @@ fn health(started: Instant) -> HealthResponse {
 }
 
 /// Answers `req` from `caller`, the peer of `uid`, when its path names a client or a login, an
-/// admin endpoint of the gateway's own uid `own_uid`, or is `/v1/model/batches` or a batch's;
-/// false for another path.
+/// admin endpoint of the gateway's own uid `own_uid`, or is `/v1/model/batches` or a batch's,
+/// whose results copy `watch` watches; false for another path.
 fn named(
     stream: &mut Conn,
     gateway: &Gateway,
+    watch: &Watch,
     req: &http::Request,
-    caller: &str,
+    caller: &Caller,
     uid: u32,
     own_uid: u32,
 ) -> bool {
     let actor = audit::uid_actor(uid);
     let own = uid == own_uid;
-    if batch(stream, gateway, req, caller, own) {
+    if batch(stream, gateway, watch, req, &caller.name, own) {
         return true;
     }
     if let Some((name, action)) = login_target_of(&req.path) {
@@ -877,10 +878,12 @@ fn batch_target(path: &str) -> Option<BatchTarget<'_>> {
 }
 
 /// Answers `req` of `caller`, the gateway's `own` uid or not, when its path is
-/// `/v1/model/batches` or one batch's; false for another path.
+/// `/v1/model/batches` or one batch's, whose results copy `watch` watches; false for another
+/// path.
 fn batch(
     stream: &mut Conn,
     gateway: &Gateway,
+    watch: &Watch,
     req: &http::Request,
     caller: &str,
     own: bool,
@@ -892,7 +895,7 @@ fn batch(
         (Method::Post, BatchTarget::All) => batches::submit(gateway, caller, &req.body),
         (Method::Get, BatchTarget::One(id)) => batches::get(gateway, caller, own, id),
         (Method::Get, BatchTarget::Results(id)) => {
-            batch_results(stream, gateway, caller, own, id);
+            batch_results(stream, gateway, watch, (caller, own), id);
             return true;
         }
         (Method::Post, BatchTarget::Cancel(_)) if !req.body.is_empty() => {
@@ -914,9 +917,25 @@ fn batch(
 /// not: a chunked NDJSON copy of the vendor's body, read and written [`RESULTS_CHUNK`] bytes at
 /// most at a time, which settles the batch at the body's end ([`batches::Results::copy`]). A body
 /// that breaks after the head went out closes the connection without the last chunk, so the
-/// caller sees a cut transfer.
-fn batch_results(stream: &mut Conn, gateway: &Gateway, caller: &str, own: bool, id: &str) {
-    let results = match batches::results(gateway, caller, own, id) {
+/// caller sees a cut transfer. `watch` watches the connection meanwhile, so a caller who hangs
+/// up shuts the vendor connection down.
+fn batch_results(
+    stream: &mut Conn,
+    gateway: &Gateway,
+    watch: &Watch,
+    (caller, own): (&str, bool),
+    id: &str,
+) {
+    let cancel = CancelToken::new();
+    let _watching = match watch.add(stream, cancel.clone(), None) {
+        Ok(w) => w,
+        Err(e) => {
+            let message = format!("cannot watch the connection: {e}");
+            let e = GatewayError::new(ErrorClass::Unavailable, true, message);
+            return reply(stream, e.class.http_status(), &e);
+        }
+    };
+    let results = match batches::results(gateway, caller, own, id, &cancel) {
         Ok(results) => results,
         Err((status, e)) => return reply(stream, status, &e),
     };
@@ -930,6 +949,11 @@ fn batch_results(stream: &mut Conn, gateway: &Gateway, caller: &str, own: bool, 
     match results.copy(|chunk| http::write_chunk(stream, chunk)) {
         Ok(()) => {
             let _ = http::write_stream_end(stream);
+        }
+        Err(_) if cancel.is_cancelled() => {
+            log::info(&format!(
+                "gateway: results of batch {id} for {caller} ended: the caller hung up"
+            ));
         }
         Err(batches::Cut::Vendor(e)) => log::warn(&format!(
             "gateway: results of batch {id} for {caller} broke: {e}"

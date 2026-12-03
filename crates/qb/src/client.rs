@@ -79,13 +79,38 @@ pub fn call_parked(
     Ok((answer.status, answer.body))
 }
 
+/// [`call`] that waits up to `timeout` for each read of the answer.
+///
+/// # Errors
+/// As [`call`]; a read that waits longer is [`io::ErrorKind::TimedOut`] naming `timeout`.
+pub fn call_within(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    bearer: Option<&str>,
+    timeout: Duration,
+) -> io::Result<(u16, Vec<u8>)> {
+    let stream = send(socket, method, path, body, bearer, None, Some(timeout))?;
+    let answer = receive(stream).map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no answer within {} s", timeout.as_secs()),
+        ),
+        _ => e,
+    })?;
+    Ok((answer.status, answer.body))
+}
+
 /// How a [`call_streamed`] ended once its head arrived.
 #[derive(Debug)]
 pub enum Streamed {
     /// A 2xx answer whose body was copied through its last chunk.
     Complete,
-    /// A 2xx answer whose copy stopped before the last chunk; what arrived before is copied.
+    /// A 2xx answer whose read stopped before the last chunk; what arrived before is copied.
     Cut(io::Error),
+    /// A 2xx answer whose copy stopped because writing to `out` failed.
+    Unwritten(io::Error),
     /// Any other answer: its status and its body, bounded as for [`call`].
     Refused(u16, Vec<u8>),
 }
@@ -139,15 +164,29 @@ pub fn call_streamed(
     }
     Ok(match copy_chunked(&mut r, out) {
         Ok(()) => Streamed::Complete,
-        Err(e) => Streamed::Cut(e),
+        Err(Broke::Read(e)) => Streamed::Cut(e),
+        Err(Broke::Write(e)) => Streamed::Unwritten(e),
     })
+}
+
+/// Which side of a [`copy_chunked`] failed.
+#[derive(Debug)]
+enum Broke {
+    Read(io::Error),
+    Write(io::Error),
+}
+
+impl From<io::Error> for Broke {
+    fn from(e: io::Error) -> Self {
+        Self::Read(e)
+    }
 }
 
 /// Copies the data of the chunked body `r` to `out`, flushing after each chunk.
 ///
 /// # Errors
-/// A body that ends before its last chunk, bad framing, and read or write errors.
-fn copy_chunked(r: &mut impl BufRead, out: &mut impl Write) -> io::Result<()> {
+/// A body that ends before its last chunk, bad framing, and read errors; write errors apart.
+fn copy_chunked(r: &mut impl BufRead, out: &mut impl Write) -> Result<(), Broke> {
     let mut line = Vec::new();
     loop {
         read_line(r, &mut line)?;
@@ -168,17 +207,17 @@ fn copy_chunked(r: &mut impl BufRead, out: &mut impl Write) -> io::Result<()> {
         while left > 0 {
             let buf = r.fill_buf()?;
             if buf.is_empty() {
-                return Err(cut());
+                return Err(cut().into());
             }
             let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-            out.write_all(&buf[..n])?;
+            out.write_all(&buf[..n]).map_err(Broke::Write)?;
             r.consume(n);
             left -= n as u64;
         }
-        out.flush()?;
+        out.flush().map_err(Broke::Write)?;
         read_line(r, &mut line)?;
         if !line.is_empty() {
-            return Err(framing("a chunk longer than its size"));
+            return Err(framing("a chunk longer than its size").into());
         }
     }
 }
@@ -264,7 +303,19 @@ fn exchange(
     if_match: Option<&str>,
     read_timeout: Option<Duration>,
 ) -> io::Result<Answer> {
-    let stream = send(socket, method, path, body, bearer, if_match, read_timeout)?;
+    receive(send(
+        socket,
+        method,
+        path,
+        body,
+        bearer,
+        if_match,
+        read_timeout,
+    )?)
+}
+
+/// Reads the answer from `stream` to its end.
+fn receive(stream: UnixStream) -> io::Result<Answer> {
     let mut raw = Vec::new();
     stream.take(MAX_RESPONSE).read_to_end(&mut raw)?;
     let mut headers = [httparse::EMPTY_HEADER; 32];
@@ -293,6 +344,10 @@ mod tests {
     fn copied(raw: &[u8]) -> (Vec<u8>, io::Result<()>) {
         let mut out = Vec::new();
         let result = copy_chunked(&mut BufReader::with_capacity(3, raw), &mut out);
+        let result = result.map_err(|e| match e {
+            Broke::Read(e) => e,
+            Broke::Write(e) => panic!("a write to a Vec failed: {e}"),
+        });
         (out, result)
     }
 

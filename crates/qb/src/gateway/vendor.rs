@@ -24,6 +24,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound of one attempt, from connect to the end of the stream.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Bound of the silence of a batch results body: a read that gets no byte for this long fails.
+pub const RESULTS_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Largest short body read: an error's, or a small JSON answer's.
 const MAX_SHORT_BODY: u64 = 64 << 10;
 
@@ -33,14 +36,31 @@ const READ_BYTES: usize = 16 << 10;
 /// The ureq config of an attempt: [`CONNECT_TIMEOUT`], [`ATTEMPT_TIMEOUT`], no proxy, no
 /// redirects, every status as an answer, and the hybrid post-quantum TLS of [`crate::pq_tls`].
 pub fn attempt_config() -> ureq::config::Config {
+    attempt_within(ATTEMPT_TIMEOUT)
+}
+
+/// [`attempt_config`] bounded by `attempt` instead of [`ATTEMPT_TIMEOUT`].
+pub(super) fn attempt_within(attempt: Duration) -> ureq::config::Config {
+    builder().timeout_global(Some(attempt)).build()
+}
+
+/// The config of a request whose body may flow for any time: [`attempt_config`] whose request
+/// and answer head are bounded by `attempt` each and whose body by `idle` of silence per read.
+pub(super) fn streaming_config(attempt: Duration, idle: Duration) -> ureq::config::Config {
+    builder()
+        .timeout_send_request(Some(attempt))
+        .timeout_recv_response(Some(attempt))
+        .timeout_per_read(Some(idle))
+        .build()
+}
+
+fn builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .proxy(None)
         .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_global(Some(ATTEMPT_TIMEOUT))
         .tls_config(crate::pq_tls::tls_config())
-        .build()
 }
 
 /// ureq's resolver with no deadline, so a lookup runs on the calling thread: given one, it

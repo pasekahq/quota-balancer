@@ -11408,7 +11408,7 @@ fn batch_file(dir: &Path) -> PathBuf {
 
 /// A gateway as `gateway_uid` with the Anthropic adapter, on the qbd `qbd`, its files in `dir`:
 /// the credential files `files`, the login keys `logins`, and `extra`: its top-level keys first,
-/// its tables appended; its spend clock `clock_offset` seconds ahead; its socket.
+/// its tables appended; made by `configure` of the one the config gives; its socket.
 fn batch_gateway(
     dir: &Path,
     qbd: &Path,
@@ -11416,7 +11416,7 @@ fn batch_gateway(
     logins: &[String; 2],
     extra: &str,
     gateway_uid: u32,
-    clock_offset: i64,
+    configure: impl FnOnce(Gateway) -> Gateway,
 ) -> PathBuf {
     credentials(dir, files);
     let (top, tables) = split_top(extra);
@@ -11424,9 +11424,7 @@ fn batch_gateway(
     let text = format!("{top}\n{toml}");
     let upstreams: Upstreams = vec![(Api::Anthropic, Box::new(Anthropic::new()))];
     let refresher = Box::new(Counting(Arc::default()));
-    serve_gateway_with(&text, upstreams, refresher, gateway_uid, None, |g| {
-        g.clock_offset(clock_offset)
-    })
+    serve_gateway_with(&text, upstreams, refresher, gateway_uid, None, configure)
 }
 
 /// A gateway with `[batches]` in its own directory, on a qbd of [`QBD`] and a scripted vendor;
@@ -11448,6 +11446,18 @@ fn batch_rig(
     gateway_uid: u32,
     records: &[Value],
 ) -> BatchRig {
+    batch_rig_with(files, logins, extra, gateway_uid, records, |g| g)
+}
+
+/// A [`batch_rig`] whose gateway is made by `configure` of the one the config gives.
+fn batch_rig_with(
+    files: &[(&str, String, u32)],
+    logins: impl Fn(&Vendor) -> [String; 2],
+    extra: &str,
+    gateway_uid: u32,
+    records: &[Value],
+    configure: impl FnOnce(Gateway) -> Gateway,
+) -> BatchRig {
     let vendor = Vendor::start();
     let dir = temp_dir("gwb");
     let qbd = start_qbd(&dir, QBD);
@@ -11459,7 +11469,15 @@ fn batch_rig(
         "{extra}\n[batches]\nfile = \"{}\"\n",
         batch_file(&dir).display()
     );
-    let gw = batch_gateway(&dir, &qbd, files, &logins(&vendor), &extra, gateway_uid, 0);
+    let gw = batch_gateway(
+        &dir,
+        &qbd,
+        files,
+        &logins(&vendor),
+        &extra,
+        gateway_uid,
+        configure,
+    );
     BatchRig {
         dir,
         qbd,
@@ -12059,7 +12077,7 @@ fn a_restarted_gateway_reads_the_batches_of_its_store() {
         &two_keys(&b.vendor),
         &store,
         own_uid(),
-        0,
+        |g| g,
     );
     b.vendor.answer(message_batch("msgbatch_01", true));
     let read = batch_status(batch_of(&restarted, "msgbatch_01"));
@@ -12353,6 +12371,105 @@ fn results_wait_for_the_batch_s_end_and_a_cut_body_stays_cut() {
     assert_eq!(chunks.concat(), prefix, "what arrived before the cut");
 }
 
+/// A [`BatchRig`] whose batch requests are bounded by `attempt` and whose results bodies are cut
+/// by `idle` of silence.
+fn bounded_batch_rig(attempt: Duration, idle: Duration) -> BatchRig {
+    batch_rig_with(&key_files(), two_keys, "", own_uid(), &[], |g| {
+        g.batch_bounds(attempt, idle)
+    })
+}
+
+/// A results line of `custom_id` that was canceled.
+fn canceled(custom_id: &str) -> Vec<u8> {
+    results_body(&[json!({"custom_id": custom_id, "result": {"type": "canceled"}})])
+}
+
+#[test]
+fn a_results_body_that_keeps_flowing_outlasts_the_attempt_bound_and_a_silent_one_is_cut() {
+    let (attempt, idle) = (Duration::from_secs(1), Duration::from_millis(1500));
+    let b = bounded_batch_rig(attempt, idle);
+    b.vendor.answer(message_batch("msgbatch_01", false));
+    batch_status(submit_batch(
+        &b.gw,
+        &batch_body("key-1", &["item-1", "item-2"]),
+    ));
+
+    let prefix = canceled("item-1");
+    b.vendor.answer(message_batch("msgbatch_01", true));
+    b.vendor.answer(Answer::Hold(prefix.clone()));
+    let started = Instant::now();
+    let (head, chunks, ended) = chunks_of(results_of(&b.gw, "msgbatch_01"));
+    let waited = started.elapsed();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(!ended, "a stalled body ends as a cut transfer");
+    assert_eq!(chunks.concat(), prefix, "what arrived before the stall");
+    assert!(
+        waited >= idle && waited < idle * 3,
+        "cut {waited:?} after the request, idle bound {idle:?}"
+    );
+    b.vendor
+        .closed
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(settled_of(&b, "msgbatch_01"), Value::Null, "unsettled");
+
+    let pieces: Vec<Vec<u8>> = (0..6).map(|i| canceled(&format!("item-{i}"))).collect();
+    b.vendor.answer(message_batch("msgbatch_01", true));
+    b.vendor
+        .answer(Answer::Drip(Duration::from_millis(300), pieces.clone()));
+    let started = Instant::now();
+    let (head, chunks, ended) = chunks_of(results_of(&b.gw, "msgbatch_01"));
+    assert!(
+        started.elapsed() > attempt,
+        "the body flowed past the bound"
+    );
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(ended, "the body ends with the last chunk");
+    assert_eq!(chunks.concat(), pieces.concat(), "the whole body");
+    assert!(
+        settled_of(&b, "msgbatch_01").is_object(),
+        "the batch settled"
+    );
+}
+
+#[test]
+fn a_caller_who_hangs_up_mid_body_ends_the_vendor_read_and_the_batch_stays_unsettled() {
+    let idle = Duration::from_secs(30);
+    let b = bounded_batch_rig(Duration::from_secs(60), idle);
+    b.vendor.answer(message_batch("msgbatch_01", false));
+    batch_status(submit_batch(&b.gw, &batch_body("key-1", &["item-1"])));
+    let prefix = canceled("item-1");
+    b.vendor.answer(message_batch("msgbatch_01", true));
+    b.vendor.answer(Answer::Hold(prefix.clone()));
+    let mut s = results_of(&b.gw, "msgbatch_01");
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !seen.windows(prefix.len()).any(|w| w == prefix) {
+        let n = s.read(&mut chunk).unwrap();
+        assert!(n > 0, "the answer ended before the first line");
+        seen.extend_from_slice(&chunk[..n]);
+    }
+    let hung_up = Instant::now();
+    drop(s);
+    let closed = b
+        .vendor
+        .closed
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let after = closed.duration_since(hung_up);
+    assert!(
+        after < Duration::from_secs(2),
+        "the vendor connection closed {after:?} after the hang-up, idle bound {idle:?}"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(settled_of(&b, "msgbatch_01"), Value::Null, "unsettled");
+    read_results(&b, &b.gw, "msgbatch_01", &prefix);
+    assert!(
+        settled_of(&b, "msgbatch_01").is_object(),
+        "the next complete read settles it"
+    );
+}
+
 /// A route whose only login is `login-1`, the capped login of [`settle_rig`].
 const CAPPED_ROUTE: &str = "\n[[routes]]\nalias = \"capped\"\nrole = \"gateway\"\ndifficulty = 1\nlogins = [\"login-1\"]\n";
 
@@ -12383,15 +12500,9 @@ fn settle_rig_at(records: &[Value], clock_offset: i64) -> BatchRig {
     );
     let [key_1, key_2] = two_keys(&vendor);
     let logins = [format!("{key_1}\nspend_cap = 10.0"), key_2];
-    let gw = batch_gateway(
-        &dir,
-        &qbd,
-        &key_files(),
-        &logins,
-        &extra,
-        own_uid(),
-        clock_offset,
-    );
+    let gw = batch_gateway(&dir, &qbd, &key_files(), &logins, &extra, own_uid(), |g| {
+        g.clock_offset(clock_offset)
+    });
     BatchRig {
         dir,
         qbd,
@@ -13396,5 +13507,88 @@ fn qb_batch_results_copies_the_body_and_fails_on_a_cut_transfer() {
         ran.stderr.contains("results of batch msgbatch_01 cut"),
         "{}",
         ran.stderr
+    );
+}
+
+#[test]
+fn qb_batch_submit_status_and_cancel_give_up_on_a_silent_gateway() {
+    let dir = temp_dir("gwt");
+    let socket = dir.join("silent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in listener.incoming() {
+            held.push(conn.unwrap());
+        }
+    });
+    let submit = [
+        "submit",
+        "--route",
+        "chat",
+        "--key",
+        "key-1",
+        "--timeout",
+        "1",
+        "-",
+    ];
+    let status = ["status", "--timeout", "1", "msgbatch_01"];
+    let cancel = ["cancel", "--timeout", "1", "msgbatch_01"];
+    for args in [&submit[..], &status, &cancel] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_qb"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("batch")
+            .args(args)
+            .env_remove("QB_BEARER_FILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let jsonl = batch_jsonl(&["item-1"]);
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(jsonl.as_bytes())
+            .unwrap();
+        let started = Instant::now();
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        let named = format!("{}: no answer within 1 s", socket.display());
+        assert!(stderr.contains(&named), "{args:?}: {stderr}");
+        assert_eq!(out.stdout, b"", "{args:?}");
+        assert!(started.elapsed() < Duration::from_secs(4), "{args:?}");
+    }
+}
+
+#[test]
+fn qb_batch_results_into_a_closed_pipe_fails_naming_stdout() {
+    let b = batch_rig(&key_files(), two_keys, "", own_uid(), &[]);
+    b.vendor.answer(message_batch("msgbatch_01", false));
+    batch_status(submit_batch(&b.gw, &batch_body("key-1", &["item-1"])));
+    b.vendor.answer(message_batch("msgbatch_01", true));
+    b.vendor.answer(results_answer(canceled("item-1")));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qb"))
+        .arg("--socket")
+        .arg(&b.gw)
+        .args(["batch", "results", "msgbatch_01"])
+        .env_remove("QB_BEARER_FILE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("qb: results of batch msgbatch_01: stdout: Broken pipe"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("cut"),
+        "a write failure is not a cut transfer: {stderr}"
     );
 }
