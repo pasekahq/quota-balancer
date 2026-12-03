@@ -182,6 +182,24 @@ fn bad_request(message: impl Into<String>) -> GatewayError {
     GatewayError::new(ErrorClass::BadRequest, false, message)
 }
 
+/// The spend answer of `login`: its `(spent, reserved, cap)` USD, each zero as `0.0`, never
+/// `-0.0`, and `period_end`.
+fn login_spend(
+    login: &str,
+    (spent, reserved, cap): (f64, f64, f64),
+    period_end: u64,
+) -> LoginSpend {
+    // `-0.0 + 0.0` is `0.0`; an empty `f64` sum is `-0.0`.
+    let usd = |v: f64| v + 0.0;
+    LoginSpend {
+        login: login.to_owned(),
+        spent_usd: usd(spent),
+        reserved_usd: Some(usd(reserved)),
+        cap_usd: usd(cap),
+        period_end,
+    }
+}
+
 fn retryable(class: ErrorClass) -> bool {
     matches!(class, ErrorClass::Overloaded | ErrorClass::Unavailable)
 }
@@ -1758,24 +1776,24 @@ impl Gateway {
                 let cap = l.spend_cap?;
                 let reserved = self.reserved(&l.name, now);
                 let mut ledger = lock(self.ledger());
-                Some(LoginSpend {
-                    login: l.name.clone(),
-                    spent_usd: ledger.spent(&l.name, now),
-                    reserved_usd: Some(reserved),
-                    cap_usd: cap,
-                    period_end: ledger.period_end(now),
-                })
+                let spent = ledger.spent(&l.name, now);
+                Some(login_spend(
+                    &l.name,
+                    (spent, reserved, cap),
+                    ledger.period_end(now),
+                ))
             })
             .collect();
         SpendAnswer { logins }
     }
 
-    /// Sets the count of `login` to zero for `actor` and tells qbd, so the login runs again;
-    /// records one audit entry either way.
+    /// Sets the count of `login` to zero and releases the reserves of its lost batch creates for
+    /// `actor`, and tells qbd, so the login runs again; records one audit entry either way.
     ///
     /// # Errors
     /// `bad_request` when the current config gives `login` no `spend_cap`, `unavailable` when
-    /// the spend file cannot be written; the count is zero in memory either way.
+    /// the spend file or the batch store cannot be written; the count is zero and the reserves
+    /// released in memory either way.
     pub fn reset_spend(&self, actor: &str, login: &str) -> Result<LoginSpend, GatewayError> {
         let reset = self.reset_count(login);
         let entry = audit::entry(actor, AuditAction::SpendReset, Some(login.to_owned()));
@@ -1800,21 +1818,27 @@ impl Gateway {
         };
         let now = unix_now();
         let written = lock(self.ledger()).reset(login, now);
+        let released = self
+            .batches
+            .as_ref()
+            .map_or(Ok(()), |s| s.release_lost(login));
         self.publish_spend(login, Some(cap));
         if let Err(e) = written {
             log::error(&format!("gateway: spend reset of {login}: {e}"));
             let message = format!("the count of `{login}` is zero but not saved");
             return Err(GatewayError::new(ErrorClass::Unavailable, true, message));
         }
+        if let Err(e) = released {
+            log::error(&format!(
+                "gateway: spend reset of {login}: batch store: {e}"
+            ));
+            let message = format!("the lost batch creates of `{login}` are released but not saved");
+            return Err(GatewayError::new(ErrorClass::Unavailable, true, message));
+        }
         log::info(&format!("gateway: spend of {login} reset"));
         let period_end = lock(self.ledger()).period_end(now);
-        Ok(LoginSpend {
-            login: login.to_owned(),
-            spent_usd: 0.0,
-            reserved_usd: Some(self.reserved(login, now)),
-            cap_usd: cap,
-            period_end,
-        })
+        let reserved = self.reserved(login, now);
+        Ok(login_spend(login, (0.0, reserved, cap), period_end))
     }
 
     /// Each route alias, sorted, with the state of the logins it can run on in qbd's

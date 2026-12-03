@@ -482,8 +482,8 @@ upper bound of its cost, half of each request's `params` JSON bytes at the input
 `max_tokens` at the output price, and is refused 429 `quota_exhausted` without a vendor call when
 the month's spend plus the login's open reserves plus this reserve would pass the cap
 ([api.md](api.md#message-batches)). The reserve is kept in the batch store, so it survives a
-restart, and counts toward the cap for turns and later batches while the batch is unsettled and
-was submitted in the current month. The batch's first complete results read settles it: the
+restart, and counts toward the cap for turns and later batches while it is open
+([api.md](api.md#get-v1modelspend-and-post-v1modelspendreset)). The batch's first complete results read settles it: the
 reserve goes and the succeeded requests' `usage` at half the model's `[prices]` entry is added in
 the month of the settlement. A batch stored before its login had a cap reserves nothing, and its
 model without a price counts nothing, with the same warning. The spend file lists the batches its

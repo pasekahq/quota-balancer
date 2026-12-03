@@ -753,8 +753,8 @@ pub struct LoginSpend {
     pub login: String,
     /// USD counted this month.
     pub spent_usd: f64,
-    /// USD the month's unsettled message batches of the login reserve; the cap counts
-    /// `spent_usd` plus this.
+    /// USD the open reserves of the month's unsettled message batches of the login; the cap
+    /// counts `spent_usd` plus this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved_usd: Option<f64>,
     /// The login's `spend_cap` in USD; at or above it, spent plus reserved, the login is not

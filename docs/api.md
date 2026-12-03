@@ -786,15 +786,17 @@ spend` sends the `GET`, which answers each capped login of the current config in
 ```
 
 `spent_usd` counts the month's turns and settled message batches
-([Message batches](#message-batches)). `reserved_usd` is the sum of the reserves of the login's
-unsettled batches submitted in the month, pending creates included; the cap counts
-`spent_usd + reserved_usd`. `period_end` is the next UTC month's start, when the count
-starts again from zero. `qb --socket
+([Message batches](#message-batches)). `reserved_usd` is the sum of the open reserves of the
+login's unsettled batches submitted in the month, pending creates included, a lost create's for
+24 hours; the cap counts `spent_usd + reserved_usd`. Each USD value that is zero is `0.0`.
+`period_end` is the next UTC month's start, when the count starts again from zero. `qb --socket
 <gateway socket> spend reset <login>` sends `{"login": "key-1"}`: the login's count becomes zero,
-the gateway reports its `spend` window to `qbd` so the login runs again, and the answer is the
-login's entry as above. A login without a `spend_cap` in the current config is 400
-`bad_request`; a spend file that cannot be written is 500 `unavailable`, with the count zero
-until the next restart.
+the reserves of its lost creates are released at once and for good, the gateway reports its
+`spend` window to `qbd` so the login runs again, and the answer is the login's entry as above.
+The reserves of batches the vendor created stay until their settlement adds their cost, and a
+create still running keeps its reserve. A login without a `spend_cap` in the current config is
+400 `bad_request`; a spend file or batch store that cannot be written is 500 `unavailable`, with
+the count zero and the reserves released until the next restart.
 
 ### `GET /v1/model/audit`
 
@@ -1226,7 +1228,12 @@ turn, `retry_after` and `resets_at` included, with the status of that class; the
 goes and the key may be used again. A create that never went out, as when the login's
 credential cannot be read, is 502 `unavailable` and frees the key too. A create without an answer
 that tells its outcome (the connection failed, or a 200 without a batch) is 502 `unavailable` and
-keeps the pending record, so the key stays refused rather than create a second paid batch.
+keeps the pending record, so the key stays refused rather than create a second paid batch. Such a
+record, with no batch id and no running submit, is a lost create: the gateway can never settle
+it, so on a capped login its reserve counts toward the cap only until 24 hours, the vendor's
+batch lifetime, are past its submit, or until a spend reset of the login
+([`POST /v1/model/spend/reset`](#get-v1modelspend-and-post-v1modelspendreset)) releases it. The
+record and its refused key stay.
 
 The key is the caller's: the same caller and key with the same body (the same bytes, compared by
 SHA-256) answer the stored batch's current status, read from the vendor, without a create
@@ -1296,6 +1303,7 @@ the lines not yet written.
 
 A store record holds the vendor's `batch_id` (absent while pending), the caller's name, the
 route, the login, the model, the idempotency key, the SHA-256 of the submit body, the time of
-the submit, on a capped login `reserve_usd`, the submit's reserve, and, once settled, `settled`:
+the submit, on a capped login `reserve_usd`, the submit's reserve until a spend reset releases a
+lost create's, and, once settled, `settled`:
 the time of the settlement and the batch's `usd` (absent without a price); never a credential or prompt text. No answer, log line or store record holds the
 key.

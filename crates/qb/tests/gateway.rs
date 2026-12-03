@@ -12718,6 +12718,116 @@ fn reserves_that_fill_the_cap_refuse_turns_on_the_login_and_a_zero_settlement_fr
     assert_eq!(kinds(&events)[0], "route login-1");
 }
 
+/// A create whose connection the vendor drops after the request: its outcome is unknown.
+fn lost_create(b: &BatchRig, gw: &Path, body: &Value) {
+    b.vendor
+        .answer(Answer::Cut(b"{\"id\": \"msgbatch_".to_vec()));
+    let (status, class, message) = batch_refusal(submit_batch(gw, body));
+    assert_eq!((status, class), (502, ErrorClass::Unavailable));
+    assert!(message.contains("stays refused"), "{message}");
+}
+
+/// The text of the `GET /v1/model/spend` answer of `gw`.
+fn spend_text(gw: &Path) -> String {
+    let (status, body) = call(gw, "GET", paths::MODEL_SPEND, "");
+    assert_eq!(status, 200);
+    String::from_utf8(body).unwrap()
+}
+
+#[test]
+fn a_lost_create_holds_its_reserve_for_a_day_after_its_submit() {
+    let b = settle_rig(&[]);
+    let lost = capped_body("key-lost", &[600_000, 600_000]);
+    lost_create(&b, &b.gw, &lost);
+    let (spent, reserved) = spend_and_reserve(&b.gw, "login-1");
+    assert_eq!(spent, 0.0);
+    assert_usd(reserved, reserve_of(&lost));
+    let next = capped_body("key-next", &[600_000, 600_000]);
+    let e = refused_with(429, submit_batch(&b.gw, &next));
+    assert_eq!(e.class, ErrorClass::QuotaExhausted);
+
+    let mut records = batch_records(&b.dir);
+    records[0]["created_at"] = json!(unix_now() - 86_401);
+    std::fs::write(
+        batch_file(&b.dir),
+        json!({ "batches": records }).to_string(),
+    )
+    .unwrap();
+    let restarted = restart_settle_rig(&b, "gw2.sock");
+    assert_eq!(spend_and_reserve(&restarted, "login-1"), (0.0, 0.0));
+    b.vendor.answer(message_batch("msgbatch_02", false));
+    let created = batch_status(submit_batch(&restarted, &next));
+    assert_eq!(created.batch_id, "msgbatch_02");
+    let (_, _, message) = batch_refusal(submit_batch(&restarted, &lost));
+    assert!(
+        message.contains("is unknown"),
+        "the lost key stays refused: {message}"
+    );
+    assert_eq!(
+        batch_records(&b.dir)[0]["reserve_usd"],
+        records[0]["reserve_usd"]
+    );
+}
+
+#[test]
+fn a_spend_reset_releases_the_reserves_of_lost_creates_only_also_after_a_restart() {
+    let b = settle_rig(&[]);
+    let lost = capped_body("key-lost", &[300_000]);
+    lost_create(&b, &b.gw, &lost);
+    let confirmed = capped_body("key-ok", &[200_000]);
+    b.vendor.answer(message_batch("msgbatch_01", false));
+    batch_status(submit_batch(&b.gw, &confirmed));
+    let (_, reserved) = spend_and_reserve(&b.gw, "login-1");
+    assert_usd(reserved, reserve_of(&lost) + reserve_of(&confirmed));
+
+    let reset = r#"{"login":"login-1"}"#;
+    let (status, body) = call(&b.gw, "POST", paths::MODEL_SPEND_RESET, reset);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let answer: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer["spent_usd"], json!(0.0));
+    assert_usd(
+        answer["reserved_usd"].as_f64().unwrap(),
+        reserve_of(&confirmed),
+    );
+    assert_usd(
+        spend_window(&b.qbd, "login-1").0,
+        reserve_of(&confirmed) / 10.0,
+    );
+
+    let restarted = restart_settle_rig(&b, "gw2.sock");
+    let (spent, reserved) = spend_and_reserve(&restarted, "login-1");
+    assert_eq!(spent, 0.0);
+    assert_usd(reserved, reserve_of(&confirmed));
+    let body = results_body(&[succeeded(
+        "item-0",
+        "end_turn",
+        &json!({"input_tokens": 1000, "output_tokens": 2000}),
+    )]);
+    read_results(&b, &restarted, "msgbatch_01", &body);
+    let (spent, reserved) = spend_and_reserve(&restarted, "login-1");
+    assert_usd(spent, 0.011);
+    assert_eq!(reserved, 0.0);
+}
+
+#[test]
+fn a_zero_reserve_is_answered_as_0_0() {
+    let b = settle_rig(&[]);
+    let never = spend_text(&b.gw);
+    assert!(never.contains(r#""reserved_usd":0.0"#), "{never}");
+    let reset = r#"{"login":"login-1"}"#;
+    let (_, body) = call(&b.gw, "POST", paths::MODEL_SPEND_RESET, reset);
+    let reset = String::from_utf8(body).unwrap();
+    assert!(reset.contains(r#""reserved_usd":0.0"#), "{reset}");
+
+    let only = capped_body("key-1", &[200_000]);
+    b.vendor.answer(message_batch("msgbatch_01", false));
+    batch_status(submit_batch(&b.gw, &only));
+    let errored = json!({"custom_id": "item-0", "result": {"type": "errored"}});
+    read_results(&b, &b.gw, "msgbatch_01", &results_body(&[errored]));
+    let settled = spend_text(&b.gw);
+    assert!(settled.contains(r#""reserved_usd":0.0"#), "{settled}");
+}
+
 #[test]
 fn a_capped_login_s_unpriced_model_and_a_bad_max_tokens_are_refused_unsent() {
     let spend = temp_dir("gwp").join("spend.json");

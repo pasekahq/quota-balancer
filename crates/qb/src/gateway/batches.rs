@@ -5,7 +5,7 @@
 //! settlement: the first complete results read prices the succeeded requests, adds their cost to
 //! a capped login's spend once and appends one usage line per request. On a capped login a submit
 //! reserves an upper bound of the batch's cost, which counts toward the cap until the batch
-//! settles. The store is one JSON file replaced by rename (mode 0600) on each change.
+//! settles; a lost create's counts for a day or until a spend reset releases it. The store is one JSON file replaced by rename (mode 0600) on each change.
 
 use std::io::{self, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,10 @@ use crate::{log, sha256};
 /// Path of the Message Batches API below the base URL.
 const BATCHES_PATH: &str = "/v1/messages/batches";
 
+/// Seconds a lost create's reserve counts: the vendor's batch lifetime, after which a batch the
+/// create may have made has ended, and without a `batch_id` the gateway can never settle it.
+const LOST_RESERVE_S: u64 = 86_400;
+
 /// A refusal or failure: the answer's status and its body.
 pub(super) type Refused = (u16, GatewayError);
 
@@ -64,7 +68,8 @@ struct Record {
     body_sha256: String,
     /// Unix time of the submit.
     created_at: u64,
-    /// USD the submit reserved under its login's `spend_cap`; absent on an uncapped login.
+    /// USD the submit reserved under its login's `spend_cap`; absent on an uncapped login and on
+    /// a lost create a spend reset released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserve_usd: Option<f64>,
     /// Present once a complete results read settled the batch.
@@ -104,17 +109,28 @@ impl State {
             .iter()
             .position(|r| r.batch_id.as_deref() == Some(batch_id))
     }
-}
 
-/// USD the unsettled records of `login` in `records` created in the month of `now` reserve.
-fn reserved_in(records: &[Record], login: &str, now: u64) -> f64 {
-    let (start, end) = spend::month(now);
-    records
-        .iter()
-        .filter(|r| r.login == login && r.settled.is_none())
-        .filter(|r| (start..end).contains(&r.created_at))
-        .filter_map(|r| r.reserve_usd)
-        .sum()
+    /// Whether `r` is a lost create: no `batch_id` and no running submit.
+    fn lost(&self, r: &Record) -> bool {
+        r.batch_id.is_none()
+            && !self
+                .running
+                .iter()
+                .any(|(c, k)| *c == r.client && *k == r.idempotency_key)
+    }
+
+    /// USD the unsettled records of `login` created in the month of `now` reserve; a lost create
+    /// reserves nothing once [`LOST_RESERVE_S`] are past its `created_at`.
+    fn reserved(&self, login: &str, now: u64) -> f64 {
+        let (start, end) = spend::month(now);
+        self.records
+            .iter()
+            .filter(|r| r.login == login && r.settled.is_none())
+            .filter(|r| (start..end).contains(&r.created_at))
+            .filter(|r| !self.lost(r) || now.saturating_sub(r.created_at) <= LOST_RESERVE_S)
+            .filter_map(|r| r.reserve_usd)
+            .sum()
+    }
 }
 
 /// The batch store of `[batches]`.
@@ -189,9 +205,30 @@ impl Store {
     }
 
     /// USD the unsettled batches of `login` created in the month of `now` reserve, pending
-    /// creates included.
+    /// creates included and lost ones within [`LOST_RESERVE_S`].
     pub(super) fn reserved(&self, login: &str, now: u64) -> f64 {
-        reserved_in(&self.state().records, login, now)
+        self.state().reserved(login, now)
+    }
+
+    /// Drops the reserves of the lost creates of `login` and writes the file.
+    ///
+    /// # Errors
+    /// The file could not be written; the reserves stay dropped in memory.
+    pub(super) fn release_lost(&self, login: &str) -> Result<(), String> {
+        let mut state = self.state();
+        let lost: Vec<usize> = (0..state.records.len())
+            .filter(|&i| {
+                let r = &state.records[i];
+                r.login == login && r.reserve_usd.is_some() && state.lost(r)
+            })
+            .collect();
+        if lost.is_empty() {
+            return Ok(());
+        }
+        for i in lost {
+            state.records[i].reserve_usd = None;
+        }
+        self.save(&state.records)
     }
 
     /// The record of the unsettled batch `batch_id` and the hold on its settlement; `None` when
@@ -266,11 +303,7 @@ impl Claim<'_> {
     /// The file could not be written; the store stays as it was.
     fn pending(&self, record: Record, afford: impl FnOnce(f64) -> bool) -> Result<bool, String> {
         let mut state = self.store.state();
-        if !afford(reserved_in(
-            &state.records,
-            &record.login,
-            record.created_at,
-        )) {
+        if !afford(state.reserved(&record.login, record.created_at)) {
             return Ok(false);
         }
         state.records.push(record);
@@ -1172,6 +1205,57 @@ mod tests {
         std::fs::write(&file, "{}").unwrap();
         let e = Store::open(&file).err().unwrap();
         assert!(e.contains("not a batch store"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lost_create_reserves_for_a_day_or_until_a_release_and_a_running_one_until_it_ends() {
+        let dir = crate::testdir::new("batches-lost");
+        let store = Store::open(&dir.join("batches.json")).unwrap();
+        let at = 1_800_000_000;
+        let record = |key: &str, usd: f64| Record {
+            batch_id: None,
+            client: "client-a".into(),
+            route: "batch".into(),
+            login: "login-1".into(),
+            model: "model-large".into(),
+            idempotency_key: key.into(),
+            body_sha256: "aa".into(),
+            created_at: at,
+            reserve_usd: Some(usd),
+            settled: None,
+        };
+        let Ok(Found::Claimed(lost)) = store.claim("client-a", "key-1", "aa") else {
+            panic!("a fresh key is claimed");
+        };
+        assert_eq!(lost.pending(record("key-1", 2.5), |_| true), Ok(true));
+        assert_eq!(store.reserved("login-1", at + LOST_RESERVE_S + 1), 2.5);
+        store.release_lost("login-1").unwrap();
+        assert_eq!(
+            store.reserved("login-1", at),
+            2.5,
+            "a running submit keeps its reserve"
+        );
+        drop(lost);
+        assert_eq!(store.reserved("login-1", at + LOST_RESERVE_S), 2.5);
+        assert_eq!(store.reserved("login-1", at + LOST_RESERVE_S + 1), 0.0);
+
+        let Ok(Found::Claimed(created)) = store.claim("client-a", "key-2", "aa") else {
+            panic!("a fresh key is claimed");
+        };
+        assert_eq!(created.pending(record("key-2", 1.0), |_| true), Ok(true));
+        created.bind("msgbatch_1").unwrap();
+        drop(created);
+        assert_eq!(store.reserved("login-1", at + LOST_RESERVE_S), 3.5);
+        assert_eq!(
+            store.reserved("login-1", at + LOST_RESERVE_S + 1),
+            1.0,
+            "a created batch reserves until it settles"
+        );
+        store.release_lost("login-1").unwrap();
+        assert_eq!(store.reserved("login-1", at), 1.0);
+        let again = Store::open(&dir.join("batches.json")).unwrap();
+        assert_eq!(again.reserved("login-1", at), 1.0, "the release is stored");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

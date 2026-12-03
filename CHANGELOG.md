@@ -22,6 +22,14 @@ made and verified is in [docs/release.md](docs/release.md).
 - **Usage per tag**: each usage ledger line of a tagged turn's attempts carries its `tag`, and
   `GET /v1/model/usage` groups by it with `group_by=tag`. `openapi-gateway.json` 1.2.0.
 
+### Fixed
+
+- **Batch reserves**: a lost message batch create (no answer that tells its outcome) holds its
+  reserve under the login's `spend_cap` for 24 hours after its submit, no longer to the month's
+  end; `POST /v1/model/spend/reset` also releases those reserves at once and for good, while
+  created batches keep theirs until they settle. The spend answers give a zero USD value as
+  `0.0`, never `-0.0`.
+
 ## [0.3.0] - 2026-11-30
 
 Hybrid post-quantum key exchange on every outbound TLS connection, a quota reset for a login paid
