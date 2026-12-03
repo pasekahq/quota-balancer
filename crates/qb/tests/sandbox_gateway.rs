@@ -1,5 +1,5 @@
-//! `qb gateway` hardening in a thread of its own; the dumpable flag it clears is process-wide, so
-//! this file holds one test.
+//! `qb gateway` hardening, each test in a thread of its own; the dumpable flag it clears is
+//! process-wide, so this file holds only tests that harden.
 
 #![allow(clippy::unwrap_used)]
 
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use landlock::{ABI, Access, AccessFs, LandlockStatus, Ruleset, RulesetAttr};
 use qb::gateway::config::GatewayLogin;
 use qb::gateway::core::Gateway;
-use qb::gateway::creds::{RefreshError, Refreshed, Refresher};
+use qb::gateway::creds::{CredentialStore, RefreshError, Refreshed, Refresher};
 use qb_proto::{
     AuditAction, AuditEntry, AuditResult, ConfigRoutesPut, Outcome, StopReason, Usage, UsageLine,
 };
@@ -291,5 +291,67 @@ fn gateway_may_write_its_own_files_and_its_config_and_reach_qbd_only() {
         .map(|f| std::fs::read_to_string(f).unwrap().lines().count())
         .sum();
     assert_eq!(lines, 10, "appended in the sandbox");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_credential_directory_replaced_under_the_sandbox_is_named_with_the_restart() {
+    let dir = Path::new("/tmp").join(format!("qb-gw-replaced-{}", std::process::id()));
+    cleanup::remove_at_test_end(&dir);
+    let creds = dir.join("creds");
+    let credential = creds.join("login-1.json");
+    let body = r#"{"type":"api_key","key":"test-token-1"}"#;
+    let write_credential = || {
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::write(&credential, body).unwrap();
+        let mode = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&credential, mode).unwrap();
+    };
+    write_credential();
+    let file = dir.join("etc/gateway.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let text = format!(
+        "socket = \"{}\"\nqbd_socket = \"{}\"\n\
+         [[logins]]\nname = \"login-1\"\nkind = \"api_key\"\napi = \"anthropic\"\ncredentials = \"{}\"\n\
+         [[routes]]\nalias = \"chat\"\nrole = \"gateway\"\ndifficulty = 1\n",
+        dir.join("gw.sock").display(),
+        dir.join("qb.sock").display(),
+        credential.display(),
+    );
+    std::fs::write(&file, text).unwrap();
+    let config = qb::gateway::config::load(&file).unwrap();
+    let abi = kernel_abi();
+    let (loaded, replace) = std::sync::mpsc::channel();
+    let (replaced, reload) = std::sync::mpsc::channel();
+    let gateway = std::thread::spawn(move || {
+        let applied = qb::sandbox::harden_gateway(&config).unwrap();
+        let store = CredentialStore::new(Box::new(NoRefresh)).sandboxed(applied.bound);
+        let login = &config.logins[0];
+        let now = qb::server::unix_now();
+        assert!(store.load(login, now, false).is_ok(), "loads before");
+        loaded.send(()).unwrap();
+        reload.recv().unwrap();
+        store.load(login, now, false).map(|_| ())
+    });
+    replace.recv().unwrap();
+    std::fs::remove_dir_all(&creds).unwrap();
+    write_credential();
+    replaced.send(()).unwrap();
+    let after = gateway.join().unwrap();
+    // File rules hold from landlock V1 on; the TCP rules of V4 play no part here.
+    if abi.is_some() {
+        eprintln!("landlock {abi:?}: enforcing branch");
+        let e = after.unwrap_err();
+        let want = format!(
+            "{}: Permission denied (os error 13): the credential directory {} was replaced \
+             after the gateway confined itself to the old one; restart the gateway",
+            credential.display(),
+            creds.display()
+        );
+        assert_eq!((e.unusable, e.message), (true, want));
+    } else {
+        eprintln!("landlock {abi:?}: warning branch");
+        assert!(after.is_ok(), "nothing confines the old directory");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

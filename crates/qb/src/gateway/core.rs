@@ -43,7 +43,7 @@ use super::vendor;
 use super::{audit, secret_body, usage};
 use crate::config::{BearerHash, Error};
 use crate::rewrite::{self, Unwritten, write_atomic};
-use crate::sandbox::{file_dir, gateway_files};
+use crate::sandbox::{Confined, file_dir, gateway_files};
 use crate::server::unix_now;
 use crate::{client, http, log, sha256};
 
@@ -469,6 +469,9 @@ struct Progress {
     /// Unix time at which the soonest `retry-after` of a login's 429 in this turn runs out; qbd
     /// hears only the outcome, so the turn's final error carries it.
     vendor_wait: Option<u64>,
+    /// Why the last credential of this turn that could not be loaded failed; the turn's final
+    /// error carries it.
+    unloaded: Option<String>,
 }
 
 /// A `run` answer of qbd with the login's credential entry and adapter.
@@ -593,11 +596,13 @@ impl Gateway {
         })
     }
 
-    /// The gateway under a sandbox that opened the directories `opened`: a reload may add
-    /// credential and token files in these only.
+    /// The gateway under the sandbox `confined`: a reload may add credential and token files
+    /// in the directories it opened only, and a credential load names a directory it holds that
+    /// was replaced since.
     #[must_use]
-    pub fn sandboxed(mut self, opened: Vec<PathBuf>) -> Self {
-        self.opened = opened;
+    pub fn sandboxed(mut self, confined: Confined) -> Self {
+        self.opened = confined.opened;
+        self.store = self.store.sandboxed(confined.bound);
         self
     }
 
@@ -1364,6 +1369,7 @@ impl Gateway {
             spent: true,
             resets_at: None,
             vendor_wait: None,
+            unloaded: None,
         };
         // Bounds adapter attempts; a chain step that qbd cannot run takes none.
         while progress.tried.len() < turn.config.max_attempts as usize {
@@ -1385,6 +1391,7 @@ impl Gateway {
             retryable(class),
             format!("gave up after {} attempts", turn.config.max_attempts),
         );
+        with_unloaded(&mut error, progress.unloaded.as_deref());
         error.tried = progress.tried;
         with_vendor_wait(&mut error, progress.vendor_wait, unix_now());
         emit(StreamEvent::Error { error });
@@ -1527,6 +1534,7 @@ impl Gateway {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn(&format!("gateway: {e}"));
+                    progress.unloaded = Some(e.message);
                     if e.unusable {
                         progress.tried.push(attempt);
                         self.report_unusable(Some(&lease), &login, &fingerprint);
@@ -2563,10 +2571,22 @@ fn fail(
     progress: &mut Progress,
     what: &str,
 ) -> Next {
+    with_unloaded(&mut error, progress.unloaded.as_deref());
     error.tried = std::mem::take(&mut progress.tried);
     with_vendor_wait(&mut error, progress.vendor_wait, unix_now());
     emit(StreamEvent::Error { error });
     Next::Done(what.to_owned())
+}
+
+/// Appends `unloaded`, why a credential of the turn could not be loaded, to the message of
+/// `error`.
+fn with_unloaded(error: &mut GatewayError, unloaded: Option<&str>) {
+    if let Some(unloaded) = unloaded {
+        error.message = Some(match error.message.take() {
+            Some(message) => format!("{message}; {unloaded}"),
+            None => unloaded.to_owned(),
+        });
+    }
 }
 
 /// Puts the vendor's wait, which runs out at Unix time `until`, on a retryable `error` at `now`
