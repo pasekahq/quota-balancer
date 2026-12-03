@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 use super::config::{CredentialKind, GatewayLogin};
 use super::upstream::Credential;
 use crate::rewrite::write_atomic;
+use crate::sandbox::{Bound, file_dir};
 
 /// An OAuth token is refreshed when it expires within this many seconds.
 pub const REFRESH_MARGIN_S: u64 = 60;
@@ -201,6 +202,8 @@ pub struct CredentialStore {
     refresher: Box<dyn Refresher>,
     /// The write lock of each credential file that was refreshed or written so far.
     refreshing: Mutex<Vec<(PathBuf, Arc<Mutex<()>>)>>,
+    /// The directories the gateway's sandbox holds; empty without one.
+    bound: Vec<Bound>,
 }
 
 impl CredentialStore {
@@ -209,7 +212,16 @@ impl CredentialStore {
         Self {
             refresher,
             refreshing: Mutex::new(Vec::new()),
+            bound: Vec::new(),
         }
+    }
+
+    /// The store of a gateway whose sandbox holds the directories `bound`: a credential file
+    /// that cannot be opened because its directory was replaced since says so.
+    #[must_use]
+    pub fn sandboxed(mut self, bound: Vec<Bound>) -> Self {
+        self.bound = bound;
+        self
     }
 
     /// The lock of `file` that its refresh and every other write of it by the gateway hold.
@@ -240,7 +252,7 @@ impl CredentialStore {
         stale: bool,
     ) -> Result<Credential, CredError> {
         let (file, kind) = (login.credentials.as_path(), login.kind);
-        let first = read(file)?;
+        let first = read(file, &self.bound)?;
         let found = CredentialKind::from(first.kind);
         if found != kind {
             return Err(unusable(
@@ -269,7 +281,7 @@ impl CredentialStore {
         }
         let lock = self.write_lock(file);
         let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let again = read(file)?;
+        let again = read(file, &self.bound)?;
         let current = secret(file, "access_token", again.access_token.as_ref())?;
         let account_id = account(file, &again)?;
         own_fields(file, &again)?;
@@ -361,9 +373,9 @@ pub(super) fn unusable(file: &Path, what: impl fmt::Display) -> CredError {
 }
 
 /// Reads and decodes `file` after checking it is a regular file of ours that nobody else may
-/// read or write.
-fn read(file: &Path) -> Result<Stored, CredError> {
-    let (f, meta) = open_regular(file)?;
+/// read or write; `bound` are the directories the sandbox holds.
+fn read(file: &Path, bound: &[Bound]) -> Result<Stored, CredError> {
+    let (f, meta) = open_regular(file, bound)?;
     if meta.mode() & 0o077 != 0 {
         return Err(unusable(
             file,
@@ -422,19 +434,39 @@ pub(super) fn decode<T: DeserializeOwned>(file: &Path, bytes: &[u8]) -> Result<T
 
 /// `file` opened, when the path itself (not a symlink) names a regular file. A refresh may
 /// replace the file between the `lstat` and the `open`; that is retried a few times.
-fn open_regular(file: &Path) -> Result<(File, std::fs::Metadata), CredError> {
+fn open_regular(file: &Path, bound: &[Bound]) -> Result<(File, std::fs::Metadata), CredError> {
     for _ in 0..3 {
         let link = std::fs::symlink_metadata(file).map_err(|e| unusable(file, e))?;
         if !link.is_file() {
             break;
         }
-        let f = File::open(file).map_err(|e| unusable(file, e))?;
+        let f = File::open(file).map_err(|e| unopened(file, &e, bound))?;
         let meta = f.metadata().map_err(|e| unusable(file, e))?;
         if (link.dev(), link.ino()) == (meta.dev(), meta.ino()) {
             return Ok((f, meta));
         }
     }
     Err(unusable(file, "is not a regular file"))
+}
+
+/// The error of `file`, whose `open` failed with `e`. A refusal in a directory of `bound` that
+/// was replaced since names the directory and the restart that binds the sandbox to the new one.
+fn unopened(file: &Path, e: &std::io::Error, bound: &[Bound]) -> CredError {
+    let replaced = file_dir(file).ok().filter(|dir| {
+        e.kind() == std::io::ErrorKind::PermissionDenied
+            && bound.iter().any(|b| b.dir == *dir && b.replaced())
+    });
+    match replaced {
+        Some(dir) => unusable(
+            file,
+            format_args!(
+                "{e}: the credential directory {} was replaced after the gateway confined itself \
+                 to the old one; restart the gateway",
+                dir.display()
+            ),
+        ),
+        None => unusable(file, e),
+    }
 }
 
 /// `secret` copied out, if it is a non-empty run of visible ASCII (safe in a header).
@@ -801,6 +833,31 @@ mod tests {
             assert!(!e.message.contains(MARK), "{e}");
             assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
         }
+    }
+
+    #[test]
+    fn a_refusal_in_a_directory_the_sandbox_still_holds_names_no_replacement() {
+        let f = file(
+            "denied",
+            r#"{"type":"api_key","key":"test-token-1"}"#,
+            0o000,
+        );
+        if File::open(&f).is_ok() {
+            // Running as root: file modes do not bind, nothing to check.
+            return;
+        }
+        let dir = f.parent().unwrap();
+        let meta = std::fs::metadata(dir).unwrap();
+        let held = Bound {
+            dir: dir.to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        let (s, _) = store(None);
+        let s = s.sandboxed(vec![held]);
+        let e = s.load(&entry("login-1", &f, KEY), NOW, false).unwrap_err();
+        let want = format!("{}: Permission denied (os error 13)", f.display());
+        assert_eq!((e.unusable, e.message), (true, want));
     }
 
     #[test]

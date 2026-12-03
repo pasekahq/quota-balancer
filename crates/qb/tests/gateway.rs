@@ -1603,6 +1603,32 @@ fn an_unusable_credential_file_is_never_used_and_the_turn_moves_on() {
 }
 
 #[test]
+fn a_turn_that_ends_after_an_unusable_credential_says_why_it_was_unusable() {
+    let r = rig_with(
+        4,
+        &[
+            ("login-1", api_key("test-token-1"), 0o644),
+            ("login-2", api_key("test-token-2"), 0o640),
+        ],
+    );
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-1"));
+    let e = last_error(&events);
+    let message = e.message.as_deref().unwrap();
+    let creds = r.dir.join("creds");
+    let last = match e.tried.last().unwrap().login_label.as_deref().unwrap() {
+        "login-1" => "login-1.json: mode 0644",
+        _ => "login-2.json: mode 0640",
+    };
+    let why = format!(
+        "; {}/{last} is too open; the gateway needs 0600",
+        creds.display()
+    );
+    assert!(message.ends_with(&why), "{e:?}");
+    assert!(!message.contains("test-token"), "{e:?}");
+    assert_eq!(r.fake.calls().len(), 0, "no vendor call");
+}
+
+#[test]
 fn a_401_after_the_refresh_moves_to_the_next_login_in_the_same_turn() {
     let oauth = format!(
         r#"{{"type":"oauth_anthropic","access_token":"access-0","refresh_token":"refresh-0","expires_at":{}}}"#,

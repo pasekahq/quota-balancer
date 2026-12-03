@@ -953,8 +953,7 @@ fn gateway(file: &Path) -> Result<ExitCode, String> {
         (Api::ChatCompletions, Box::new(ChatCompletions::new())),
     ];
     let refresher = Box::new(OauthRefresher::new());
-    let gateway =
-        Gateway::new(config, upstreams, refresher, qbd_bearer)?.sandboxed(confined.opened);
+    let gateway = Gateway::new(config, upstreams, refresher, qbd_bearer)?.sandboxed(confined);
     let Err(e) = front::serve(
         &listener,
         loopback.as_ref(),

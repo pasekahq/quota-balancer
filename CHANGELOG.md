@@ -42,6 +42,10 @@ made and verified is in [docs/release.md](docs/release.md).
   keeps its key refused like one without an answer, while one that failed before the connection
   was made frees it. An unusable credential is 500 `unavailable` and marks the login in `qbd` as
   a turn does, no longer a 502 reported `error`.
+- **Replaced credential directory**: a credential load of `qb gateway` refused because its
+  directory was removed and created again after the sandbox bound the old one names the
+  directory and asks for a restart, no longer a bare `Permission denied`. A turn that ends after
+  a credential it could not load carries that load's error in its message.
 - **Batch transfer bounds**: `qb batch submit`, `status` and `cancel` give up after 660 s, or
   `--timeout <seconds>`, and exit 1 naming the socket instead of waiting forever; `qb batch
   results` names stdout when writing to it fails instead of reporting a cut transfer. A results

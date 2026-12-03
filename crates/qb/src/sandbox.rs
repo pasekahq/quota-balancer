@@ -8,6 +8,9 @@
 //! those of its config's and its source's directories. The only TCP bind allowed is the gateway's
 //! on the port of its loopback Messages listener.
 
+use std::fs::File;
+use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use landlock::{
@@ -38,6 +41,29 @@ pub struct Confined {
     /// The directories of the owned files that the process may use: those landlock opened, or
     /// all of them when landlock restricts nothing.
     pub opened: Vec<PathBuf>,
+    /// The directories of the owned files that landlock holds, as it bound them; empty when
+    /// landlock restricts nothing.
+    pub bound: Vec<Bound>,
+}
+
+/// A directory a landlock rule holds: the rule names the directory `dir` was when the ruleset
+/// was built, identified by `dev` and `ino`, and keeps naming it after `dir` is replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// The absolute path of the directory.
+    pub dir: PathBuf,
+    /// The device of the directory the rule holds.
+    pub dev: u64,
+    /// The inode of the directory the rule holds.
+    pub ino: u64,
+}
+
+impl Bound {
+    /// Whether `dir` names another directory than the one the rule holds; false when it names
+    /// none. A `stat` is not a right landlock handles, so it sees the current directory.
+    pub fn replaced(&self) -> bool {
+        std::fs::metadata(&self.dir).is_ok_and(|m| (m.dev(), m.ino()) != (self.dev, self.ino))
+    }
 }
 
 /// Makes the process non-dumpable, then restricts the calling thread and the threads it starts
@@ -165,11 +191,19 @@ fn confine(
         .chain(resolver.iter().map(|f| (Path::new(*f), read_file)));
     let mut rules = Vec::new();
     let mut opened = Vec::new();
+    let mut bound = Vec::new();
     for (path, access) in readable {
         match PathFd::new(path) {
             Ok(fd) => {
                 if dirs.iter().any(|d| d == path) {
                     opened.push(path.to_path_buf());
+                    match bound_of(path, &fd) {
+                        Ok(b) => bound.push(b),
+                        Err(e) => gaps.push(format!(
+                            "{}: {e}; its replacement will not be named",
+                            path.display()
+                        )),
+                    }
                 }
                 rules.push(PathBeneath::new(fd, access));
             }
@@ -190,18 +224,31 @@ fn confine(
                 "landlock {status:?}: file and network access are not restricted"
             ));
             opened.clone_from(&dirs);
+            bound.clear();
         }
         Err(e) => {
             gaps.push(format!(
                 "landlock failed ({e}): file and network access are not restricted"
             ));
             opened.clone_from(&dirs);
+            bound.clear();
         }
     }
     Ok(Confined {
         gaps,
         summary,
         opened,
+        bound,
+    })
+}
+
+/// The directory `dir` as the rule on `fd`, its opened path, holds it.
+fn bound_of(dir: &Path, fd: &PathFd) -> std::io::Result<Bound> {
+    let meta = File::from(fd.as_fd().try_clone_to_owned()?).metadata()?;
+    Ok(Bound {
+        dir: dir.to_path_buf(),
+        dev: meta.dev(),
+        ino: meta.ino(),
     })
 }
 
