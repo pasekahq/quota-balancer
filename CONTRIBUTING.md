@@ -19,6 +19,7 @@ cargo deny check advisories bans licenses sources
 CI also runs `msrv`, `gitleaks`, size/RSS `budgets` and `systemd-units`. A change under `.github/`
 also runs `workflow-lint`: zizmor (findings go to code scanning) and actionlint (errors fail the
 check). `main` is protected: every change lands through a pull request with green CI.
+Link the issue in the PR description with `Fixes #N` so it closes on merge.
 
 ## License
 `qb` is licensed under [AGPL-3.0-only](LICENSE). Contributions are accepted under the project's license
