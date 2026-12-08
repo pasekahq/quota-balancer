@@ -81,10 +81,13 @@ How each vendor's stream and usage-endpoint data becomes window reports is in
   fully applied sandbox gets one info line at startup (`sandbox: non-dumpable; landlock V4: …`).
   A landlock rule on a resolver file holds that file's inode, so a resolver file replaced by
   rename after the start (network agents and a hypervisor's guest tools rewrite
-  `/etc/resolv.conf` that way, some at every boot) is unreadable and every lookup fails. The
-  gateway checks the bound files every 5 s; once one was replaced it logs a warning and exits
-  with status 2 when no turn runs, at the latest after 5 minutes, and the shipped unit's
-  `Restart=on-failure` starts it again with the new file.
+  `/etc/resolv.conf` that way, some at every boot) is unreadable and every lookup fails. Before
+  landlock, the gateway sets up an inotify watch of the directories of the resolver files and
+  of the files they link to, and checks the bound files at start and whenever it wakes, which
+  a file created or moved in there makes it do; an idle gateway still never wakes on its own.
+  Once a file was replaced it logs a warning and exits with status 2 when no turn runs, at the
+  latest after 5 minutes, and the shipped unit's `Restart=on-failure` starts it again with the
+  new file.
   Decisions and limits: [ADR 0001](adr/0001-model-gateway.md).
 - `qb login import` is run by the operator as the gateway's user to write a login's credential
   file from a credential another client holds ([config.md](config.md#importing-credentials)).
