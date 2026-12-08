@@ -48,7 +48,7 @@ use crate::auth::token_matches;
 use crate::hangup::Hangup;
 use crate::http::{self, Head, Method, ReadError};
 use crate::log;
-use crate::sandbox::Bound;
+use crate::sandbox::ResolverFiles;
 use crate::server::{IO_TIMEOUT, discard, drain_pending, unix_now};
 
 /// Connections beyond `max_turns` served at once, so routes, cancel and health get through
@@ -71,8 +71,8 @@ pub const LOOPBACK_UNCHECKED: usize = 4;
 /// How long a loopback peer may take to send the head that shows a client token.
 pub const LOOPBACK_HEAD_DEADLINE: Duration = Duration::from_secs(2);
 
-/// How often the gateway checks that the resolver files the sandbox holds are still in place.
-pub const RESOLVER_CHECK: Duration = Duration::from_secs(5);
+/// How often the gateway looks whether its turns ended once a resolver file was replaced.
+pub const RESOLVER_RECHECK: Duration = Duration::from_secs(1);
 
 /// How long the gateway waits for its running turns to end once a resolver file was replaced
 /// before it stops anyway.
@@ -266,7 +266,9 @@ impl Watch {
         loopback: Option<&TcpListener>,
         sighup: Option<&Hangup>,
         due: impl Fn() -> Option<Instant>,
+        resolver: &ResolverFiles,
     ) -> Ready {
+        let events = resolver.events();
         loop {
             let watched = self.turns().clone();
             let mut fds = Vec::with_capacity(4 + watched.len());
@@ -277,6 +279,9 @@ impl Watch {
             }
             if let Some(h) = sighup {
                 fds.push(PollFd::new(h, PollFlags::IN));
+            }
+            if let Some(e) = &events {
+                fds.push(PollFd::new(e, PollFlags::IN));
             }
             let first = fds.len();
             fds.extend(
@@ -318,13 +323,18 @@ impl Watch {
                 }
             }
             let signalled = usize::from(loopback.is_some()) + 2;
+            let changed = usize::from(sighup.is_some()) + signalled;
+            let event = events.is_some() && fds[changed].revents().contains(PollFlags::IN);
+            if event {
+                resolver.drain();
+            }
             let ready = Ready {
                 unix: fds[1].revents().contains(PollFlags::IN),
                 tcp: loopback.is_some() && fds[2].revents().contains(PollFlags::IN),
                 reload: sighup
                     .is_some_and(|h| fds[signalled].revents().contains(PollFlags::IN) && h.take()),
             };
-            if ready.unix || ready.tcp || ready.reload || until.is_some_and(|u| now >= u) {
+            if ready.unix || ready.tcp || ready.reload || event || until.is_some_and(|u| now >= u) {
                 return ready;
             }
         }
@@ -337,10 +347,10 @@ impl Watch {
 /// config when `hangup` reads a signal and wakes when a lost batch create's reserve stops
 /// counting; each connection runs on its own thread.
 ///
-/// Every [`RESOLVER_CHECK`] it checks the resolver files the sandbox holds. Once one was
-/// replaced, which the sandbox cannot read, so that every name lookup fails, it returns as soon as
-/// no turn runs, at the latest after [`RESOLVER_DRAIN`], for the service manager to start it
-/// again.
+/// On each wake, and so when a file appears in the directory of a resolver file the sandbox
+/// holds, it checks those files. Once one was replaced, which the sandbox cannot read, so that
+/// every name lookup fails, it returns as soon as no turn runs, at the latest after
+/// [`RESOLVER_DRAIN`], for the service manager to start it again.
 ///
 /// # Errors
 /// The eventfd of the watch cannot be created, or a resolver file was replaced.
@@ -381,7 +391,7 @@ pub fn serve(
         };
         let next_check = resolver.next;
         let due = || expiry().into_iter().chain(next_check).min();
-        let ready = watch.wait(listener, loopback, hangup, due);
+        let ready = watch.wait(listener, loopback, hangup, due, resolver.files);
         if let Some(e) = resolver.check(gateway, Instant::now()) {
             return Err(e);
         }
@@ -451,46 +461,50 @@ pub fn serve(
     }
 }
 
-/// The check of the resolver files the sandbox holds, every [`RESOLVER_CHECK`].
+/// The check of the resolver files the sandbox holds.
 struct ResolverCheck<'g> {
-    files: &'g [Bound],
-    /// When the next check is due; none without files.
+    files: &'g ResolverFiles,
+    /// When [`Watch::wait`] returns for a check without an event: at the start, then every
+    /// [`RESOLVER_RECHECK`] once a file was replaced; none without files.
     next: Option<Instant>,
     /// The first file found replaced, and when.
     replaced: Option<(&'g Path, Instant)>,
 }
 
 impl<'g> ResolverCheck<'g> {
-    fn new(files: &'g [Bound], now: Instant) -> Self {
+    /// One check at the start finds a file replaced before the watch was set up.
+    fn new(files: &'g ResolverFiles, now: Instant) -> Self {
         Self {
             files,
-            next: (!files.is_empty()).then(|| now + RESOLVER_CHECK),
+            next: (!files.is_empty()).then_some(now),
             replaced: None,
         }
     }
 
-    /// When a check is due, checks the files. Once one was replaced, which the sandbox cannot
-    /// read, so that every name lookup fails, the error to stop with as soon as no turn of
-    /// `gateway` runs, at the latest [`RESOLVER_DRAIN`] after the replacement was found.
+    /// Checks the files: a stat of each. Once one was replaced, the error to stop with as soon
+    /// as no turn of `gateway` runs, at the latest [`RESOLVER_DRAIN`] after it was found.
     fn check(&mut self, gateway: &Gateway, now: Instant) -> Option<io::Error> {
-        if self.next.is_none_or(|d| now < d) {
+        if self.files.is_empty() {
             return None;
         }
-        self.next = Some(now + RESOLVER_CHECK);
         if self.replaced.is_none() {
-            self.replaced = self.files.iter().find(|b| b.replaced()).map(|b| {
+            self.replaced = self.files.replaced().map(|path| {
                 log::warn(&format!(
                     "gateway: {} was replaced after the sandbox bound it, which cannot read the \
                      new file, so name lookups fail; the gateway stops for a restart when no turn \
                      runs",
-                    b.dir.display()
+                    path.display()
                 ));
-                (b.dir.as_path(), now)
+                (path, now)
             });
         }
-        let (path, since) = self.replaced?;
+        let Some((path, since)) = self.replaced else {
+            self.next = None;
+            return None;
+        };
         let idle = gateway.idle();
         if !idle && now.duration_since(since) < RESOLVER_DRAIN {
+            self.next = Some(now + RESOLVER_RECHECK);
             return None;
         }
         let left = if idle {

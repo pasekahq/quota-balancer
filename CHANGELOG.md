@@ -63,10 +63,12 @@ made and verified is in [docs/release.md](docs/release.md).
 - **Replaced resolver files**: when `/etc/resolv.conf` or `/etc/hosts` is replaced by rename
   after `qb gateway` started, as a network agent or a hypervisor's guest tools do (some at every
   boot), the sandbox can no longer read it and every upstream request failed with `failed to
-  lookup address information` until someone restarted the gateway. The gateway now checks the
-  resolver files it bound every 5 s; once one was replaced it logs a warning and exits with
-  status 2 as soon as no turn runs, at the latest after 5 minutes, so that `Restart=on-failure`
-  starts it again with the new file. A file rewritten in place changes nothing.
+  lookup address information` until someone restarted the gateway. The gateway now watches the
+  directories of the resolver files with inotify, set up before landlock, and checks the files
+  it bound whenever it wakes, without waking an idle gateway on its own. Once one was replaced it
+  logs a warning and exits with status 2 as soon as no turn runs, at the latest after 5 minutes,
+  so that `Restart=on-failure` starts it again with the new file. A file rewritten in place
+  changes nothing.
 
 ### Security
 

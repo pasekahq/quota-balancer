@@ -43,7 +43,7 @@ use super::vendor;
 use super::{audit, secret_body, usage};
 use crate::config::{BearerHash, Error};
 use crate::rewrite::{self, Unwritten, write_atomic};
-use crate::sandbox::{Bound, Confined, file_dir, gateway_files};
+use crate::sandbox::{Confined, ResolverFiles, file_dir, gateway_files};
 use crate::server::unix_now;
 use crate::{client, http, log, sha256};
 
@@ -157,7 +157,7 @@ pub struct Gateway {
     /// those of `startup`.
     opened: Vec<PathBuf>,
     /// The resolver files the sandbox holds; empty without a sandbox.
-    resolver: Vec<Bound>,
+    resolver: ResolverFiles,
     /// The hashes of the `token_file` clients; a reload or a rotation swaps them.
     tokens: Mutex<Arc<ClientTokens>>,
     /// The ledger of the startup `[usage]`.
@@ -587,7 +587,7 @@ impl Gateway {
             }),
             spend,
             opened,
-            resolver: Vec::new(),
+            resolver: ResolverFiles::default(),
             usage,
             batches,
             tokens: Mutex::new(Arc::new(tokens)),
@@ -612,7 +612,7 @@ impl Gateway {
     }
 
     /// The resolver files the sandbox holds.
-    pub(super) fn resolver(&self) -> &[Bound] {
+    pub(super) fn resolver(&self) -> &ResolverFiles {
         &self.resolver
     }
 
