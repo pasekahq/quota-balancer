@@ -43,7 +43,7 @@ use super::vendor;
 use super::{audit, secret_body, usage};
 use crate::config::{BearerHash, Error};
 use crate::rewrite::{self, Unwritten, write_atomic};
-use crate::sandbox::{Confined, file_dir, gateway_files};
+use crate::sandbox::{Bound, Confined, file_dir, gateway_files};
 use crate::server::unix_now;
 use crate::{client, http, log, sha256};
 
@@ -156,6 +156,8 @@ pub struct Gateway {
     /// The directories of the gateway's own files that the sandbox opened; without a sandbox,
     /// those of `startup`.
     opened: Vec<PathBuf>,
+    /// The resolver files the sandbox holds; empty without a sandbox.
+    resolver: Vec<Bound>,
     /// The hashes of the `token_file` clients; a reload or a rotation swaps them.
     tokens: Mutex<Arc<ClientTokens>>,
     /// The ledger of the startup `[usage]`.
@@ -585,6 +587,7 @@ impl Gateway {
             }),
             spend,
             opened,
+            resolver: Vec::new(),
             usage,
             batches,
             tokens: Mutex::new(Arc::new(tokens)),
@@ -597,13 +600,25 @@ impl Gateway {
     }
 
     /// The gateway under the sandbox `confined`: a reload may add credential and token files
-    /// in the directories it opened only, and a credential load names a directory it holds that
-    /// was replaced since.
+    /// in the directories it opened only, a credential load names a directory it holds that
+    /// was replaced since, and [`front::serve`](super::front::serve) stops the gateway when a
+    /// resolver file it holds was replaced.
     #[must_use]
     pub fn sandboxed(mut self, confined: Confined) -> Self {
         self.opened = confined.opened;
         self.store = self.store.sandboxed(confined.bound);
+        self.resolver = confined.resolver;
         self
+    }
+
+    /// The resolver files the sandbox holds.
+    pub(super) fn resolver(&self) -> &[Bound] {
+        &self.resolver
+    }
+
+    /// Whether no turn is running.
+    pub(super) fn idle(&self) -> bool {
+        lock(&self.running.turns).is_empty()
     }
 
     /// The gateway with sign-ins that take their code for `seconds` instead of

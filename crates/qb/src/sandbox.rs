@@ -44,23 +44,29 @@ pub struct Confined {
     /// The directories of the owned files that landlock holds, as it bound them; empty when
     /// landlock restricts nothing.
     pub bound: Vec<Bound>,
+    /// The resolver files that landlock holds, as it bound them; empty when landlock restricts
+    /// nothing or the process has no network. When a network agent or a hypervisor's guest tools
+    /// replace `/etc/resolv.conf` by rename after the start, as some do at every boot, the
+    /// process can no longer read it and every name lookup fails until the process starts again.
+    pub resolver: Vec<Bound>,
 }
 
-/// A directory a landlock rule holds: the rule names the directory `dir` was when the ruleset
-/// was built, identified by `dev` and `ino`, and keeps naming it after `dir` is replaced.
+/// A directory or file a landlock rule holds: the rule names the directory or file `dir` was
+/// when the ruleset was built, identified by `dev` and `ino`, and keeps naming it after `dir` is
+/// replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
-    /// The absolute path of the directory.
+    /// The absolute path of the directory or file.
     pub dir: PathBuf,
-    /// The device of the directory the rule holds.
+    /// The device of the directory or file the rule holds.
     pub dev: u64,
-    /// The inode of the directory the rule holds.
+    /// The inode of the directory or file the rule holds.
     pub ino: u64,
 }
 
 impl Bound {
-    /// Whether `dir` names another directory than the one the rule holds; false when it names
-    /// none. A `stat` is not a right landlock handles, so it sees the current directory.
+    /// Whether `dir` names another directory or file than the one the rule holds; false when it
+    /// names none. A `stat` is not a right landlock handles, so it sees the current one.
     pub fn replaced(&self) -> bool {
         std::fs::metadata(&self.dir).is_ok_and(|m| (m.dev(), m.ino()) != (self.dev, self.ino))
     }
@@ -192,6 +198,7 @@ fn confine(
     let mut rules = Vec::new();
     let mut opened = Vec::new();
     let mut bound = Vec::new();
+    let mut held = Vec::new();
     for (path, access) in readable {
         match PathFd::new(path) {
             Ok(fd) => {
@@ -201,6 +208,14 @@ fn confine(
                         Ok(b) => bound.push(b),
                         Err(e) => gaps.push(format!(
                             "{}: {e}; its replacement will not be named",
+                            path.display()
+                        )),
+                    }
+                } else if resolver.iter().any(|f| Path::new(f) == path) {
+                    match bound_of(path, &fd) {
+                        Ok(b) => held.push(b),
+                        Err(e) => gaps.push(format!(
+                            "{}: {e}; its replacement will not be noticed",
                             path.display()
                         )),
                     }
@@ -225,6 +240,7 @@ fn confine(
             ));
             opened.clone_from(&dirs);
             bound.clear();
+            held.clear();
         }
         Err(e) => {
             gaps.push(format!(
@@ -232,6 +248,7 @@ fn confine(
             ));
             opened.clone_from(&dirs);
             bound.clear();
+            held.clear();
         }
     }
     Ok(Confined {
@@ -239,10 +256,11 @@ fn confine(
         summary,
         opened,
         bound,
+        resolver: held,
     })
 }
 
-/// The directory `dir` as the rule on `fd`, its opened path, holds it.
+/// The directory or file `dir` as the rule on `fd`, its opened path, holds it.
 fn bound_of(dir: &Path, fd: &PathFd) -> std::io::Result<Bound> {
     let meta = File::from(fd.as_fd().try_clone_to_owned()?).metadata()?;
     Ok(Bound {
@@ -355,5 +373,33 @@ mod tests {
             broad_config_dir(Path::new("/srv/qb/gateway.toml"), None),
             None
         );
+    }
+
+    #[test]
+    fn a_resolver_file_counts_as_replaced_only_when_its_path_names_another_file() {
+        let dir = crate::testdir::new("resolver");
+        let conf = dir.join("resolv.conf");
+        std::fs::write(&conf, "nameserver 192.0.2.1\n").unwrap();
+        let meta = std::fs::metadata(&conf).unwrap();
+        let bound = Bound {
+            dir: conf.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        assert!(!bound.replaced());
+
+        // Rewritten in place: the same inode, which the sandbox still reads.
+        std::fs::write(&conf, "nameserver 192.0.2.2\n").unwrap();
+        assert!(!bound.replaced());
+
+        // Replaced by rename, as guest tools and network agents do.
+        let new = dir.join("resolv.conf.new");
+        std::fs::write(&new, "nameserver 192.0.2.3\n").unwrap();
+        std::fs::rename(&new, &conf).unwrap();
+        assert!(bound.replaced());
+
+        // Gone: a restart would not bind it either.
+        std::fs::remove_file(&conf).unwrap();
+        assert!(!bound.replaced());
     }
 }
