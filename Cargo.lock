@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "qb"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "httparse",
  "landlock",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "qb-anthropic"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "qb-proto",
  "serde",
@@ -374,11 +374,11 @@ dependencies = [
 
 [[package]]
 name = "qb-core"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "qb-openai"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "qb-proto",
  "qb-vendors",
@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "qb-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "qb-vendors"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "qb-proto",
  "serde_json",

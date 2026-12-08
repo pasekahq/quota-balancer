@@ -11,6 +11,18 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-08
+
+### Fixed
+
+- **Replaced resolver files**: when `/etc/resolv.conf` or `/etc/hosts` is replaced by rename
+  after `qb gateway` started, as a network agent or a hypervisor's guest tools do (some at every
+  boot), the sandbox can no longer read it and every upstream request failed with `failed to
+  lookup address information` until someone restarted the gateway. The gateway now checks the
+  resolver files it bound every 5 s; once one was replaced it logs a warning and exits with
+  status 2 as soon as no turn runs, at the latest after 5 minutes, so that `Restart=on-failure`
+  starts it again with the new file. A file rewritten in place changes nothing.
+
 ## [0.3.0] - 2026-11-30
 
 Hybrid post-quantum key exchange on every outbound TLS connection, a quota reset for a login paid
@@ -141,7 +153,8 @@ provenance attestations.
   attests their build provenance. `qb --version` prints the git revision it was built from,
   e.g. `qb 0.1.0 (0123456789ab)`.
 
-[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/pasekahq/quota-balancer/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/pasekahq/quota-balancer/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/pasekahq/quota-balancer/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/pasekahq/quota-balancer/releases/tag/v0.1.0

@@ -8,6 +8,8 @@
 //! those of its config's and its source's directories. The only TCP bind allowed is the gateway's
 //! on the port of its loopback Messages listener.
 
+use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use landlock::{
@@ -38,6 +40,68 @@ pub struct Confined {
     /// The directories of the owned files that the process may use: those landlock opened, or
     /// all of them when landlock restricts nothing.
     pub opened: Vec<PathBuf>,
+    /// The resolver files landlock bound, to tell when one is replaced; empty when landlock
+    /// restricts nothing or the process has no network.
+    pub resolver: ResolverFiles,
+}
+
+/// The files of [`RESOLVER_FILES`] as landlock bound them. A landlock rule on a file holds its
+/// inode, not its path: when a network agent or a hypervisor's guest tools replace
+/// `/etc/resolv.conf` by rename after the sandbox started, as some do at every boot, the process
+/// can no longer read it and every name lookup fails until the process starts again.
+#[derive(Debug, Default, Clone)]
+pub struct ResolverFiles {
+    bound: Vec<(PathBuf, FileId)>,
+}
+
+/// The device and inode of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileId {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    /// The file an `O_PATH` descriptor of landlock refers to.
+    fn of_fd(fd: &PathFd) -> std::io::Result<Self> {
+        let file = std::fs::File::from(fd.as_fd().try_clone_to_owned()?);
+        file.metadata().map(|m| Self::of(&m))
+    }
+}
+
+impl ResolverFiles {
+    /// The files at `paths` as they are now; for tests of the replacement check.
+    #[cfg(test)]
+    fn bound_now(paths: &[&Path]) -> Self {
+        let bound = paths
+            .iter()
+            .filter_map(|p| Some((p.to_path_buf(), FileId::of(&std::fs::metadata(p).ok()?))))
+            .collect();
+        Self { bound }
+    }
+
+    /// Whether no resolver file is bound.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bound.is_empty()
+    }
+
+    /// The first bound file whose path now names another file, which the sandbox cannot read.
+    /// A path that cannot be looked up now does not count: a restart would not bind it either.
+    #[must_use]
+    pub fn replaced(&self) -> Option<&Path> {
+        self.bound
+            .iter()
+            .find(|(path, id)| std::fs::metadata(path).is_ok_and(|m| FileId::of(&m) != *id))
+            .map(|(path, _)| path.as_path())
+    }
 }
 
 /// Makes the process non-dumpable, then restricts the calling thread and the threads it starts
@@ -161,8 +225,7 @@ fn confine(
     let readable = dirs
         .iter()
         .map(|d| (d.as_path(), credential_access))
-        .chain(read_dirs.iter().map(|d| (d.as_path(), read_file)))
-        .chain(resolver.iter().map(|f| (Path::new(*f), read_file)));
+        .chain(read_dirs.iter().map(|d| (d.as_path(), read_file)));
     let mut rules = Vec::new();
     let mut opened = Vec::new();
     for (path, access) in readable {
@@ -176,6 +239,23 @@ fn confine(
             Err(e) => gaps.push(format!("{} stays unreadable: {e}", path.display())),
         }
     }
+    let mut bound = Vec::new();
+    for path in resolver.iter().map(Path::new) {
+        match PathFd::new(path) {
+            Ok(fd) => {
+                match FileId::of_fd(&fd) {
+                    Ok(id) => bound.push((path.to_path_buf(), id)),
+                    Err(e) => gaps.push(format!(
+                        "{}: cannot tell its replacement: {e}",
+                        path.display()
+                    )),
+                }
+                rules.push(PathBeneath::new(fd, read_file));
+            }
+            Err(e) => gaps.push(format!("{} stays unreadable: {e}", path.display())),
+        }
+    }
+    let mut resolver = ResolverFiles { bound };
     let summary = summary(rules.len(), bind, https);
     match restrict(rules, bind, https) {
         Ok((RulesetStatus::FullyEnforced, _)) => {}
@@ -190,18 +270,21 @@ fn confine(
                 "landlock {status:?}: file and network access are not restricted"
             ));
             opened.clone_from(&dirs);
+            resolver = ResolverFiles::default();
         }
         Err(e) => {
             gaps.push(format!(
                 "landlock failed ({e}): file and network access are not restricted"
             ));
             opened.clone_from(&dirs);
+            resolver = ResolverFiles::default();
         }
     }
     Ok(Confined {
         gaps,
         summary,
         opened,
+        resolver,
     })
 }
 
@@ -308,5 +391,33 @@ mod tests {
             broad_config_dir(Path::new("/srv/qb/gateway.toml"), None),
             None
         );
+    }
+
+    #[test]
+    fn a_resolver_file_counts_as_replaced_only_when_its_path_names_another_file() {
+        let dir = crate::testdir::new("resolver");
+        let (conf, hosts) = (dir.join("resolv.conf"), dir.join("hosts"));
+        std::fs::write(&conf, "nameserver 192.0.2.1\n").unwrap();
+        std::fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+        let bound = ResolverFiles::bound_now(&[&conf, &hosts]);
+        assert!(!bound.is_empty());
+        assert_eq!(bound.replaced(), None);
+
+        // Rewritten in place: the same inode, which the sandbox still reads.
+        std::fs::write(&conf, "nameserver 192.0.2.2\n").unwrap();
+        assert_eq!(bound.replaced(), None);
+
+        // Replaced by rename, as guest tools and network agents do.
+        let new = dir.join("resolv.conf.new");
+        std::fs::write(&new, "nameserver 192.0.2.3\n").unwrap();
+        std::fs::rename(&new, &conf).unwrap();
+        assert_eq!(bound.replaced(), Some(conf.as_path()));
+
+        // Gone: a restart would not bind it either.
+        std::fs::remove_file(&conf).unwrap();
+        assert_eq!(bound.replaced(), None);
+
+        assert!(ResolverFiles::default().is_empty());
+        assert_eq!(ResolverFiles::default().replaced(), None);
     }
 }

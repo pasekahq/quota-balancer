@@ -902,8 +902,8 @@ fn gateway(file: &Path) -> Result<ExitCode, String> {
         (Api::ChatCompletions, Box::new(ChatCompletions::new())),
     ];
     let refresher = Box::new(OauthRefresher::new());
-    let gateway =
-        Gateway::new(config, upstreams, refresher, qbd_bearer)?.sandboxed(confined.opened);
+    let gateway = Gateway::new(config, upstreams, refresher, qbd_bearer)?
+        .sandboxed(confined.opened, confined.resolver);
     let Err(e) = front::serve(
         &listener,
         loopback.as_ref(),
@@ -911,7 +911,7 @@ fn gateway(file: &Path) -> Result<ExitCode, String> {
         &std::sync::Arc::new(gateway),
         rustix::process::geteuid().as_raw(),
     );
-    Err(format!("listener failed: {e}"))
+    Err(format!("gateway: {e}"))
 }
 
 fn daemon(socket: &Path, file: &Path) -> Result<ExitCode, String> {
