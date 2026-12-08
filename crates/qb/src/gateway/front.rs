@@ -22,6 +22,7 @@ use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -47,6 +48,7 @@ use crate::auth::token_matches;
 use crate::hangup::Hangup;
 use crate::http::{self, Head, Method, ReadError};
 use crate::log;
+use crate::sandbox::ResolverFiles;
 use crate::server::{IO_TIMEOUT, discard, drain_pending, unix_now};
 
 /// Connections beyond `max_turns` served at once, so routes, cancel and health get through
@@ -68,6 +70,13 @@ pub const LOOPBACK_UNCHECKED: usize = 4;
 
 /// How long a loopback peer may take to send the head that shows a client token.
 pub const LOOPBACK_HEAD_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How often the gateway looks whether its turns ended once a resolver file was replaced.
+pub const RESOLVER_RECHECK: Duration = Duration::from_secs(1);
+
+/// How long the gateway waits for its running turns to end once a resolver file was replaced
+/// before it stops anyway.
+pub const RESOLVER_DRAIN: Duration = Duration::from_secs(300);
 
 /// Largest read of a batch's results from the vendor, and so the largest chunk to the caller.
 pub const RESULTS_CHUNK: usize = 16 << 10;
@@ -257,7 +266,9 @@ impl Watch {
         loopback: Option<&TcpListener>,
         sighup: Option<&Hangup>,
         due: impl Fn() -> Option<Instant>,
+        resolver: &ResolverFiles,
     ) -> Ready {
+        let events = resolver.events();
         loop {
             let watched = self.turns().clone();
             let mut fds = Vec::with_capacity(4 + watched.len());
@@ -268,6 +279,9 @@ impl Watch {
             }
             if let Some(h) = sighup {
                 fds.push(PollFd::new(h, PollFlags::IN));
+            }
+            if let Some(e) = &events {
+                fds.push(PollFd::new(e, PollFlags::IN));
             }
             let first = fds.len();
             fds.extend(
@@ -309,13 +323,18 @@ impl Watch {
                 }
             }
             let signalled = usize::from(loopback.is_some()) + 2;
+            let changed = usize::from(sighup.is_some()) + signalled;
+            let event = events.is_some() && fds[changed].revents().contains(PollFlags::IN);
+            if event {
+                resolver.drain();
+            }
             let ready = Ready {
                 unix: fds[1].revents().contains(PollFlags::IN),
                 tcp: loopback.is_some() && fds[2].revents().contains(PollFlags::IN),
                 reload: sighup
                     .is_some_and(|h| fds[signalled].revents().contains(PollFlags::IN) && h.take()),
             };
-            if ready.unix || ready.tcp || ready.reload || until.is_some_and(|u| now >= u) {
+            if ready.unix || ready.tcp || ready.reload || event || until.is_some_and(|u| now >= u) {
                 return ready;
             }
         }
@@ -328,8 +347,13 @@ impl Watch {
 /// config when `hangup` reads a signal and wakes when a lost batch create's reserve stops
 /// counting; each connection runs on its own thread.
 ///
+/// On each wake, and so when a file appears in the directory of a resolver file the sandbox
+/// holds, it checks those files. Once one was replaced, which the sandbox cannot read, so that
+/// every name lookup fails, it returns as soon as no turn runs, at the latest after
+/// [`RESOLVER_DRAIN`], for the service manager to start it again.
+///
 /// # Errors
-/// The eventfd of the watch cannot be created.
+/// The eventfd of the watch cannot be created, or a resolver file was replaced.
 pub fn serve(
     listener: &UnixListener,
     loopback: Option<&TcpListener>,
@@ -340,7 +364,11 @@ pub fn serve(
     let started = Instant::now();
     let live = Arc::new(AtomicUsize::new(0));
     let unchecked = Arc::new(AtomicUsize::new(0));
-    let watch = Arc::new(Watch::new()?);
+    let watch = Arc::new(
+        Watch::new()
+            .map_err(|e| io::Error::new(e.kind(), format!("listener failed: eventfd: {e}")))?,
+    );
+    let mut resolver = ResolverCheck::new(gateway.resolver(), started);
     // The spend windows published at the start count every reserve that stopped by then.
     let mut checked = gateway.now();
     // On a thread of its own, so a slow qbd holds no connection back.
@@ -361,7 +389,12 @@ pub fn serve(
             let at = gateway.next_expiry(checked)?;
             Some(Instant::now() + Duration::from_secs(at.saturating_sub(gateway.now())))
         };
-        let ready = watch.wait(listener, loopback, hangup, expiry);
+        let next_check = resolver.next;
+        let due = || expiry().into_iter().chain(next_check).min();
+        let ready = watch.wait(listener, loopback, hangup, due, resolver.files);
+        if let Some(e) = resolver.check(gateway, Instant::now()) {
+            return Err(e);
+        }
         let (after, until) = (checked, gateway.now());
         if gateway.next_expiry(after).is_some_and(|at| at <= until) {
             checked = until;
@@ -425,6 +458,65 @@ pub fn serve(
                 log::warn(&format!("gateway: cannot start a connection thread: {e}"));
             }
         }
+    }
+}
+
+/// The check of the resolver files the sandbox holds.
+struct ResolverCheck<'g> {
+    files: &'g ResolverFiles,
+    /// When [`Watch::wait`] returns for a check without an event: at the start, then every
+    /// [`RESOLVER_RECHECK`] once a file was replaced; none without files.
+    next: Option<Instant>,
+    /// The first file found replaced, and when.
+    replaced: Option<(&'g Path, Instant)>,
+}
+
+impl<'g> ResolverCheck<'g> {
+    /// One check at the start finds a file replaced before the watch was set up.
+    fn new(files: &'g ResolverFiles, now: Instant) -> Self {
+        Self {
+            files,
+            next: (!files.is_empty()).then_some(now),
+            replaced: None,
+        }
+    }
+
+    /// Checks the files: a stat of each. Once one was replaced, the error to stop with as soon
+    /// as no turn of `gateway` runs, at the latest [`RESOLVER_DRAIN`] after it was found.
+    fn check(&mut self, gateway: &Gateway, now: Instant) -> Option<io::Error> {
+        if self.files.is_empty() {
+            return None;
+        }
+        if self.replaced.is_none() {
+            self.replaced = self.files.replaced().map(|path| {
+                log::warn(&format!(
+                    "gateway: {} was replaced after the sandbox bound it, which cannot read the \
+                     new file, so name lookups fail; the gateway stops for a restart when no turn \
+                     runs",
+                    path.display()
+                ));
+                (path, now)
+            });
+        }
+        let Some((path, since)) = self.replaced else {
+            self.next = None;
+            return None;
+        };
+        let idle = gateway.idle();
+        if !idle && now.duration_since(since) < RESOLVER_DRAIN {
+            self.next = Some(now + RESOLVER_RECHECK);
+            return None;
+        }
+        let left = if idle {
+            ""
+        } else {
+            ", with turns still running"
+        };
+        Some(io::Error::other(format!(
+            "{} was replaced after the sandbox bound it; stopping{left} so that the service \
+             manager starts the gateway again with the new file",
+            path.display()
+        )))
     }
 }
 

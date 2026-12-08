@@ -9,7 +9,7 @@
 //! on the port of its loopback Messages listener.
 
 use std::fs::File;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +17,7 @@ use landlock::{
     ABI, Access, AccessFs, AccessNet, LandlockStatus, NetPort, PathBeneath, PathFd, Ruleset,
     RulesetAttr, RulesetCreatedAttr, RulesetStatus,
 };
+use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 
 use crate::config::AgentConfig;
@@ -44,23 +45,91 @@ pub struct Confined {
     /// The directories of the owned files that landlock holds, as it bound them; empty when
     /// landlock restricts nothing.
     pub bound: Vec<Bound>,
+    /// The resolver files that landlock holds; empty when landlock restricts nothing or the
+    /// process has no network.
+    pub resolver: ResolverFiles,
 }
 
-/// A directory a landlock rule holds: the rule names the directory `dir` was when the ruleset
-/// was built, identified by `dev` and `ino`, and keeps naming it after `dir` is replaced.
+/// The files of [`RESOLVER_FILES`] as landlock bound them. When a network agent or a hypervisor's
+/// guest tools replace `/etc/resolv.conf` by rename after the start, as some do at every boot,
+/// the process can no longer read it and every name lookup fails until the process starts again.
+#[derive(Debug, Default)]
+pub struct ResolverFiles {
+    bound: Vec<Bound>,
+    /// Readable when a file was created in or moved into the directory of a bound file or of
+    /// the file it links to, which a replacement does; none when inotify could not be set up.
+    events: Option<OwnedFd>,
+}
+
+impl ResolverFiles {
+    /// The files at `paths` as they are now, watched; for tests of the replacement check.
+    #[cfg(test)]
+    fn bound_now(paths: &[&Path]) -> Self {
+        let events = watch_dirs(paths, &mut Vec::new());
+        let bound = paths
+            .iter()
+            .filter_map(|p| {
+                let meta = std::fs::metadata(p).ok()?;
+                Some(Bound {
+                    dir: p.to_path_buf(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                })
+            })
+            .collect();
+        Self { bound, events }
+    }
+
+    /// Whether no resolver file is bound.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bound.is_empty()
+    }
+
+    /// The first bound file whose path now names another file, which the sandbox cannot read.
+    /// A path that cannot be looked up now does not count: a restart would not bind it either.
+    #[must_use]
+    pub fn replaced(&self) -> Option<&Path> {
+        self.bound
+            .iter()
+            .find(|b| b.replaced())
+            .map(|b| b.dir.as_path())
+    }
+
+    /// The descriptor to poll for a possible replacement: it is readable when a file was
+    /// created in or moved into one of the watched directories. Read it empty with
+    /// [`ResolverFiles::drain`], then check [`ResolverFiles::replaced`].
+    #[must_use]
+    pub fn events(&self) -> Option<BorrowedFd<'_>> {
+        self.events.as_ref().map(AsFd::as_fd)
+    }
+
+    /// Reads the pending events, so the descriptor of [`ResolverFiles::events`] sleeps again.
+    pub fn drain(&self) {
+        let Some(fd) = &self.events else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        while matches!(rustix::io::read(fd, &mut buf), Ok(n) if n > 0) {}
+    }
+}
+
+/// A directory or file a landlock rule holds: the rule names the directory or file `dir` was
+/// when the ruleset was built, identified by `dev` and `ino`, and keeps naming it after `dir` is
+/// replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
-    /// The absolute path of the directory.
+    /// The absolute path of the directory or file.
     pub dir: PathBuf,
-    /// The device of the directory the rule holds.
+    /// The device of the directory or file the rule holds.
     pub dev: u64,
-    /// The inode of the directory the rule holds.
+    /// The inode of the directory or file the rule holds.
     pub ino: u64,
 }
 
 impl Bound {
-    /// Whether `dir` names another directory than the one the rule holds; false when it names
-    /// none. A `stat` is not a right landlock handles, so it sees the current directory.
+    /// Whether `dir` names another directory or file than the one the rule holds; false when it
+    /// names none. A `stat` is not a right landlock handles, so it sees the current one.
     pub fn replaced(&self) -> bool {
         std::fs::metadata(&self.dir).is_ok_and(|m| (m.dev(), m.ino()) != (self.dev, self.ino))
     }
@@ -184,6 +253,13 @@ fn confine(
     };
     let read_dirs = dirs_of(read_files, &mut gaps);
     let resolver: &[&str] = if https { &RESOLVER_FILES } else { &[] };
+    let resolver_paths: Vec<&Path> = resolver.iter().map(Path::new).collect();
+    // Before the files are bound, so a replacement after the binding always shows.
+    let events = if https {
+        watch_dirs(&resolver_paths, &mut gaps)
+    } else {
+        None
+    };
     let readable = dirs
         .iter()
         .map(|d| (d.as_path(), credential_access))
@@ -192,6 +268,7 @@ fn confine(
     let mut rules = Vec::new();
     let mut opened = Vec::new();
     let mut bound = Vec::new();
+    let mut held = Vec::new();
     for (path, access) in readable {
         match PathFd::new(path) {
             Ok(fd) => {
@@ -201,6 +278,14 @@ fn confine(
                         Ok(b) => bound.push(b),
                         Err(e) => gaps.push(format!(
                             "{}: {e}; its replacement will not be named",
+                            path.display()
+                        )),
+                    }
+                } else if resolver.iter().any(|f| Path::new(f) == path) {
+                    match bound_of(path, &fd) {
+                        Ok(b) => held.push(b),
+                        Err(e) => gaps.push(format!(
+                            "{}: {e}; its replacement will not be noticed",
                             path.display()
                         )),
                     }
@@ -225,6 +310,7 @@ fn confine(
             ));
             opened.clone_from(&dirs);
             bound.clear();
+            held.clear();
         }
         Err(e) => {
             gaps.push(format!(
@@ -232,17 +318,61 @@ fn confine(
             ));
             opened.clone_from(&dirs);
             bound.clear();
+            held.clear();
         }
     }
+    let resolver = if held.is_empty() {
+        ResolverFiles::default()
+    } else {
+        ResolverFiles {
+            bound: held,
+            events,
+        }
+    };
     Ok(Confined {
         gaps,
         summary,
         opened,
         bound,
+        resolver,
     })
 }
 
-/// The directory `dir` as the rule on `fd`, its opened path, holds it.
+/// An inotify descriptor watching, for files created or moved in, the directories of `files`
+/// and of the files they link to; none when inotify cannot be set up, which goes to `gaps`, as
+/// does a directory that cannot be watched. Set up before landlock restricts the process.
+fn watch_dirs(files: &[&Path], gaps: &mut Vec<String>) -> Option<OwnedFd> {
+    let fd = match inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK) {
+        Ok(fd) => fd,
+        Err(e) => {
+            gaps.push(format!(
+                "inotify: {e}; a replaced resolver file goes unnoticed"
+            ));
+            return None;
+        }
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for file in files {
+        let target = std::fs::canonicalize(file).ok();
+        let parents = [file.parent(), target.as_deref().and_then(Path::parent)];
+        for dir in parents.into_iter().flatten() {
+            if !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
+    for dir in &dirs {
+        if let Err(e) = inotify::add_watch(&fd, dir, WatchFlags::CREATE | WatchFlags::MOVED_TO) {
+            gaps.push(format!(
+                "{}: inotify: {e}; a resolver file replaced there goes unnoticed",
+                dir.display()
+            ));
+        }
+    }
+    Some(fd)
+}
+
+/// The directory or file `dir` as the rule on `fd`, its opened path, holds it.
 fn bound_of(dir: &Path, fd: &PathFd) -> std::io::Result<Bound> {
     let meta = File::from(fd.as_fd().try_clone_to_owned()?).metadata()?;
     Ok(Bound {
@@ -355,5 +485,54 @@ mod tests {
             broad_config_dir(Path::new("/srv/qb/gateway.toml"), None),
             None
         );
+    }
+
+    #[test]
+    fn a_resolver_file_counts_as_replaced_only_when_its_path_names_another_file() {
+        let dir = crate::testdir::new("resolver");
+        let (conf, hosts) = (dir.join("resolv.conf"), dir.join("hosts"));
+        std::fs::write(&conf, "nameserver 192.0.2.1\n").unwrap();
+        std::fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+        let bound = ResolverFiles::bound_now(&[&conf, &hosts]);
+        assert!(!bound.is_empty());
+        assert_eq!(bound.replaced(), None);
+        assert!(!readable(&bound));
+
+        // Rewritten in place: the same inode, which the sandbox still reads, and no event.
+        std::fs::write(&conf, "nameserver 192.0.2.2\n").unwrap();
+        assert_eq!(bound.replaced(), None);
+        assert!(!readable(&bound));
+
+        // Replaced by rename, as guest tools and network agents do: the watch wakes.
+        let new = dir.join("resolv.conf.new");
+        std::fs::write(&new, "nameserver 192.0.2.3\n").unwrap();
+        assert!(readable(&bound), "creating the new file shows");
+        bound.drain();
+        assert!(!readable(&bound));
+        std::fs::rename(&new, &conf).unwrap();
+        assert!(readable(&bound), "the rename shows");
+        bound.drain();
+        assert!(!readable(&bound));
+        assert_eq!(bound.replaced(), Some(conf.as_path()));
+
+        // Gone: a restart would not bind it either.
+        std::fs::remove_file(&conf).unwrap();
+        assert_eq!(bound.replaced(), None);
+
+        assert!(ResolverFiles::default().is_empty());
+        assert_eq!(ResolverFiles::default().replaced(), None);
+        assert!(ResolverFiles::default().events().is_none());
+    }
+
+    /// Whether the events descriptor of `files` is readable now.
+    fn readable(files: &ResolverFiles) -> bool {
+        use rustix::event::{PollFd, PollFlags, Timespec};
+        let fd = files.events().expect("an inotify descriptor");
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        rustix::event::poll(&mut fds, Some(&zero)).expect("poll") > 0
     }
 }

@@ -1022,7 +1022,7 @@ fn gateway(file: &Path) -> Result<ExitCode, String> {
         &std::sync::Arc::new(gateway),
         rustix::process::geteuid().as_raw(),
     );
-    Err(format!("listener failed: {e}"))
+    Err(format!("gateway: {e}"))
 }
 
 fn daemon(socket: &Path, file: &Path) -> Result<ExitCode, String> {
