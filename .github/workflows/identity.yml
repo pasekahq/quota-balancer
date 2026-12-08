@@ -24,4 +24,4 @@ jobs:
     permissions:
       contents: read # read the pushed commits
       pull-requests: read # list the pull request's commits
-    uses: pasekahq/.github/.github/workflows/identity-guard.yml@514be549b836c0f15431dd2debd88d3a503a35d7 # main
+    uses: pasekahq/.github/.github/workflows/identity-guard.yml@9913cf0df2daddcf0d2cb4497e4c6c2db316ddc3 # main
