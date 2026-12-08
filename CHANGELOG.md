@@ -23,6 +23,10 @@ made and verified is in [docs/release.md](docs/release.md).
   status 2 as soon as no turn runs, at the latest after 5 minutes, so that `Restart=on-failure`
   starts it again with the new file. A file rewritten in place changes nothing.
 
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659).
+
 ## [0.3.0] - 2026-11-30
 
 Hybrid post-quantum key exchange on every outbound TLS connection, a quota reset for a login paid
