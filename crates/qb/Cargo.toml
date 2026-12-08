@@ -23,7 +23,8 @@ landlock.workspace = true
 libc.workspace = true
 lexopt.workspace = true
 ml-kem.workspace = true
-rustix.workspace = true
+# fs: the inotify watch of the resolver files' directories.
+rustix = { workspace = true, features = ["fs"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

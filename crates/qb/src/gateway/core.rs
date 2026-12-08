@@ -41,7 +41,7 @@ use super::upstream::{
 use super::{audit, config_edit, secret_body, usage};
 use crate::config::{BearerHash, Error};
 use crate::rewrite::{self, Unwritten, write_atomic};
-use crate::sandbox::{file_dir, gateway_files};
+use crate::sandbox::{ResolverFiles, file_dir, gateway_files};
 use crate::server::unix_now;
 use crate::{client, http, log, sha256};
 
@@ -153,6 +153,8 @@ pub struct Gateway {
     /// The directories of the gateway's own files that the sandbox opened; without a sandbox,
     /// those of `startup`.
     opened: Vec<PathBuf>,
+    /// The resolver files the sandbox bound; empty without a sandbox.
+    resolver: ResolverFiles,
     /// The hashes of the `token_file` clients; a reload or a rotation swaps them.
     tokens: Mutex<Arc<ClientTokens>>,
     /// The ledger of the startup `[usage]`.
@@ -524,6 +526,7 @@ impl Gateway {
             }),
             spend,
             opened,
+            resolver: ResolverFiles::default(),
             usage,
             batches,
             tokens: Mutex::new(Arc::new(tokens)),
@@ -534,11 +537,23 @@ impl Gateway {
     }
 
     /// The gateway under a sandbox that opened the directories `opened`: a reload may add
-    /// credential and token files in these only.
+    /// credential and token files in these only. `resolver` are the resolver files the sandbox
+    /// bound; when one is replaced, [`front::serve`](super::front::serve) stops the gateway.
     #[must_use]
-    pub fn sandboxed(mut self, opened: Vec<PathBuf>) -> Self {
+    pub fn sandboxed(mut self, opened: Vec<PathBuf>, resolver: ResolverFiles) -> Self {
         self.opened = opened;
+        self.resolver = resolver;
         self
+    }
+
+    /// The resolver files the sandbox bound.
+    pub(super) fn resolver(&self) -> &ResolverFiles {
+        &self.resolver
+    }
+
+    /// Whether no turn is running.
+    pub(super) fn idle(&self) -> bool {
+        lock(&self.running.turns).is_empty()
     }
 
     /// The gateway with sign-ins that take their code for `seconds` instead of
