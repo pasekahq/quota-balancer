@@ -32,6 +32,10 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ### Fixed
 
+- **Gateway turns default**: `max_turns` defaults to 16 instead of 4, and the shipped
+  `qb-gateway.service` raises `TasksMax` from 8 to 32 and `MemoryMax` from 96M to 368M to fit it.
+  With 4 turns and 8 tasks a burst of parallel requests from one client took every connection
+  slot and thread, and every other client, the owner's chat included, got 429/529.
 - **Batch reserves**: a lost message batch create (no answer that tells its outcome) holds its
   reserve under the login's `spend_cap` for 24 hours after its submit, no longer to the month's
   end; `POST /v1/model/spend/reset` also releases those reserves at once and for good, while

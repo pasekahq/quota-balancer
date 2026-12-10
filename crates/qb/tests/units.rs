@@ -70,13 +70,13 @@ fn comments_blank_lines_and_spacing_are_no_drift() {
 
 #[test]
 fn a_changed_value_and_an_extra_directive_name_both_values() {
-    let text = shipped(GATEWAY).replace("TasksMax=8\n", "TasksMax=16\nNice=5\n");
+    let text = shipped(GATEWAY).replace("TasksMax=32\n", "TasksMax=16\nNice=5\n");
     let path = installed(GATEWAY, &text);
     let (code, out, _) = check(&[&path]);
     assert_eq!(code, 1);
     assert_eq!(
         out,
-        "qb-gateway.service: [Service] TasksMax: shipped 8, installed 16\n\
+        "qb-gateway.service: [Service] TasksMax: shipped 32, installed 16\n\
          qb-gateway.service: [Service] Nice: shipped unset, installed 5\n"
     );
 }
@@ -108,14 +108,14 @@ fn every_named_unit_gets_its_own_report() {
     let socket = installed("qbd.socket", shipped("qbd.socket"));
     let gateway = installed(
         GATEWAY,
-        &shipped(GATEWAY).replace("TasksMax=8", "TasksMax=9"),
+        &shipped(GATEWAY).replace("TasksMax=32", "TasksMax=9"),
     );
     let (code, out, _) = check(&[&socket, &gateway]);
     assert_eq!(code, 1);
     assert_eq!(
         out,
         "qbd.socket: no drift\n\
-         qb-gateway.service: [Service] TasksMax: shipped 8, installed 9\n"
+         qb-gateway.service: [Service] TasksMax: shipped 32, installed 9\n"
     );
 }
 
@@ -138,7 +138,7 @@ fn a_missing_file_is_refused() {
 
 #[test]
 fn a_check_writes_nothing() {
-    let text = shipped(GATEWAY).replace("TasksMax=8", "TasksMax=9");
+    let text = shipped(GATEWAY).replace("TasksMax=32", "TasksMax=9");
     let path = installed(GATEWAY, &text);
     let dir = path.parent().unwrap();
     check(&[&path]);

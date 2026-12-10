@@ -520,7 +520,7 @@ fn walk_config(doc: &DeTable<'_>) -> Result<GatewayConfig, WalkError> {
         socket_mode: 0o600,
         qbd_socket: PathBuf::from(crate::DEFAULT_SOCKET),
         qbd_bearer_file: None,
-        max_turns: 4,
+        max_turns: 16,
         max_request_bytes: 8 << 20,
         max_attempts: 4,
         clients: Vec::new(),
@@ -1531,7 +1531,7 @@ difficulty = 1
                 c.max_request_bytes,
                 c.max_attempts
             ),
-            (0o600, 4, 8 << 20, 4)
+            (0o600, 16, 8 << 20, 4)
         );
         let login = c.login("login-1").unwrap();
         assert_eq!(
