@@ -15,7 +15,7 @@ fn route_of(model: &str) -> Option<String> {
     (model == "claude-opus-5-5").then(|| "chat".to_owned())
 }
 
-fn request(output: Value) -> Vec<u8> {
+fn request(output: &Value) -> Vec<u8> {
     json!({
         "model": "claude-opus-5-5",
         "max_tokens": 1024,
@@ -46,7 +46,7 @@ fn text_and_image_reach_the_anthropic_upstream_unchanged() {
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}},
         {"type": "text", "text": "1 x 1 px"}
     ]);
-    let got = decode_request(&request(output.clone()), "msg-1", VENDOR, &route_of)
+    let got = decode_request(&request(&output), "msg-1", VENDOR, &route_of)
         .expect("a tool_result with an image decodes");
     let Block::ToolResult { content, parts, .. } = &got.turn.messages[2].content[0] else {
         panic!("not a tool_result");
@@ -80,7 +80,7 @@ fn text_and_image_reach_the_anthropic_upstream_unchanged() {
 #[test]
 fn a_text_only_tool_result_stays_a_string() {
     let got = decode_request(
-        &request(json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])),
+        &request(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])),
         "msg-1",
         VENDOR,
         &route_of,
@@ -90,13 +90,13 @@ fn a_text_only_tool_result_stays_a_string() {
         panic!("not a tool_result");
     };
     assert_eq!(content, "a\nb");
-    assert!(parts.is_empty());
+    assert_eq!(parts, &Vec::<Block>::new());
 }
 
 #[test]
 fn documents_and_url_images_become_markers_not_errors() {
     let got = decode_request(
-        &request(json!([
+        &request(&json!([
             {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
             {"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}}
         ])),
@@ -112,13 +112,13 @@ fn documents_and_url_images_become_markers_not_errors() {
         content,
         "[document omitted: application/pdf]\n[image omitted: non-base64 source]"
     );
-    assert!(parts.is_empty());
+    assert_eq!(parts, &Vec::<Block>::new());
 }
 
 #[test]
 fn an_unsupported_image_type_in_a_tool_result_is_still_a_bad_request() {
     let e = decode_request(
-        &request(json!([
+        &request(&json!([
             {"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": "Qk0="}}
         ])),
         "msg-1",
