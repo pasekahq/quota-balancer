@@ -80,11 +80,13 @@ fn anthropic_turn(thinking: Option<Block>) -> TurnRequest {
                         id: "call_a1".into(),
                         content: "hello".into(),
                         is_error: None,
+                        parts: Vec::new(),
                     },
                     Block::ToolResult {
                         id: "call_b2".into(),
                         content: "main.rs".into(),
                         is_error: None,
+                        parts: Vec::new(),
                     },
                     Block::Text {
                         text: "Thanks. Summarise.".into(),

@@ -309,31 +309,19 @@ fn canonical_block(b: ContentBlock, native_vendor: &str, at: &str) -> Result<Blo
             content,
             is_error,
             ..
-        } => Block::ToolResult {
-            id: tool_use_id,
-            content: match content {
-                None => String::new(),
-                Some(ToolResultContent::Text(s)) => s,
-                Some(ToolResultContent::Blocks(blocks)) => {
-                    let mut texts = Vec::with_capacity(blocks.len());
-                    for b in blocks {
-                        match b {
-                            ContentBlock::Text { text, .. } => texts.push(text),
-                            ContentBlock::ToolReference { tool_name, name } => {
-                                texts.push(loaded(tool_name.or(name).as_deref()));
-                            }
-                            _ => {
-                                return Err(bad(format!(
-                                    "`{at}.content` may hold text blocks only"
-                                )));
-                            }
-                        }
-                    }
-                    texts.join("\n")
-                }
-            },
-            is_error,
-        },
+        } => {
+            let (content, parts) = match content {
+                None => (String::new(), Vec::new()),
+                Some(ToolResultContent::Text(s)) => (s, Vec::new()),
+                Some(ToolResultContent::Blocks(blocks)) => tool_output(blocks, at)?,
+            };
+            Block::ToolResult {
+                id: tool_use_id,
+                content,
+                is_error,
+                parts,
+            }
+        }
         ContentBlock::RedactedThinking { data } if data.starts_with(FOREIGN_THINKING) => {
             let f: Foreign = serde_json::from_str(&data[FOREIGN_THINKING.len()..])
                 .map_err(|_| bad(format!("`{at}` is a damaged thinking block")))?;
@@ -356,8 +344,69 @@ fn canonical_block(b: ContentBlock, native_vendor: &str, at: &str) -> Result<Blo
                 "`{at}` is a tool change outside a system message"
             )));
         }
-        ContentBlock::Other => return Err(bad(format!("`{at}` has an unsupported block type"))),
+        ContentBlock::Document { .. } | ContentBlock::Other => {
+            return Err(bad(format!("`{at}` has an unsupported block type")));
+        }
     })
+}
+
+/// A `tool_result`'s blocks as its text, newline-joined, and, when they hold an image, as ordered
+/// `text` and `image` parts. In the text an image is an `[image omitted: <media_type>]` marker, the
+/// form upstreams without images in tool results get; a `document` block or an image by URL or
+/// file id, which the canonical turn cannot carry, is a `[document omitted: <media_type>]` or
+/// `[image omitted: <source>]` marker in both.
+fn tool_output(blocks: Vec<ContentBlock>, at: &str) -> Result<(String, Vec<Block>), GatewayError> {
+    let mut texts = Vec::with_capacity(blocks.len());
+    let mut parts = Vec::with_capacity(blocks.len());
+    for (k, b) in blocks.into_iter().enumerate() {
+        let text = match b {
+            ContentBlock::Text { text, .. } => text,
+            ContentBlock::ToolReference { tool_name, name } => {
+                loaded(tool_name.or(name).as_deref())
+            }
+            ContentBlock::Image {
+                source:
+                    crate::wire::ImageSource::Base64 {
+                        media_type: m,
+                        data,
+                    },
+                ..
+            } => {
+                let media_type = media_type(&m).ok_or_else(|| {
+                    bad(format!(
+                        "`{at}.content[{k}]` has unsupported media type `{m}`"
+                    ))
+                })?;
+                texts.push(format!("[image omitted: {m}]"));
+                parts.push(Block::Image {
+                    media_type,
+                    path: None,
+                    base64: Some(data),
+                });
+                continue;
+            }
+            ContentBlock::Image { .. } => "[image omitted: non-base64 source]".to_owned(),
+            ContentBlock::Document { source } => format!(
+                "[document omitted: {}]",
+                source
+                    .get("media_type")
+                    .or_else(|| source.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+            ),
+            _ => {
+                return Err(bad(format!(
+                    "`{at}.content[{k}]` has a block type a tool result cannot carry"
+                )));
+            }
+        };
+        parts.push(Block::Text { text: text.clone() });
+        texts.push(text);
+    }
+    if !parts.iter().any(|p| matches!(p, Block::Image { .. })) {
+        parts.clear();
+    }
+    Ok((texts.join("\n"), parts))
 }
 
 /// The text a `tool_reference` becomes: every tool goes upstream loaded, so a tool search's

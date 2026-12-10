@@ -11,6 +11,18 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-10
+
+### Fixed
+
+- **Images in a tool result**: the `/v1/messages` front no longer refuses a `tool_result` whose
+  blocks hold an image (a screenshot tool's output) with `400 … may hold text blocks only`. The
+  canonical `tool_result` block gets an optional `parts` (its output in order as `text` and
+  base64 `image` blocks); the Anthropic upstream sends them unchanged, the OpenAI upstreams send
+  `content`, where an `[image omitted: <media_type>]` marker stands in each image's place. A
+  `document` or an image by URL in a `tool_result` becomes a marker line instead of a 400.
+  `openapi-gateway.json` 1.4.0.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added
@@ -216,7 +228,8 @@ provenance attestations.
   attests their build provenance. `qb --version` prints the git revision it was built from,
   e.g. `qb 0.1.0 (0123456789ab)`.
 
-[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/pasekahq/quota-balancer/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/pasekahq/quota-balancer/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/pasekahq/quota-balancer/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/pasekahq/quota-balancer/compare/v0.2.0...v0.3.0

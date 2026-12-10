@@ -513,7 +513,7 @@ Block types:
 | `text` | `text` |
 | `image` | `media_type` (`image/png|jpeg|gif|webp`) and `base64`; `path` is part of the shape but refused: the gateway reads no file a client names |
 | `tool_use` | `id`, `name`, `input` (object) |
-| `tool_result` | `id`, `content`, optional `is_error` |
+| `tool_result` | `id`, `content`, optional `is_error`, optional `parts`: the output in order as `text` and base64 `image` blocks when it holds an image; `content` then has an `[image omitted: <media_type>]` marker in each image's place. The Anthropic upstream sends `parts`, the OpenAI upstreams, which take no image in a tool output, send `content` |
 | `thinking` | `vendor`, `opaque`, echoed back as received |
 
 A block may carry only its own fields. The gateway drops `thinking` blocks whose `vendor` is not

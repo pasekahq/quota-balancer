@@ -28,7 +28,7 @@ value.
 | `image` (`base64`) | `image` with a `base64` source |
 | `image` (`path`) | the same, with the bytes from the caller's loader; a load failure is a `BuildError` |
 | `tool_use{id,name,input}` | `tool_use` with the same id (below) |
-| `tool_result{id,content,is_error}` | `tool_result{tool_use_id,content,is_error}` (below) |
+| `tool_result{id,content,is_error}` | `tool_result{tool_use_id,content,is_error}` (below); with `parts`, `content` is those blocks in order |
 | `thinking{vendor,opaque}` of the picked vendor | the block whose JSON `opaque` holds (`thinking` with `signature`, or `redacted_thinking`) |
 | `thinking` of another vendor, or an `opaque` that is not such a block | dropped |
 | `tools[]` | `tools[]{name,description,input_schema}`; a tool with `native` follows its `elsewhere`: `function` goes out like any tool, `omit` is left out, `refuse` is a `BuildError` |
@@ -272,7 +272,10 @@ A client closing its connection cancels the turn and shuts the upstream connecti
 - `model` becomes the route alias through `route_of`; an unknown model is `bad_request`;
 - `system` as a string or text blocks (joined by a blank line); `content` as a string or blocks;
 - `text`, base64 `image`, `tool_use`, `tool_result` (string or text blocks, joined by newlines)
-  map one to one; `thinking` and `redacted_thinking` become `thinking` of `native_vendor` with the
+  map one to one; a `tool_result` whose blocks hold a base64 image (a screenshot) keeps them in
+  order as `parts` and has an `[image omitted: <media_type>]` marker in its text for upstreams
+  without images in tool outputs; a `document` or an image by URL or file id in a `tool_result`
+  becomes a `[document omitted: <media_type>]` or `[image omitted: non-base64 source]` line; `thinking` and `redacted_thinking` become `thinking` of `native_vendor` with the
   block as JSON, except a `redacted_thinking` this front wrapped for another vendor (below);
 - `output_config.effort`: `xhigh` reads as `high`; an unknown effort is `bad_request`;
 - `metadata.user_id` of 1 to 128 bytes is the `session_key`; a longer one (SDK ids such as

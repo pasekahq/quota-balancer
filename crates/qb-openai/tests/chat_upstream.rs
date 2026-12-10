@@ -95,11 +95,13 @@ fn turn() -> TurnRequest {
                         id: "toolu_01".into(),
                         content: "contents".into(),
                         is_error: Some(true),
+                        parts: Vec::new(),
                     },
                     Block::ToolResult {
                         id: "toolu_02".into(),
                         content: "a.txt".into(),
                         is_error: None,
+                        parts: Vec::new(),
                     },
                     Block::Text {
                         text: "Go on".into(),
@@ -190,6 +192,7 @@ fn rounds(ids: &[&str]) -> TurnRequest {
                 id: (*id).into(),
                 content: "ok".into(),
                 is_error: None,
+                parts: Vec::new(),
             }],
         });
     }
