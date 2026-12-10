@@ -21,6 +21,7 @@ made and verified is in [docs/release.md](docs/release.md).
   base64 `image` blocks); the Anthropic upstream sends them unchanged, the OpenAI upstreams send
   `content`, where an `[image omitted: <media_type>]` marker stands in each image's place. A
   `document` or an image by URL in a `tool_result` becomes a marker line instead of a 400.
+  `openapi-gateway.json` 1.4.0.
 
 ## [0.4.0] - 2026-12-10
 
