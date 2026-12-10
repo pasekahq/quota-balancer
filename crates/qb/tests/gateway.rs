@@ -22,7 +22,7 @@ use qb::auth::Gate;
 use qb::gateway::anthropic::Anthropic;
 use qb::gateway::chat_upstream::ChatCompletions;
 use qb::gateway::config::{Api, GatewayLogin};
-use qb::gateway::core::{Cancel, Gateway, Upstreams};
+use qb::gateway::core::{Cancel, GATEWAY_BUSY, Gateway, Upstreams};
 use qb::gateway::creds::{RefreshError, Refreshed, Refresher};
 use qb::gateway::oauth::OauthRefresher;
 use qb::gateway::openai_upstream::Openai;
@@ -437,6 +437,30 @@ fn rig_at(
     gateway_uid: u32,
     loopback: Option<TcpListener>,
 ) -> Rig {
+    rig_waiting(
+        dir,
+        qbd,
+        max_turns,
+        files,
+        extra,
+        gateway_uid,
+        loopback,
+        TEST_QUEUE_WAIT,
+    )
+}
+
+/// [`rig_at`] whose gateway's queue waits `wait`.
+#[allow(clippy::too_many_arguments)]
+fn rig_waiting(
+    dir: PathBuf,
+    qbd: PathBuf,
+    max_turns: u32,
+    files: &[(&str, String, u32)],
+    extra: &str,
+    gateway_uid: u32,
+    loopback: Option<TcpListener>,
+    wait: Duration,
+) -> Rig {
     credentials(&dir, files);
     let keys = |i: usize| files.get(i).map_or(ANTHROPIC_KEY, |f| keys_of(&f.1));
     let (top, tables) = split_top(extra);
@@ -448,7 +472,7 @@ fn rig_at(
     };
     let fake = Arc::new(Fake::default());
     let refreshes = Arc::new(AtomicUsize::new(0));
-    let gw = serve_gateway(
+    let gw = serve_gateway_with(
         &text,
         vec![
             (Api::Anthropic, Box::new(Shared(Arc::clone(&fake)))),
@@ -457,6 +481,7 @@ fn rig_at(
         Box::new(Counting(Arc::clone(&refreshes))),
         gateway_uid,
         loopback,
+        |g| g.queue_wait(wait),
     );
     Rig {
         dir,
@@ -486,8 +511,13 @@ fn serve_gateway(
     gateway_uid: u32,
     loopback: Option<TcpListener>,
 ) -> PathBuf {
-    serve_gateway_with(text, upstreams, refresher, gateway_uid, loopback, |g| g)
+    serve_gateway_with(text, upstreams, refresher, gateway_uid, loopback, |g| {
+        g.queue_wait(TEST_QUEUE_WAIT)
+    })
 }
+
+/// How long a turn or a connection of a test gateway waits in its queue before `gateway_busy`.
+const TEST_QUEUE_WAIT: Duration = Duration::from_secs(3);
 
 /// [`serve_gateway`] of the gateway `configure` makes of the one the config gives.
 fn serve_gateway_with(
@@ -1015,6 +1045,8 @@ fn cancel_stops_an_in_flight_turn_and_frees_its_slot() {
         assert!(n > 0, "stream ended early");
         seen.extend_from_slice(&chunk[..n]);
     }
+    // At max_turns a turn waits in the gateway's queue, and only then is refused as the
+    // gateway's own 503, not as the vendor's overload.
     let (status, busy) = rejection(
         &r.gw,
         "POST",
@@ -1023,7 +1055,11 @@ fn cancel_stops_an_in_flight_turn_and_frees_its_slot() {
     );
     assert_eq!(
         (status, busy.class, busy.retry_after),
-        (429, ErrorClass::Overloaded, Some(1))
+        (503, ErrorClass::Overloaded, Some(1))
+    );
+    assert!(
+        busy.message.as_deref().unwrap().starts_with(GATEWAY_BUSY),
+        "{busy:?}"
     );
     let (status, dup) = rejection(
         &r.gw,
@@ -1304,7 +1340,7 @@ fn a_turn_that_sent_its_last_event_can_no_longer_be_cancelled() {
 }
 
 #[test]
-fn connections_beyond_the_cap_get_429_from_the_main_thread() {
+fn connections_beyond_the_cap_wait_in_the_queue_for_a_free_slot() {
     let r = rig_with(
         1,
         &[
@@ -1330,14 +1366,15 @@ fn connections_beyond_the_cap_get_429_from_the_main_thread() {
         }
         panic!("no answer");
     };
-    let (status, body) = health();
-    let e: GatewayError = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        (status, e.class, e.retryable),
-        (429, ErrorClass::Overloaded, true)
-    );
-    assert_eq!(e.message.as_deref(), Some("too many connections"));
+    // One more is not refused: it waits in the queue and is served once a slot frees.
+    let sent = std::time::Instant::now();
+    let mut queued = send(&r.gw, "GET", paths::HEALTH, "");
+    std::thread::sleep(Duration::from_millis(300));
     drop(idle);
+    let mut raw = Vec::new();
+    queued.read_to_end(&mut raw).unwrap();
+    assert_eq!(finish_raw(&raw).0, 200);
+    assert!(sent.elapsed() >= Duration::from_millis(300), "it waited");
     let mut status = 0;
     for _ in 0..100 {
         status = health().0;
@@ -1347,6 +1384,98 @@ fn connections_beyond_the_cap_get_429_from_the_main_thread() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(status, 200, "closed connections free their slots");
+}
+
+#[test]
+fn a_burst_of_connections_waits_in_the_queue_and_every_turn_is_served() {
+    // Two turns at once and four connection threads; 300 clients connect at once, as an eval
+    // with many workers does. None is refused: each waits its turn.
+    let (listener, addr, front) = loopback_front("");
+    let dir = temp_dir("gw");
+    let qbd = start_qbd(&dir, QBD);
+    let wait = Duration::from_secs(120);
+    let r = rig_waiting(
+        dir,
+        qbd,
+        2,
+        &key_files(),
+        &front,
+        own_uid(),
+        Some(listener),
+        wait,
+    );
+    let auth = format!("X-Api-Key: {CLIENT_TOKEN}\r\n");
+    let clients: Vec<_> = (0..300)
+        .map(|i| {
+            let (gw, auth) = (r.gw.clone(), auth.clone());
+            std::thread::spawn(move || {
+                if i % 2 == 0 {
+                    let body = turn_body(&format!("burst-{i}")).to_string();
+                    let (status, _, body) =
+                        finish(send(&gw, "POST", paths::MODEL_TURN, &body), Vec::new());
+                    (status, String::from_utf8_lossy(&body).into_owned())
+                } else {
+                    let body = sdk_body("chat", false).to_string();
+                    let s = tcp_send(addr, "POST", paths::MESSAGES, &auth, &body);
+                    let (status, _, body) = finish(s, Vec::new());
+                    (status, String::from_utf8_lossy(&body).into_owned())
+                }
+            })
+        })
+        .collect();
+    let answers: Vec<(u16, String)> = clients.into_iter().map(|c| c.join().unwrap()).collect();
+    let refused: Vec<_> = answers
+        .iter()
+        .filter(|(status, _)| *status != 200)
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "{} refused: {:?}",
+        refused.len(),
+        refused.first()
+    );
+    assert_eq!(r.fake.calls().len(), 300);
+}
+
+#[test]
+fn a_priority_turn_takes_the_next_free_turn_before_those_waiting_longer() {
+    let r = rig();
+    let config = qb::gateway::config::parse(
+        Path::new("gateway.toml"),
+        &gateway_toml(&r.dir, &r.qbd, 1, [ANTHROPIC_KEY; 2], ""),
+    )
+    .unwrap();
+    let gateway = Arc::new(
+        Gateway::new(config, Vec::new(), Box::new(Counting(Arc::default())), None)
+            .unwrap()
+            .queue_wait(Duration::from_secs(10)),
+    );
+    let req = |id: &str| -> TurnRequest { serde_json::from_value(turn_body(id)).unwrap() };
+    let running = gateway.admit("client-a", &req("turn-0")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = |id: &'static str, priority: bool| {
+        let (gateway, tx) = (Arc::clone(&gateway), tx.clone());
+        let req = req(id);
+        std::thread::spawn(move || {
+            let admitted = gateway.admit_as("client-a", &req, priority).unwrap();
+            tx.send(id).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            drop(admitted);
+        })
+    };
+    let a = waiter("other-1", false);
+    std::thread::sleep(Duration::from_millis(100));
+    let b = waiter("other-2", false);
+    std::thread::sleep(Duration::from_millis(100));
+    let c = waiter("owner", true);
+    std::thread::sleep(Duration::from_millis(100));
+    drop(running);
+    for t in [a, b, c] {
+        t.join().unwrap();
+    }
+    let order: Vec<&str> = rx.try_iter().collect();
+    assert_eq!(order[0], "owner", "{order:?}");
+    assert_eq!(order.len(), 3);
 }
 
 #[test]
@@ -1362,25 +1491,11 @@ fn silent_loopback_peers_neither_hold_the_unix_socket_s_slots_nor_stay_long() {
     let silent: Vec<TcpStream> = (0..front::LOOPBACK_UNCHECKED)
         .map(|_| TcpStream::connect(addr).unwrap())
         .collect();
-    // The main thread refuses one more at once, before any byte of it.
-    let mut refused = None;
-    for _ in 0..50 {
-        let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut raw = Vec::new();
-        if s.read_to_end(&mut raw).is_ok() && !raw.is_empty() {
-            refused = Some(finish_raw(&raw));
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let (status, body) = refused.expect("an answer");
-    assert_eq!(status, 429, "{}", String::from_utf8_lossy(&body));
-    assert!(opened.elapsed() < front::LOOPBACK_HEAD_DEADLINE);
-
     let (status, body) = call(&r.gw, "GET", paths::HEALTH, "");
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     assert!(opened.elapsed() < front::LOOPBACK_HEAD_DEADLINE);
+    // One more waits in the main thread's queue until a silent one is dropped, then is served.
+    let queued = tcp_send(addr, "GET", paths::HEALTH, "", "");
 
     for mut s in silent {
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1390,10 +1505,13 @@ fn silent_loopback_peers_neither_hold_the_unix_socket_s_slots_nor_stay_long() {
     let held = opened.elapsed();
     assert!(held >= front::LOOPBACK_HEAD_DEADLINE, "{held:?}");
     assert!(held < front::READ_DEADLINE, "{held:?}");
+    assert_eq!(error_type(queued), (401, "authentication_error".into()));
+    assert!(opened.elapsed() >= front::LOOPBACK_HEAD_DEADLINE);
     let s = tcp_send(addr, "GET", paths::HEALTH, "", "");
     assert_eq!(error_type(s), (401, "authentication_error".into()));
 
-    // A peer with the token shares the slots: with all three held it gets 429 after its head.
+    // A peer with the token shares the slots: with all three held it waits in the queue, not
+    // refused, and is served once the silent ones give their slots back.
     let idle: Vec<UnixStream> = (0..3)
         .map(|_| UnixStream::connect(&r.gw).unwrap())
         .collect();
@@ -1401,7 +1519,8 @@ fn silent_loopback_peers_neither_hold_the_unix_socket_s_slots_nor_stay_long() {
     let auth = format!("X-Api-Key: {CLIENT_TOKEN}\r\n");
     let body = sdk_body("model-2025-01-01", true).to_string();
     let s = tcp_send(addr, "POST", paths::MESSAGES, &auth, &body);
-    assert_eq!(error_type(s).0, 429);
+    let (status, _, body) = finish(s, Vec::new());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     drop(idle);
 }
 

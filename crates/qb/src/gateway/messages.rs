@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use super::answer::{self, Answer, Format};
 use super::core::Gateway;
-use super::front::{Caller, Conn, Watch};
+use super::front::{BUSY_STATUS, Caller, Conn, Watch};
 use crate::http;
 use crate::log;
 use crate::server::{drain_pending, unix_now};
@@ -38,6 +38,17 @@ pub(super) fn reject(stream: &mut Conn, status: Option<u16>, error: &GatewayErro
 /// Answers `status` with a Messages error of type `kind`, for a refusal no error class names.
 pub(super) fn refuse(stream: &mut Conn, status: u16, kind: &str, message: &str) {
     write_error(stream, status, &[], &ErrorBody::new(kind, message));
+}
+
+/// Answers [`super::core::gateway_busy`]'s `error` as 503 with an `api_error` and
+/// `retry-after: 1`, not the vendor's 529 `overloaded_error`.
+pub(super) fn busy(stream: &mut Conn, error: &GatewayError) {
+    let message = error
+        .message
+        .as_deref()
+        .unwrap_or(super::core::GATEWAY_BUSY);
+    let body = ErrorBody::new("api_error", message);
+    write_error(stream, BUSY_STATUS, &[("retry-after", "1")], &body);
 }
 
 /// Answers 403 with a Messages `permission_error` saying `message`.
@@ -89,6 +100,7 @@ pub(super) fn turn(
     let format = Format {
         reject,
         forbid,
+        busy,
         ping: SseEncoder::ping(),
         ping_interval: Duration::from_secs(fronts.ping_interval_s.into()),
     };

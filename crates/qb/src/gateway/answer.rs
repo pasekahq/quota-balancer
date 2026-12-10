@@ -13,7 +13,7 @@ use qb_proto::{ErrorClass, GatewayError, StreamEvent, TurnRequest};
 use rustix::net::SendFlags;
 use serde::Serialize;
 
-use super::core::{Admitted, Gateway};
+use super::core::{Admitted, Gateway, is_gateway_busy};
 use super::front::{Caller, Conn, STREAM_WRITE_TIMEOUT, Watch};
 use super::upstream::Flow;
 use crate::http;
@@ -36,6 +36,9 @@ pub(super) type Reject = fn(&mut Conn, Option<u16>, &GatewayError);
 
 /// Writes a 403 answer with `message` in a front's format.
 pub(super) type Forbid = fn(&mut Conn, &str);
+
+/// Writes the 503 answer to [`super::core::gateway_busy`]'s error in a front's format.
+pub(super) type Busy = fn(&mut Conn, &GatewayError);
 
 /// A front's SSE encoder of canonical events.
 pub(super) trait Encoder {
@@ -105,6 +108,8 @@ pub(super) struct Format {
     pub reject: Reject,
     /// Its answer to a caller outside its routes.
     pub forbid: Forbid,
+    /// Its answer when the gateway's own queue refused the turn.
+    pub busy: Busy,
     /// Its SSE keep-alive.
     pub ping: Vec<u8>,
     /// Silence in a started stream before a keep-alive.
@@ -135,8 +140,9 @@ pub(super) fn serve<E: Encoder, A: Assembler>(
         );
         return (format.forbid)(&mut stream, &message);
     }
-    let admitted = match gateway.admit(&caller.name, turn) {
+    let admitted = match gateway.admit_as(&caller.name, turn, caller.priority) {
         Ok(a) => a,
+        Err(e) if is_gateway_busy(&e) => return (format.busy)(&mut stream, &e),
         Err(e) => return (format.reject)(&mut stream, None, &e),
     };
     // A body answer never writes through it, so it never pings.

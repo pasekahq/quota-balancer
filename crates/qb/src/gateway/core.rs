@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,34 @@ pub const SIGN_IN_EXPIRY_S: u64 = 600;
 /// How long `cancel` waits for the cancelled turn to end.
 pub const CANCEL_WAIT: Duration = Duration::from_secs(5);
 
+/// How long a turn waits for one of `max_turns` to free, and a connection in the main thread's
+/// queue for a connection slot, before the gateway answers it [`gateway_busy`].
+pub const QUEUE_WAIT: Duration = Duration::from_secs(300);
+
+/// Start of the message of [`gateway_busy`]: the gateway's own queue, not the vendor, refused.
+pub const GATEWAY_BUSY: &str = "qb gateway busy, not the vendor";
+
+/// The answer to a request that waited [`QUEUE_WAIT`] in the gateway's own queue, or found it
+/// full: class `overloaded` (retryable, the C4 contract has no other class for it), and the
+/// message [`GATEWAY_BUSY`] the fronts tell from a vendor's overload by.
+pub fn gateway_busy(what: &str) -> GatewayError {
+    let mut e = GatewayError::new(
+        ErrorClass::Overloaded,
+        true,
+        format!("{GATEWAY_BUSY}: {what}"),
+    );
+    e.retry_after = Some(1);
+    e
+}
+
+/// Whether `e` is [`gateway_busy`]'s and not a vendor's overload.
+pub fn is_gateway_busy(e: &GatewayError) -> bool {
+    e.class == ErrorClass::Overloaded
+        && e.message
+            .as_deref()
+            .is_some_and(|m| m.starts_with(GATEWAY_BUSY))
+}
+
 /// Vendor adapters by the API family they serve.
 pub type Upstreams = Vec<(Api, Box<dyn Upstream>)>;
 
@@ -82,6 +110,9 @@ struct Running {
     turns: Mutex<Vec<Entry>>,
     admitted: AtomicU64,
     ended: Condvar,
+    /// Turns of a priority caller waiting for a free turn; others wait while there are any.
+    /// Changed under the lock of `turns`.
+    priority_waiting: AtomicUsize,
 }
 
 /// A sign-in of `POST /v1/model/logins/{name}/oauth/start` waiting for its code.
@@ -168,6 +199,8 @@ pub struct Gateway {
     sign_ins: Mutex<Vec<Pending>>,
     /// Seconds a started sign-in takes its code.
     sign_in_expiry: u64,
+    /// [`QUEUE_WAIT`] but in tests.
+    queue_wait: Duration,
     /// Seconds the clock of the spend counts and batch records is ahead of the system's.
     clock_offset: i64,
     /// The bound of one batch request to the vendor and the silence that cuts a results body.
@@ -584,6 +617,7 @@ impl Gateway {
                 turns: Mutex::new(Vec::new()),
                 admitted: AtomicU64::new(0),
                 ended: Condvar::new(),
+                priority_waiting: AtomicUsize::new(0),
             }),
             spend,
             opened,
@@ -594,6 +628,7 @@ impl Gateway {
             sign_ins: Mutex::new(Vec::new()),
             sign_in_expiry: SIGN_IN_EXPIRY_S,
             clock_offset: 0,
+            queue_wait: QUEUE_WAIT,
             batch_bounds: (vendor::ATTEMPT_TIMEOUT, vendor::RESULTS_IDLE_TIMEOUT),
             announced: Mutex::new(HashMap::new()),
         })
@@ -619,6 +654,18 @@ impl Gateway {
     /// Whether no turn is running.
     pub(super) fn idle(&self) -> bool {
         lock(&self.running.turns).is_empty()
+    }
+
+    /// The gateway whose turns and queued connections wait `wait` instead of [`QUEUE_WAIT`].
+    #[must_use]
+    pub fn queue_wait(mut self, wait: Duration) -> Self {
+        self.queue_wait = wait;
+        self
+    }
+
+    /// How long a turn or a queued connection waits for a free slot.
+    pub(super) fn queue_wait_of(&self) -> Duration {
+        self.queue_wait
     }
 
     /// The gateway with sign-ins that take their code for `seconds` instead of
@@ -1268,14 +1315,28 @@ impl Gateway {
         })
     }
 
+    /// [`Gateway::admit_as`] for a caller without priority.
+    ///
+    /// # Errors
+    /// As [`Gateway::admit_as`].
+    pub fn admit(&self, client: &str, req: &TurnRequest) -> Result<Admitted, GatewayError> {
+        self.admit_as(client, req, false)
+    }
+
     /// Admits `client`'s turn `req`: valid, a known route, a known tag sharing a login with the
-    /// route, images inline, its `request_id` not running, and fewer than `max_turns` turns
-    /// running. A tagged turn's route keeps as `logins` only the tag's.
+    /// route, images inline and its `request_id` not running. With `max_turns` turns running it
+    /// waits up to [`QUEUE_WAIT`] for one to end; a `priority` turn takes the next free one
+    /// before any other waiting turn. A tagged turn's route keeps as `logins` only the tag's.
     ///
     /// # Errors
     /// `bad_request` for an invalid request, `no_login_for_tag` for a tag without a login of the
-    /// route, `overloaded` at the turn limit.
-    pub fn admit(&self, client: &str, req: &TurnRequest) -> Result<Admitted, GatewayError> {
+    /// route, [`gateway_busy`] when no turn freed within the wait.
+    pub fn admit_as(
+        &self,
+        client: &str,
+        req: &TurnRequest,
+        priority: bool,
+    ) -> Result<Admitted, GatewayError> {
         req.validate().map_err(|e| bad_request(e.0))?;
         let config = self.config();
         let mut route = config
@@ -1291,20 +1352,62 @@ impl Gateway {
                 "images must be sent inline as base64; the gateway reads no file a client names",
             ));
         }
-        let mut turns = lock(&self.running.turns);
-        if turns.iter().any(|e| e.request_id == req.request_id) {
-            return Err(bad_request(format!(
-                "turn `{}` is already running",
-                req.request_id
-            )));
+        let deadline = Instant::now() + self.queue_wait;
+        let running = &*self.running;
+        let mut turns = lock(&running.turns);
+        let mut waiting = false;
+        let admissible = loop {
+            if turns.iter().any(|e| e.request_id == req.request_id) {
+                break Err(bad_request(format!(
+                    "turn `{}` is already running",
+                    req.request_id
+                )));
+            }
+            let free = turns.len() < config.max_turns as usize;
+            if free && (priority || running.priority_waiting.load(Ordering::SeqCst) == 0) {
+                break Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err(gateway_busy(&format!(
+                    "{} turns ran for the whole {} s this turn waited",
+                    config.max_turns,
+                    self.queue_wait.as_secs()
+                )));
+            }
+            if !waiting {
+                log::info(&format!(
+                    "gateway: turn {} of {client} waits for one of {} turns to end{}",
+                    log::peer_text(&req.request_id),
+                    config.max_turns,
+                    if priority { ", first in line" } else { "" }
+                ));
+                if priority {
+                    running.priority_waiting.fetch_add(1, Ordering::SeqCst);
+                }
+                waiting = true;
+            }
+            turns = running
+                .ended
+                .wait_timeout(turns, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        };
+        if waiting && priority {
+            running.priority_waiting.fetch_sub(1, Ordering::SeqCst);
+            // Turns without priority wait while one with it does.
+            running.ended.notify_all();
         }
-        if turns.len() >= config.max_turns as usize {
-            let mut e = GatewayError::new(
-                ErrorClass::Overloaded,
-                true,
-                "the gateway runs its maximum number of turns",
-            );
-            e.retry_after = Some(1);
+        if let Err(e) = admissible {
+            drop(turns);
+            if !is_gateway_busy(&e) {
+                return Err(e);
+            }
+            log::warn(&format!(
+                "gateway: turn {} of {client} not admitted: {}",
+                log::peer_text(&req.request_id),
+                e.message.as_deref().unwrap_or_default()
+            ));
             return Err(e);
         }
         let cancel = CancelToken::new();
