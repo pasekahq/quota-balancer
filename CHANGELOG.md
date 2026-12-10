@@ -32,6 +32,12 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ### Fixed
 
+- **Gateway queue instead of refusals**: a connection beyond the gateway's connection threads
+  waits, without a thread, in a bounded queue (512) of the main thread, and a turn beyond
+  `max_turns` waits for one to end, each for up to 300 s; the gateway's own uid (the owner's
+  engine) goes first in both. Only a full queue or the end of the wait is refused, as the
+  gateway's own 503 `qb gateway busy, not the vendor` with `retry-after: 1`, no longer as the
+  429/529 overload a client reads as the vendor's.
 - **Gateway turns default**: `max_turns` defaults to 16 instead of 4, and the shipped
   `qb-gateway.service` raises `TasksMax` from 8 to 32 and `MemoryMax` from 96M to 368M to fit it.
   With 4 turns and 8 tasks a burst of parallel requests from one client took every connection

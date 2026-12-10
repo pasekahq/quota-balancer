@@ -10,13 +10,18 @@
 //! with a client token, and `/v1/model/ladder` to a named one.
 //! One thread per connection, at most `max_turns` + [`EXTRA_CONNECTIONS`] at once; a loopback
 //! peer takes one of these slots only once its head showed a client token, and before that one
-//! of [`LOOPBACK_UNCHECKED`] slots of its own, for at most [`LOOPBACK_HEAD_DEADLINE`]. On the C4
+//! of [`LOOPBACK_UNCHECKED`] slots of its own, for at most [`LOOPBACK_HEAD_DEADLINE`]. A
+//! connection beyond them waits without a thread in the main thread's queue of at most
+//! [`QUEUE_CAP`], the gateway's own uid first, for up to [`QUEUE_WAIT`](super::core::QUEUE_WAIT); a loopback peer whose
+//! head showed its token waits for a slot on its thread. Only a full queue or the end of the
+//! wait is refused, as [`gateway_busy`] with status 503, never as a vendor's overload. On the C4
 //! front every rejection is a non-200 [`GatewayError`], every admitted turn a `200` with a chunked
 //! NDJSON stream whose head goes out with its first event; an HTTP front answers its errors in
 //! its own format. The main thread accepts, cancels a turn whose client hangs up, pings silent
 //! SSE answers and reloads the config on SIGHUP.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
 use std::net::{TcpListener, TcpStream};
@@ -39,7 +44,7 @@ use zeroize::Zeroizing;
 
 use super::answer::Keepalive;
 use super::config::{Fronts, TOKEN_CALLER};
-use super::core::{Cancel, Gateway, LadderQuery, edit_action};
+use super::core::{Cancel, Gateway, LadderQuery, edit_action, gateway_busy, is_gateway_busy};
 use super::tokens::ClientTokens;
 use super::upstream::{CancelToken, Flow};
 use super::usage::{self, AggregateError};
@@ -54,6 +59,13 @@ use crate::server::{IO_TIMEOUT, discard, drain_pending, unix_now};
 /// Connections beyond `max_turns` served at once, so routes, cancel and health get through
 /// while turns are at the cap.
 pub const EXTRA_CONNECTIONS: usize = 2;
+
+/// Connections that wait, without a thread, for a connection slot at once; one more gets
+/// [`gateway_busy`].
+pub const QUEUE_CAP: usize = 512;
+
+/// How often a loopback peer whose head showed its token looks for a free connection slot.
+const LOOPBACK_POLL: Duration = Duration::from_millis(20);
 
 /// Stack of a connection thread.
 pub const STACK_BYTES: usize = 512 * 1024;
@@ -89,6 +101,8 @@ pub(super) struct Caller {
     pub(super) name: String,
     /// `None` for every route.
     pub(super) routes: Option<Vec<String>>,
+    /// The gateway's own uid on the unix socket, the owner's engine: its turns go first.
+    pub(super) priority: bool,
 }
 
 impl Caller {
@@ -211,6 +225,34 @@ struct Ready {
     reload: bool,
 }
 
+/// A connection in the main thread's queue.
+struct Queued {
+    conn: Conn,
+    since: Instant,
+}
+
+/// The connections waiting for a slot: the gateway's own uid's first, each part in arrival order.
+#[derive(Default)]
+struct Queue {
+    first: VecDeque<Queued>,
+    rest: VecDeque<Queued>,
+    /// The most that waited at once since the queue was last empty.
+    peak: usize,
+}
+
+impl Queue {
+    fn len(&self) -> usize {
+        self.first.len() + self.rest.len()
+    }
+
+    /// When the longest waiting connection's wait of `wait` ends.
+    fn due(&self, wait: Duration) -> Option<Instant> {
+        let a = self.first.front().map(|q| q.since);
+        let b = self.rest.front().map(|q| q.since);
+        Some(a.into_iter().chain(b).min()? + wait)
+    }
+}
+
 impl Watch {
     fn new() -> io::Result<Self> {
         let wake = rustix::event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
@@ -267,6 +309,7 @@ impl Watch {
         sighup: Option<&Hangup>,
         due: impl Fn() -> Option<Instant>,
         resolver: &ResolverFiles,
+        queued: bool,
     ) -> Ready {
         let events = resolver.events();
         loop {
@@ -306,7 +349,8 @@ impl Watch {
                     continue;
                 }
             }
-            if fds[0].revents().contains(PollFlags::IN) {
+            let woken = fds[0].revents().contains(PollFlags::IN);
+            if woken {
                 let _ = rustix::io::read(&self.wake, &mut [0u8; 8]);
             }
             let hangup = PollFlags::HUP | PollFlags::ERR | PollFlags::RDHUP;
@@ -334,7 +378,15 @@ impl Watch {
                 reload: sighup
                     .is_some_and(|h| fds[signalled].revents().contains(PollFlags::IN) && h.take()),
             };
-            if ready.unix || ready.tcp || ready.reload || event || until.is_some_and(|u| now >= u) {
+            // A freed slot rings, and a queued connection may take it.
+            let freed = woken && queued;
+            if ready.unix
+                || ready.tcp
+                || ready.reload
+                || event
+                || freed
+                || until.is_some_and(|u| now >= u)
+            {
                 return ready;
             }
         }
@@ -345,7 +397,8 @@ impl Watch {
 /// configured clients, and its HTTP fronts on `loopback` to peers with a client token of
 /// `[fronts]`. The main thread accepts, watches the clients of running turns, reloads the
 /// config when `hangup` reads a signal and wakes when a lost batch create's reserve stops
-/// counting; each connection runs on its own thread.
+/// counting; each connection runs on its own thread once it has a slot, and waits in the main
+/// thread's [`Queue`] until then.
 ///
 /// On each wake, and so when a file appears in the directory of a resolver file the sandbox
 /// holds, it checks those files. Once one was replaced, which the sandbox cannot read, so that
@@ -364,6 +417,9 @@ pub fn serve(
     let started = Instant::now();
     let live = Arc::new(AtomicUsize::new(0));
     let unchecked = Arc::new(AtomicUsize::new(0));
+    // Queued connections of the gateway's own uid, which loopback peers let take a slot first.
+    let first = Arc::new(AtomicUsize::new(0));
+    let mut queue = Queue::default();
     let watch = Arc::new(
         Watch::new()
             .map_err(|e| io::Error::new(e.kind(), format!("listener failed: eventfd: {e}")))?,
@@ -390,8 +446,16 @@ pub fn serve(
             Some(Instant::now() + Duration::from_secs(at.saturating_sub(gateway.now())))
         };
         let next_check = resolver.next;
-        let due = || expiry().into_iter().chain(next_check).min();
-        let ready = watch.wait(listener, loopback, hangup, due, resolver.files);
+        let queued = queue.due(gateway.queue_wait_of());
+        let due = || expiry().into_iter().chain(next_check).chain(queued).min();
+        let ready = watch.wait(
+            listener,
+            loopback,
+            hangup,
+            due,
+            resolver.files,
+            queue.len() > 0,
+        );
         if let Some(e) = resolver.check(gateway, Instant::now()) {
             return Err(e);
         }
@@ -420,7 +484,7 @@ pub fn serve(
             accepted.push(l.accept().map(|(s, _)| Conn::Tcp(s)));
         }
         for conn in accepted {
-            let mut conn = match conn {
+            let conn = match conn {
                 Ok(c) => c,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
@@ -429,35 +493,126 @@ pub fn serve(
                     continue;
                 }
             };
-            let slot = match conn {
-                Conn::Unix(_) => Slot::take(&live, connection_cap(gateway)),
-                Conn::Tcp(_) => Slot::take(&unchecked, LOOPBACK_UNCHECKED),
-            };
-            let Some(slot) = slot else {
-                let _ = conn.set_write_timeout(Some(IO_TIMEOUT));
-                let e = too_many();
-                match conn {
-                    Conn::Unix(_) => reply(&mut conn, 429, &e),
-                    Conn::Tcp(_) => messages::reject(&mut conn, Some(429), &e),
-                }
+            if queue.len() >= QUEUE_CAP {
+                let what = format!("{QUEUE_CAP} connections wait for a slot already");
+                refuse_queued(conn, &what);
                 continue;
+            }
+            let own = match &conn {
+                Conn::Unix(s) => rustix::net::sockopt::socket_peercred(s)
+                    .is_ok_and(|c| c.uid.as_raw() == own_uid),
+                Conn::Tcp(_) => false,
             };
-            let (gateway, watch, live) =
-                (Arc::clone(gateway), Arc::clone(&watch), Arc::clone(&live));
-            let spawned = std::thread::Builder::new()
-                .name("qb-gateway".into())
-                .stack_size(STACK_BYTES)
-                .spawn(move || match conn {
-                    Conn::Unix(_) => {
-                        handle(conn, &gateway, &watch, own_uid, started);
-                        drop(slot);
-                    }
-                    Conn::Tcp(_) => serve_loopback(conn, &gateway, &watch, slot, &live),
-                });
-            if let Err(e) = spawned {
-                log::warn(&format!("gateway: cannot start a connection thread: {e}"));
+            let queued = Queued {
+                conn,
+                since: Instant::now(),
+            };
+            if own {
+                queue.first.push_back(queued);
+            } else {
+                queue.rest.push_back(queued);
             }
         }
+        let slots = Slots {
+            live: &live,
+            unchecked: &unchecked,
+            first: &first,
+        };
+        dispatch(&mut queue, gateway, &watch, &slots, own_uid, started);
+    }
+}
+
+/// The connection counts the connection threads take slots of.
+struct Slots<'a> {
+    live: &'a Arc<AtomicUsize>,
+    unchecked: &'a Arc<AtomicUsize>,
+    /// Queued connections of the gateway's own uid.
+    first: &'a Arc<AtomicUsize>,
+}
+
+/// Starts a thread for each queued connection that a slot frees for, the gateway's own uid's
+/// first, and refuses those that waited longer than the gateway's queue wait.
+fn dispatch(
+    queue: &mut Queue,
+    gateway: &Arc<Gateway>,
+    watch: &Arc<Watch>,
+    slots: &Slots<'_>,
+    own_uid: u32,
+    started: Instant,
+) {
+    let wait = gateway.queue_wait_of();
+    let now = Instant::now();
+    for part in [&mut queue.first, &mut queue.rest] {
+        let mut kept = VecDeque::with_capacity(part.len());
+        while let Some(q) = part.pop_front() {
+            if now.duration_since(q.since) >= wait {
+                let what = format!("no connection slot freed in {} s", wait.as_secs());
+                refuse_queued(q.conn, &what);
+                continue;
+            }
+            let slot = match q.conn {
+                Conn::Unix(_) => Slot::take(slots.live, connection_cap(gateway), watch),
+                Conn::Tcp(_) => Slot::take(slots.unchecked, LOOPBACK_UNCHECKED, watch),
+            };
+            match slot {
+                Some(slot) => start(q.conn, slot, gateway, watch, slots, own_uid, started),
+                None => kept.push_back(q),
+            }
+        }
+        *part = kept;
+    }
+    slots.first.store(queue.first.len(), Ordering::SeqCst);
+    let waiting = queue.len();
+    if waiting > queue.peak {
+        if queue.peak == 0 {
+            log::info("gateway: every connection slot is taken; connections wait in the queue");
+        }
+        queue.peak = waiting;
+    } else if waiting == 0 && queue.peak > 0 {
+        log::info(&format!(
+            "gateway: the connection queue is empty again; at most {} waited",
+            queue.peak
+        ));
+        queue.peak = 0;
+    }
+}
+
+/// Answers a connection the queue does not take, or that waited too long, with
+/// [`gateway_busy`] saying `what`: in the C4 format on the unix socket, else the Messages format.
+fn refuse_queued(mut conn: Conn, what: &str) {
+    log::warn(&format!("gateway: connection refused: {what}"));
+    let _ = conn.set_write_timeout(Some(IO_TIMEOUT));
+    let dialect = match conn {
+        Conn::Unix(_) => Dialect::C4,
+        Conn::Tcp(_) => Dialect::Messages,
+    };
+    dialect.busy(&mut conn, &gateway_busy(what));
+}
+
+/// Serves `conn` on a thread of its own, holding `slot` until it ends.
+fn start(
+    conn: Conn,
+    slot: Slot,
+    gateway: &Arc<Gateway>,
+    watch: &Arc<Watch>,
+    slots: &Slots<'_>,
+    own_uid: u32,
+    started: Instant,
+) {
+    let (gateway, watch) = (Arc::clone(gateway), Arc::clone(watch));
+    let (live, first) = (Arc::clone(slots.live), Arc::clone(slots.first));
+    let spawned = std::thread::Builder::new()
+        .name("qb-gateway".into())
+        .stack_size(STACK_BYTES)
+        .spawn(move || match conn {
+            Conn::Unix(_) => {
+                handle(conn, &gateway, &watch, own_uid, started);
+                drop(slot);
+            }
+            Conn::Tcp(_) => serve_loopback(conn, &gateway, &watch, slot, &live, &first),
+        });
+    if let Err(e) = spawned {
+        log::warn(&format!("gateway: cannot start a connection thread: {e}"));
     }
 }
 
@@ -525,26 +680,28 @@ fn connection_cap(gateway: &Gateway) -> usize {
     gateway.config().max_turns as usize + EXTRA_CONNECTIONS
 }
 
-/// The answer to a connection beyond its cap.
-fn too_many() -> GatewayError {
-    let mut e = GatewayError::new(ErrorClass::Overloaded, true, "too many connections");
-    e.retry_after = Some(1);
-    e
+/// One taken connection slot of a count; dropping it gives the slot back and wakes the main
+/// thread, whose queue may wait for it.
+struct Slot {
+    count: Arc<AtomicUsize>,
+    watch: Arc<Watch>,
 }
-
-/// One taken connection slot of a count; dropping it gives the slot back.
-struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
     /// A slot of `count` when fewer than `cap` are taken.
-    fn take(count: &Arc<AtomicUsize>, cap: usize) -> Option<Self> {
+    fn take(count: &Arc<AtomicUsize>, cap: usize, watch: &Arc<Watch>) -> Option<Self> {
         let mut n = count.load(Ordering::SeqCst);
         loop {
             if n >= cap {
                 return None;
             }
             match count.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return Some(Self(Arc::clone(count))),
+                Ok(_) => {
+                    return Some(Self {
+                        count: Arc::clone(count),
+                        watch: Arc::clone(watch),
+                    });
+                }
                 Err(now) => n = now,
             }
         }
@@ -553,7 +710,8 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.count.fetch_sub(1, Ordering::SeqCst);
+        self.watch.ring();
     }
 }
 
@@ -585,7 +743,11 @@ fn caller(gateway: &Gateway, uid: u32, own_uid: u32) -> Option<Caller> {
         let config = gateway.config();
         config.clients.iter().find(|c| c.uid == uid)?.name.clone()
     };
-    Some(Caller { name, routes: None })
+    Some(Caller {
+        name,
+        routes: None,
+        priority: uid == own_uid,
+    })
 }
 
 /// The caller of a loopback request that carries `token` at `now`: the unnamed client token's or
@@ -596,7 +758,11 @@ fn token_caller(fronts: &Fronts, tokens: &ClientTokens, token: &str, now: u64) -
         .is_some_and(|hash| token_matches(token, &hash))
     {
         let name = TOKEN_CALLER.to_owned();
-        return Some(Caller { name, routes: None });
+        return Some(Caller {
+            name,
+            routes: None,
+            priority: false,
+        });
     }
     let client = fronts
         .clients
@@ -605,6 +771,7 @@ fn token_caller(fronts: &Fronts, tokens: &ClientTokens, token: &str, now: u64) -
     Some(Caller {
         name: client.name.clone(),
         routes: client.routes.clone(),
+        priority: false,
     })
 }
 
@@ -680,7 +847,7 @@ fn handle(mut stream: Conn, gateway: &Gateway, watch: &Watch, own_uid: u32, star
         return;
     }
     match (req.method, req.path.as_str()) {
-        (Method::Post, paths::MODEL_TURN) => turn(stream, gateway, watch, &caller.name, req.body),
+        (Method::Post, paths::MODEL_TURN) => turn(stream, gateway, watch, &caller, req.body),
         (Method::Post, path) if HTTP_FRONTS.contains(&path) => {
             front_turn(stream, gateway, watch, &caller, req);
         }
@@ -1303,7 +1470,21 @@ impl Dialect {
             Self::Openai => openai::reject(stream, Some(status), e),
         }
     }
+
+    /// Answers [`gateway_busy`]'s `e` with 503 and `retry-after`: class `overloaded` on C4,
+    /// an `api_error` in the Messages format, a `server_error` in the OpenAI format, so that no
+    /// client reads the gateway's own queue as the vendor's overload (529).
+    fn busy(self, stream: &mut Conn, e: &GatewayError) {
+        match self {
+            Self::C4 => reply_with(stream, BUSY_STATUS, &[("retry-after", "1")], e),
+            Self::Messages => messages::busy(stream, e),
+            Self::Openai => openai::busy(stream, e),
+        }
+    }
 }
+
+/// Status of a [`gateway_busy`] answer.
+pub(super) const BUSY_STATUS: u16 = 503;
 
 /// Why the loopback listener refused a request head.
 #[derive(Clone, Copy)]
@@ -1345,14 +1526,16 @@ fn refuse_head(refusal: &Cell<Option<Refusal>>, why: Refusal, head: &Head<'_>) {
 /// endpoints, else in the Messages format.
 ///
 /// The connection holds `unchecked` until its head is read, which must happen within
-/// [`LOOPBACK_HEAD_DEADLINE`]; a head with the token then takes a slot of `live`, and the body
-/// may take the rest of [`READ_DEADLINE`].
+/// [`LOOPBACK_HEAD_DEADLINE`], and a head with the token then waits, still holding it, up to the
+/// gateway's queue wait for a slot of `live` that no queued connection of the gateway's own uid
+/// (`first`) waits for; the body may then take [`READ_DEADLINE`].
 fn serve_loopback(
     mut stream: Conn,
     gateway: &Gateway,
-    watch: &Watch,
+    watch: &Arc<Watch>,
     unchecked: Slot,
     live: &Arc<AtomicUsize>,
+    first: &Arc<AtomicUsize>,
 ) {
     if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
         return;
@@ -1370,7 +1553,6 @@ fn serve_loopback(
     let slot = Cell::new(None);
     let matched = Cell::new(None);
     let check = |head: &Head<'_>| {
-        drop(unchecked.take());
         let ladder = head.path == paths::MODEL_LADDER;
         if ladder || matches!(Dialect::of(head.path), Dialect::Openai) {
             dialect.set(Dialect::of(head.path));
@@ -1385,13 +1567,14 @@ fn serve_loopback(
             refuse_head(&refusal, Refusal::Path, head);
             return None;
         }
-        let Some(held) = Slot::take(live, connection_cap(gateway)) else {
+        let Some(held) = live_slot(gateway, watch, live, first) else {
             refuse_head(&refusal, Refusal::Busy, head);
             return None;
         };
+        drop(unchecked.take());
         slot.set(Some(held));
         matched.set(Some(caller));
-        until.set(started + READ_DEADLINE);
+        until.set(Instant::now() + READ_DEADLINE);
         if ladder {
             limit.set(0);
         }
@@ -1445,7 +1628,33 @@ fn serve_loopback(
             );
         }
         (Refusal::Path, _) => messages::refuse(&mut stream, 404, "not_found_error", served),
-        (Refusal::Busy, dialect) => dialect.reject(&mut stream, 429, &too_many()),
+        (Refusal::Busy, dialect) => {
+            let wait = gateway.queue_wait_of().as_secs();
+            let what = format!("no connection slot freed in {wait} s");
+            dialect.busy(&mut stream, &gateway_busy(&what));
+        }
+    }
+}
+
+/// A slot of `live` for a loopback peer, once one is free and no queued connection of the
+/// gateway's own uid (`first`) waits; `None` after the gateway's queue wait.
+fn live_slot(
+    gateway: &Gateway,
+    watch: &Arc<Watch>,
+    live: &Arc<AtomicUsize>,
+    first: &Arc<AtomicUsize>,
+) -> Option<Slot> {
+    let until = Instant::now() + gateway.queue_wait_of();
+    loop {
+        if first.load(Ordering::SeqCst) == 0
+            && let Some(slot) = Slot::take(live, connection_cap(gateway), watch)
+        {
+            return Some(slot);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(LOOPBACK_POLL);
     }
 }
 
@@ -1499,7 +1708,7 @@ fn turn(
     mut stream: Conn,
     gateway: &Gateway,
     watch: &Watch,
-    caller: &str,
+    caller: &Caller,
     body: Zeroizing<Vec<u8>>,
 ) {
     let req: TurnRequest = match serde_json::from_slice(&body) {
@@ -1507,8 +1716,9 @@ fn turn(
         Err(e) => return reject(&mut stream, 400, ErrorClass::BadRequest, &e.to_string()),
     };
     drop(body);
-    let admitted = match gateway.admit(caller, &req) {
+    let admitted = match gateway.admit_as(&caller.name, &req, caller.priority) {
         Ok(a) => a,
+        Err(e) if is_gateway_busy(&e) => return Dialect::C4.busy(&mut stream, &e),
         Err(e) => return reply(&mut stream, e.class.http_status(), &e),
     };
     let _watching = match watch.add(&stream, admitted.cancel_token().clone(), None) {
