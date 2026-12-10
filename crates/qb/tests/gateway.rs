@@ -1340,7 +1340,7 @@ fn a_turn_that_sent_its_last_event_can_no_longer_be_cancelled() {
 }
 
 #[test]
-fn connections_beyond_the_cap_wait_in_the_queue_then_get_the_gateway_s_503() {
+fn connections_beyond_the_cap_wait_in_the_queue_for_a_free_slot() {
     let r = rig_with(
         1,
         &[
@@ -1366,28 +1366,15 @@ fn connections_beyond_the_cap_wait_in_the_queue_then_get_the_gateway_s_503() {
         }
         panic!("no answer");
     };
-    let opened = std::time::Instant::now();
-    let (status, body) = health();
-    assert!(
-        opened.elapsed() >= TEST_QUEUE_WAIT,
-        "it waited in the queue"
-    );
-    let e: GatewayError = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        (status, e.class, e.retryable),
-        (503, ErrorClass::Overloaded, true)
-    );
-    assert!(
-        e.message.as_deref().unwrap().starts_with(GATEWAY_BUSY),
-        "{e:?}"
-    );
-    // A queued connection is served once a slot frees within the wait.
+    // One more is not refused: it waits in the queue and is served once a slot frees.
+    let sent = std::time::Instant::now();
     let mut queued = send(&r.gw, "GET", paths::HEALTH, "");
     std::thread::sleep(Duration::from_millis(300));
     drop(idle);
     let mut raw = Vec::new();
     queued.read_to_end(&mut raw).unwrap();
     assert_eq!(finish_raw(&raw).0, 200);
+    assert!(sent.elapsed() >= Duration::from_millis(300), "it waited");
     let mut status = 0;
     for _ in 0..100 {
         status = health().0;
@@ -1523,8 +1510,8 @@ fn silent_loopback_peers_neither_hold_the_unix_socket_s_slots_nor_stay_long() {
     let s = tcp_send(addr, "GET", paths::HEALTH, "", "");
     assert_eq!(error_type(s), (401, "authentication_error".into()));
 
-    // A peer with the token shares the slots: with all three held it waits, then gets the
-    // gateway's own 503, not the vendor's 529.
+    // A peer with the token shares the slots: with all three held it waits in the queue, not
+    // refused, and is served once the silent ones give their slots back.
     let idle: Vec<UnixStream> = (0..3)
         .map(|_| UnixStream::connect(&r.gw).unwrap())
         .collect();
@@ -1532,7 +1519,8 @@ fn silent_loopback_peers_neither_hold_the_unix_socket_s_slots_nor_stay_long() {
     let auth = format!("X-Api-Key: {CLIENT_TOKEN}\r\n");
     let body = sdk_body("model-2025-01-01", true).to_string();
     let s = tcp_send(addr, "POST", paths::MESSAGES, &auth, &body);
-    assert_eq!(error_type(s), (503, "api_error".into()));
+    let (status, _, body) = finish(s, Vec::new());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     drop(idle);
 }
 
