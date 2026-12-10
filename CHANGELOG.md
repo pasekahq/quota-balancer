@@ -11,6 +11,8 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-10
+
 ### Added
 
 - **Turn tags**: a `TurnRequest` may name a `tag` of the gateway config's new `[tags]` table,
@@ -214,7 +216,8 @@ provenance attestations.
   attests their build provenance. `qb --version` prints the git revision it was built from,
   e.g. `qb 0.1.0 (0123456789ab)`.
 
-[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/pasekahq/quota-balancer/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/pasekahq/quota-balancer/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/pasekahq/quota-balancer/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/pasekahq/quota-balancer/compare/v0.1.0...v0.2.0
