@@ -206,7 +206,7 @@ ping_interval_s = 10
 vendor = "<gateway-vendor>"
 ```
 
-`max_turns` keeps its default 4, which the shipped unit's `TasksMax=8` and `MemoryMax=96M` fit:
+`max_turns` keeps its default 16, which the shipped unit's `TasksMax=32` and `MemoryMax=368M` fit:
 the gateway runs its main thread and up to `max_turns` + 2 connection threads, and resolves the
 vendor's host name on the turn's own thread. Raise `max_turns` only together with `TasksMax` and
 `MemoryMax`. A request beyond the cap gets a 429 with `retry-after: 1`, which Hermes retries.

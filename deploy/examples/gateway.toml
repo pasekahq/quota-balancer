@@ -7,7 +7,7 @@ socket = "/run/user/1003/qb-gateway/gateway.sock"
 qbd_socket = "/run/qb/qb.sock"
 # qbd knows the gateway by this token (mode 0600), not by uid: qbd.service hides peer uids.
 qbd_bearer_file = "/var/lib/qb-gateway/credentials/qbd-bearer"
-max_turns = 4
+max_turns = 16
 max_attempts = 4
 # Counts the monthly spend of the logins with a spend_cap; only the gateway writes it.
 spend_file = "/var/lib/qb-gateway/spend.json"

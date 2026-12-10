@@ -44,14 +44,15 @@ MemoryDenyWriteExecute=yes
 #ProtectHome=read-only
 #PrivateTmp=yes
 UMask=0077
-# max_turns x (2 x max_request_bytes + 1 MiB) + 4 MiB is 72 MiB for the defaults; 96M adds a third
-# as headroom. Raise with max_turns or max_request_bytes.
-MemoryMax=96M
-# The main thread and up to max_turns + 2 connection threads (turns, then routes, cancel and
-# health), 7 for the defaults, plus one for a connection thread still exiting. Host names resolve
-# on the turn's own thread, so an upstream connect starts no thread; a connection whose thread
-# cannot start is dropped with a warning. Raise with max_turns.
-TasksMax=8
+# max_turns x (2 x max_request_bytes + 1 MiB) + 4 MiB is 276 MiB for the defaults; 368M adds a
+# third as headroom. Raise with max_turns or max_request_bytes.
+MemoryMax=368M
+# The main thread, up to max_turns + 2 connection threads (turns, then routes, cancel and
+# health) and 4 loopback threads reading a head, 23 for the defaults, plus the announce and
+# expiry threads and one connection thread still exiting: 26; 32 leaves headroom. Host names
+# resolve on the turn's own thread, so an upstream connect starts no thread; a connection whose
+# thread cannot start is dropped with a warning. Raise with max_turns.
+TasksMax=32
 
 [Install]
 WantedBy=default.target

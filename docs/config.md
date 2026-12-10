@@ -281,7 +281,7 @@ Top-level keys come before the tables (`[[clients]]`, `[[logins]]`, `[[routes]]`
 | `socket_mode` | integer | `0o600` (default): only the gateway's user may connect; `0o660`: its group too. |
 | `qbd_socket` | string | Absolute path of `qbd`'s socket, default `/run/qb/qb.sock`. |
 | `qbd_bearer_file` | string | Absolute path of a file with the gateway's bearer token for `qbd`, read at start; without it `qbd` identifies the gateway by uid, which the shipped `qbd.service` hides ([`[[clients]]`](#clients)). |
-| `max_turns` | integer 1..=16 | Turns running at once, default 4; a further turn gets 429. |
+| `max_turns` | integer 1..=16 | Turns running at once, default 16; a further turn gets 429. |
 | `max_request_bytes` | integer | Largest body of `POST /v1/model/turn`, of `POST /v1/model/batches` and of a `POST` to an HTTP front, default 8388608, at most 33554432; other requests take at most 64 KiB. |
 | `max_attempts` | integer 1..=16 | Attempts per turn, default 4: picks whose login the gateway tries. |
 | `spend_file` | string | Absolute path of the file that counts the spend of the logins with a `spend_cap`; required when one has it ([Spend caps](#spend-caps)). |
