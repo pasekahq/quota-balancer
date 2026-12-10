@@ -245,6 +245,29 @@ impl Queue {
         self.first.len() + self.rest.len()
     }
 
+    /// Queues `conn`, first when its peer is `own_uid`; refuses it when [`QUEUE_CAP`] wait.
+    fn push(&mut self, conn: Conn, own_uid: u32) {
+        if self.len() >= QUEUE_CAP {
+            let what = format!("{QUEUE_CAP} connections wait for a slot already");
+            return refuse_queued(conn, &what);
+        }
+        let own = match &conn {
+            Conn::Unix(s) => {
+                rustix::net::sockopt::socket_peercred(s).is_ok_and(|c| c.uid.as_raw() == own_uid)
+            }
+            Conn::Tcp(_) => false,
+        };
+        let queued = Queued {
+            conn,
+            since: Instant::now(),
+        };
+        if own {
+            self.first.push_back(queued);
+        } else {
+            self.rest.push_back(queued);
+        }
+    }
+
     /// When the longest waiting connection's wait of `wait` ends.
     fn due(&self, wait: Duration) -> Option<Instant> {
         let a = self.first.front().map(|q| q.since);
@@ -493,25 +516,7 @@ pub fn serve(
                     continue;
                 }
             };
-            if queue.len() >= QUEUE_CAP {
-                let what = format!("{QUEUE_CAP} connections wait for a slot already");
-                refuse_queued(conn, &what);
-                continue;
-            }
-            let own = match &conn {
-                Conn::Unix(s) => rustix::net::sockopt::socket_peercred(s)
-                    .is_ok_and(|c| c.uid.as_raw() == own_uid),
-                Conn::Tcp(_) => false,
-            };
-            let queued = Queued {
-                conn,
-                since: Instant::now(),
-            };
-            if own {
-                queue.first.push_back(queued);
-            } else {
-                queue.rest.push_back(queued);
-            }
+            queue.push(conn, own_uid);
         }
         let slots = Slots {
             live: &live,
@@ -1646,10 +1651,10 @@ fn live_slot(
 ) -> Option<Slot> {
     let until = Instant::now() + gateway.queue_wait_of();
     loop {
-        if first.load(Ordering::SeqCst) == 0
-            && let Some(slot) = Slot::take(live, connection_cap(gateway), watch)
-        {
-            return Some(slot);
+        if first.load(Ordering::SeqCst) == 0 {
+            if let Some(slot) = Slot::take(live, connection_cap(gateway), watch) {
+                return Some(slot);
+            }
         }
         if Instant::now() >= until {
             return None;
