@@ -50,6 +50,7 @@ fn turn() -> TurnRequest {
                     id: "call_01".into(),
                     content: "text".into(),
                     is_error: None,
+                    parts: Vec::new(),
                 }],
             },
         ],

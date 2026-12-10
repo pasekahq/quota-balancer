@@ -208,6 +208,12 @@ pub enum ContentBlock {
         /// The tool.
         tool: Value,
     },
+    /// A document (PDF, plain text); read by the front only, which carries none upstream.
+    Document {
+        /// Where the bytes are; the front reads only its `media_type` or `type`.
+        #[serde(default)]
+        source: Value,
+    },
     /// Any block type this crate does not translate.
     #[serde(other)]
     Other,

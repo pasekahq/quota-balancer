@@ -35,6 +35,17 @@ fn roundtrip<T: Serialize + DeserializeOwned>(name: &str) -> T {
 }
 
 #[test]
+fn tool_result_with_an_image_keeps_its_parts() {
+    let r: TurnRequest = roundtrip("gateway_turn_request_tool_result_image.json");
+    assert_eq!(r.validate(), Ok(()));
+    let Block::ToolResult { content, parts, .. } = &r.messages[2].content[0] else {
+        panic!("not a tool_result");
+    };
+    assert_eq!(content, "screenshot taken\n[image omitted: image/png]");
+    assert!(matches!(parts[1], Block::Image { .. }));
+}
+
+#[test]
 fn turn_requests() {
     let all: TurnRequest = roundtrip("gateway_turn_request_all_blocks.json");
     assert_eq!(all.validate(), Ok(()));
@@ -746,27 +757,28 @@ macro_rules! every {
 fn every_block() -> [Block; 5] {
     let text = || "t".to_owned();
     every!(Block:
-        Text { text: text() },
-        Image {
-            media_type: MediaType::Png,
-            path: None,
-            base64: Some(text()),
-        },
-        ToolUse {
-            id: text(),
-            name: text(),
-            input: Object::new(),
-        },
-        ToolResult {
-            id: text(),
-            content: text(),
-            is_error: None,
-        },
-        Thinking {
-            vendor: text(),
-            opaque: text(),
-        },
-    )
+            Text { text: text() },
+            Image {
+                media_type: MediaType::Png,
+                path: None,
+                base64: Some(text()),
+            },
+            ToolUse {
+                id: text(),
+                name: text(),
+                input: Object::new(),
+            },
+            ToolResult {
+                id: text(),
+                content: text(),
+                is_error: None,
+    parts: Vec::new(),
+            },
+            Thinking {
+                vendor: text(),
+                opaque: text(),
+            },
+        )
 }
 
 /// One event of each kind.

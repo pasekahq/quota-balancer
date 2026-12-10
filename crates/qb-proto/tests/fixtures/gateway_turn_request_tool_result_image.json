@@ -1,0 +1,29 @@
+{
+  "route": "chat",
+  "messages": [
+    {
+      "role": "user",
+      "content": [{"type": "text", "text": "Take a screenshot."}]
+    },
+    {
+      "role": "assistant",
+      "content": [{"type": "tool_use", "id": "call_01", "name": "screenshot", "input": {}}]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "id": "call_01",
+          "content": "screenshot taken\n[image omitted: image/png]",
+          "parts": [
+            {"type": "text", "text": "screenshot taken"},
+            {"type": "image", "media_type": "image/png", "base64": "iVBORw0KGgo="}
+          ]
+        }
+      ]
+    }
+  ],
+  "max_tokens": 1024,
+  "request_id": "turn-0002"
+}

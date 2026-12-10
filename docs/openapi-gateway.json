@@ -1178,7 +1178,7 @@
       },
       "Block": {
         "type": "object",
-        "description": "One message block: `type` selects the variant and its fields. `text`: `text`. `image`: `media_type` and exactly one of `path` and `base64`. `tool_use`: `id`, `name`, `input`. `tool_result`: `id`, `content`, optional `is_error`. `thinking`: `vendor`, `opaque`, echoed back as received; qb drops `thinking` blocks of another vendor after a cross-vendor fallback.",
+        "description": "One message block: `type` selects the variant and its fields. `text`: `text`. `image`: `media_type` and exactly one of `path` and `base64`. `tool_use`: `id`, `name`, `input`. `tool_result`: `id`, `content`, optional `is_error` and `parts`. `thinking`: `vendor`, `opaque`, echoed back as received; qb drops `thinking` blocks of another vendor after a cross-vendor fallback.",
         "properties": {
           "type": {
             "$ref": "#/components/schemas/BlockType"
@@ -1221,6 +1221,13 @@
           "is_error": {
             "type": "boolean",
             "description": "The tool failed (`tool_result`); absent means false."
+          },
+          "parts": {
+            "type": "array",
+            "description": "The output in order as `text` and base64 `image` blocks, when it holds an image (`tool_result`); `content` then has an `[image omitted: <media_type>]` marker in each image's place. The Anthropic upstream sends `parts`, the OpenAI upstreams send `content`.",
+            "items": {
+              "$ref": "#/components/schemas/Block"
+            }
           },
           "vendor": {
             "type": "string",

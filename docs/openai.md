@@ -32,6 +32,7 @@ Messages client on a ChatGPT login. What does not survive a crossing:
 | `cache_control` breakpoints of a Messages client on an OpenAI upstream | Not sent: OpenAI caches prompts on its own; on the Responses upstream `session_key` becomes `prompt_cache_key`. |
 | Any OpenAI front | `cache` is always `auto`, since OpenAI clients expect caching without asking; on an Anthropic API key that means cache writes at their price. |
 | `tool_result.is_error` to an OpenAI upstream | Dropped: `function_call_output` and the Chat Completions `tool` message have no error flag. |
+| `tool_result.parts` (images in a tool output) to an OpenAI upstream | Dropped: `content` goes, with an `[image omitted: <media_type>]` marker in each image's place. |
 | Usage | OpenAI reports no cache writes: `cache_write` reads as 0 upstream, and fronts fold it into `prompt_tokens`/`input_tokens`. The canonical usage has no reasoning count, so fronts write `reasoning_tokens: 0`. |
 | `reasoning.summary`, `include`, `store` of a Responses client | Ignored: the upstream adapter asks for summaries and encrypted reasoning of every model that reasons, and never stores. |
 | `n` > 1, logprobs, audio, structured output (`response_format`, `text.format`), non-function tools of the Chat front, image URLs, files | Refused with a clear `400`. |

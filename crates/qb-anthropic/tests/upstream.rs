@@ -236,6 +236,7 @@ fn turn() -> TurnRequest {
                     id: "call_01".into(),
                     content: "no such file".into(),
                     is_error: Some(true),
+                    parts: Vec::new(),
                 }],
             },
         ],
@@ -477,6 +478,7 @@ fn result(id: &str) -> Block {
         id: id.into(),
         content: "line one".into(),
         is_error: None,
+        parts: Vec::new(),
     }
 }
 

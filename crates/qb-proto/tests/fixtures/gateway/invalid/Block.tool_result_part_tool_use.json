@@ -1,0 +1,1 @@
+{"type": "tool_result", "id": "call_1", "content": "x", "parts": [{"type": "tool_use", "id": "call_2", "name": "read", "input": {}}]}

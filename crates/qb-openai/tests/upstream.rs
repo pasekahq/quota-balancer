@@ -225,6 +225,7 @@ fn turn() -> TurnRequest {
                         id: "call_1".into(),
                         content: "contents".into(),
                         is_error: Some(true),
+                        parts: Vec::new(),
                     },
                     Block::Text {
                         text: "Go on".into(),
@@ -787,11 +788,13 @@ fn native_tools_go_out_as_declared_with_their_own_call_items() {
                     id: "call_s".into(),
                     content: r#"[{"type":"function","name":"cal_list"}]"#.into(),
                     is_error: None,
+                    parts: Vec::new(),
                 },
                 Block::ToolResult {
                     id: "call_p".into(),
                     content: "Done!".into(),
                     is_error: None,
+                    parts: Vec::new(),
                 },
             ],
         },

@@ -8038,6 +8038,7 @@ fn next_turn(
             id: (*id).to_owned(),
             content: (*content).to_owned(),
             is_error: None,
+            parts: Vec::new(),
         })
         .collect();
     let history = next["messages"].as_array_mut().unwrap();

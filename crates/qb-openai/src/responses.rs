@@ -191,6 +191,7 @@ fn conversation(
                         id,
                         content,
                         is_error: None,
+                        parts: Vec::new(),
                     }],
                 );
             }

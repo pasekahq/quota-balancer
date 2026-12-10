@@ -149,6 +149,7 @@ fn conversation(input: Vec<ChatMessage>) -> Result<(Vec<String>, Vec<Message>), 
                         id,
                         content,
                         is_error: None,
+                        parts: Vec::new(),
                     }],
                 );
             }

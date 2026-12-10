@@ -425,7 +425,8 @@ fn codex_history_of_native_calls_decodes() {
         vec![Block::ToolResult {
             id: "call_p".into(),
             content: "Done!".into(),
-            is_error: None
+            is_error: None,
+            parts: Vec::new(),
         }]
     );
     assert_eq!(

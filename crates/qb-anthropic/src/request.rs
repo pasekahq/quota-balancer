@@ -414,9 +414,20 @@ fn block(
             id,
             content,
             is_error,
+            parts,
         } => ContentBlock::ToolResult {
             tool_use_id: tool_id(id).into_owned(),
-            content: Some(ToolResultContent::Text(content.clone())),
+            content: Some(if parts.is_empty() {
+                ToolResultContent::Text(content.clone())
+            } else {
+                let mut blocks = Vec::with_capacity(parts.len());
+                for p in parts {
+                    if let Some(b) = block(p, vendor, load)? {
+                        blocks.push(b);
+                    }
+                }
+                ToolResultContent::Blocks(blocks)
+            }),
             is_error: *is_error,
             cache_control: None,
         },

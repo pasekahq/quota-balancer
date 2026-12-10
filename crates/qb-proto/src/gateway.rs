@@ -133,11 +133,18 @@ pub enum Block {
     ToolResult {
         /// Id of the `tool_use` it answers.
         id: String,
-        /// Tool output as text.
+        /// Tool output as text. When the output holds images, an `[image omitted: <media_type>]`
+        /// marker stands in each image's place; upstreams that take no images in a tool result
+        /// get this text.
         content: String,
         /// The tool failed; absent means false.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
+        /// The output in order as `text` and `image` blocks, when it holds an image; empty
+        /// otherwise. Upstreams that take images in a tool result send these instead of
+        /// `content`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        parts: Vec<Block>,
     },
     /// A thinking block, echoed back unchanged from a `thinking` event.
     Thinking {
@@ -175,6 +182,7 @@ struct WireBlock {
     input: Option<Object>,
     content: Option<String>,
     is_error: Option<bool>,
+    parts: Option<Vec<Block>>,
     vendor: Option<String>,
     opaque: Option<String>,
 }
@@ -200,6 +208,7 @@ impl TryFrom<WireBlock> for Block {
             ("input", w.input.is_some()),
             ("content", w.content.is_some()),
             ("is_error", w.is_error.is_some()),
+            ("parts", w.parts.is_some()),
             ("vendor", w.vendor.is_some()),
             ("opaque", w.opaque.is_some()),
         ];
@@ -207,7 +216,7 @@ impl TryFrom<WireBlock> for Block {
             BlockKind::Text => &["text"],
             BlockKind::Image => &["media_type", "path", "base64"],
             BlockKind::ToolUse => &["id", "name", "input"],
-            BlockKind::ToolResult => &["id", "content", "is_error"],
+            BlockKind::ToolResult => &["id", "content", "is_error", "parts"],
             BlockKind::Thinking => &["vendor", "opaque"],
         };
         if let Some((field, _)) = set.iter().find(|(f, on)| *on && !own.contains(f)) {
@@ -238,6 +247,7 @@ impl TryFrom<WireBlock> for Block {
                 id: need(w.id, "id")?,
                 content: need(w.content, "content")?,
                 is_error: w.is_error,
+                parts: w.parts.unwrap_or_default(),
             },
             BlockKind::Thinking => Self::Thinking {
                 vendor: need(w.vendor, "vendor")?,
@@ -388,6 +398,28 @@ impl TurnRequest {
                     }
                     Block::ToolResult { id, .. } if id.is_empty() => {
                         return fail(format!("`{at}.id` is empty"));
+                    }
+                    Block::ToolResult { parts, .. } => {
+                        for (k, p) in parts.iter().enumerate() {
+                            match p {
+                                Block::Text { .. } => {}
+                                Block::Image {
+                                    path: None,
+                                    base64: Some(b),
+                                    ..
+                                } if !b.is_empty() => {}
+                                Block::Image { .. } => {
+                                    return fail(format!(
+                                        "`{at}.parts[{k}]` needs a non-empty base64"
+                                    ));
+                                }
+                                _ => {
+                                    return fail(format!(
+                                        "`{at}.parts[{k}]` is neither text nor image"
+                                    ));
+                                }
+                            }
+                        }
                     }
                     Block::Thinking { vendor, .. } if vendor.is_empty() => {
                         return fail(format!("`{at}.vendor` is empty"));
@@ -1472,7 +1504,8 @@ mod tests {
             Block::ToolResult {
                 id: "c".into(),
                 content: "x".into(),
-                is_error: None
+                is_error: None,
+                parts: Vec::new(),
             }
         );
         for (raw, want) in [

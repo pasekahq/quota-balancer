@@ -78,7 +78,8 @@ fn sdk_request_decodes_to_a_canonical_turn() {
         vec![Block::ToolResult {
             id: "toolu_test_1".into(),
             content: "line one\nline two".into(),
-            is_error: Some(false)
+            is_error: Some(false),
+            parts: Vec::new(),
         }]
     );
 }
@@ -579,7 +580,8 @@ fn tool_references_and_tool_changes_by_reference_need_no_upstream_support() {
         vec![Block::ToolResult {
             id: "toolu_1".into(),
             content: "Tool `CronList` is loaded.".into(),
-            is_error: None
+            is_error: None,
+            parts: Vec::new(),
         }]
     );
     assert_eq!(m[3].role, Role::System);
