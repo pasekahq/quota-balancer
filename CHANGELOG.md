@@ -13,8 +13,9 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ### Changed
 
-- The static binary is linked with its relative relocations packed (`DT_RELR`) when it is built
-  with Rust 1.93 or newer: a smaller file with the same code. An older Rust links it as before.
+- The static x86_64 binary is linked with its relative relocations packed (`DT_RELR`) when it is
+  built with Rust 1.93 or newer: a file about 100 KB smaller with the same code. An older Rust
+  links it as before.
 
 ## [0.5.0] - 2026-12-15
 

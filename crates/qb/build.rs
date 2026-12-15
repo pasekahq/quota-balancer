@@ -6,11 +6,12 @@
 //! `unknown`. Uncommitted changes are not marked: the build script reruns when HEAD moves, not on
 //! every edit. No dependencies.
 //!
-//! It also links the static musl binary with its relative relocations packed (`DT_RELR`): the same
-//! code at the same randomised addresses, in a file smaller by most of `.rela.dyn`. A static binary
-//! relocates itself in the start code of its own musl, so the host has no part in it. musl applies
-//! `DT_RELR` since 1.2.4, and the one Rust brings is new enough since [`PACKS_SINCE`]: an older Rust
-//! links the binary as before, since a packed one would start with no address relocated.
+//! It also links the static musl binary of `x86_64` with its relative relocations packed
+//! (`DT_RELR`): the same code at the same randomised addresses, in a file smaller by most of
+//! `.rela.dyn`. A static binary relocates itself in the start code of its own musl, so the host has
+//! no part in it. musl applies `DT_RELR` since 1.2.4, and the one Rust brings is new enough since
+//! [`PACKS_SINCE`]: an older Rust links the binary as before, since a packed one would start with no
+//! address relocated. The aarch64 binary is linked at fixed addresses and has nothing to pack.
 
 use std::path::Path;
 use std::process::Command;
@@ -68,8 +69,9 @@ fn rust_minor() -> Option<u32> {
 }
 
 fn main() {
-    let musl = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl");
-    if musl && rust_minor().is_some_and(|minor| minor >= PACKS_SINCE) {
+    let target = |key: &str, value: &str| std::env::var(key).as_deref() == Ok(value);
+    let packs = target("CARGO_CFG_TARGET_ENV", "musl") && target("CARGO_CFG_TARGET_ARCH", "x86_64");
+    if packs && rust_minor().is_some_and(|minor| minor >= PACKS_SINCE) {
         println!("cargo:rustc-link-arg-bin=qb=-Wl,-z,pack-relative-relocs");
     }
     println!("cargo:rerun-if-env-changed=QB_BUILD_REVISION");
