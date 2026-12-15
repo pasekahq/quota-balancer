@@ -23,6 +23,15 @@ const CA: &[u8] = include_bytes!("fixtures/pq_tls/ca.der");
 const LEAF: &[u8] = include_bytes!("fixtures/pq_tls/leaf.der");
 const LEAF_KEY: &[u8] = include_bytes!("fixtures/pq_tls/leaf.key.der");
 
+/// A peer without the hybrid group: qb's provider with it removed, so X25519 leads.
+fn classic() -> Arc<CryptoProvider> {
+    let mut provider = (*pq_tls::provider()).clone();
+    provider
+        .kx_groups
+        .retain(|group| group.name() != NamedGroup::X25519MLKEM768);
+    Arc::new(provider)
+}
+
 fn client(provider: Arc<CryptoProvider>) -> Connection {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(CA)).unwrap();
@@ -102,14 +111,14 @@ fn two_hybrid_ends_agree_on_the_hybrid_group_in_one_round_trip() {
 
 #[test]
 fn a_server_without_the_hybrid_group_gets_x25519_with_no_retry() {
-    let classic = Arc::new(ring::default_provider());
+    let classic = classic();
     let (mut client, mut server) = (client(pq_tls::provider()), server(classic));
     assert_eq!(connect(&mut client, &mut server), (NamedGroup::X25519, 2));
 }
 
 #[test]
 fn a_client_without_the_hybrid_group_still_connects() {
-    let classic = Arc::new(ring::default_provider());
+    let classic = classic();
     let (mut client, mut server) = (client(classic), server(pq_tls::provider()));
     assert_eq!(connect(&mut client, &mut server), (NamedGroup::X25519, 2));
 }

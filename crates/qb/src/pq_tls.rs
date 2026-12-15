@@ -2,7 +2,7 @@
 //!
 //! Every HTTPS connection qb makes (the vendor adapters, the OAuth token endpoint, the agent's
 //! usage fetcher) offers the hybrid group X25519MLKEM768 first and X25519 beside it in the same
-//! `ClientHello`, then the ring provider's other groups. The hybrid secret is ML-KEM-768
+//! `ClientHello`, then secp256r1 and secp384r1. The hybrid secret is ML-KEM-768
 //! (FIPS 203, the pure-Rust `ml-kem` crate) joined with X25519 (ring): it stays secret while
 //! either half holds, so a recorded session stays closed if elliptic curves fall, and nothing is
 //! lost if the lattice half falls. A server without the group answers the X25519 share, with no
@@ -36,7 +36,11 @@ const X25519_LEN: usize = 32;
 /// The hybrid group X25519MLKEM768.
 pub static X25519MLKEM768: &dyn SupportedKxGroup = &Hybrid;
 
-/// rustls' ring provider with [`X25519MLKEM768`] put first among its key exchange groups.
+/// rustls' ring provider with the key exchange groups [`X25519MLKEM768`], X25519, secp256r1 and
+/// secp384r1, in that order.
+///
+/// The order is set here, not taken from ring's defaults: rustls 0.23.48 put secp384r1 first
+/// among them, which would make it the group a server without the hybrid one picks.
 pub fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER
@@ -46,7 +50,12 @@ pub fn provider() -> Arc<CryptoProvider> {
             // tracked in #142.
             #[allow(deprecated)]
             let mut provider = ring::default_provider();
-            provider.kx_groups.insert(0, X25519MLKEM768);
+            provider.kx_groups = vec![
+                X25519MLKEM768,
+                ring::kx_group::X25519,
+                ring::kx_group::SECP256R1,
+                ring::kx_group::SECP384R1,
+            ];
             Arc::new(provider)
         })
         .clone()
