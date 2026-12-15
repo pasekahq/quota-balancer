@@ -117,12 +117,12 @@ exceeded is an `unavailable` failure (`malformed vendor stream`).
 
 | Messages event | Canonical event |
 |---|---|
-| `message_start` | `usage` with the input counts |
+| `message_start` | `usage` with the input counts; `model` is kept |
 | `text` block, `text_delta` | `text_delta` per non-empty delta |
 | `tool_use` block, `input_json_delta`… `content_block_stop` | one `tool_call` with the assembled input; empty input is `{}` |
 | `thinking` block, `thinking_delta`, `signature_delta`… stop | one `thinking{vendor, opaque}`, `opaque` = the complete block as JSON |
 | `redacted_thinking` block … stop | one `thinking`, `opaque` = the block as JSON |
-| `message_delta` | `usage` with the cumulative counts; the stop reason is kept |
+| `message_delta` | `usage` with the cumulative counts; the stop reason is kept, and with `refusal` the `stop_details.category` |
 | `message_stop` | `Progress::Finished(reason)` |
 | `error` | a classified `Failure` |
 | `ping`, other | nothing |
@@ -133,7 +133,9 @@ later event keeps its earlier value.
 
 Stop reasons: `end_turn`, `stop_sequence`, `pause_turn` and unknown values are `end`; `tool_use`
 is `tool_use`; `max_tokens` and `model_context_window_exceeded` are `max_tokens`; `refusal` is
-`refusal`.
+`refusal`. `Reader::model` and `Reader::refusal_category` give the kept `model` and category,
+which the gateway puts into `stop.model` and `stop.refusal_category`; an empty or null value
+gives none. The `/v1/messages` front's encoder sends no `stop_details`.
 
 Events out of order (a delta outside its block, a second `message_start`, events after
 `message_stop`), tool input that is not a JSON object, undecodable event data, and a stream that

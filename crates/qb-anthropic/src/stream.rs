@@ -83,6 +83,8 @@ pub struct Translator {
     stop: Option<StopReason>,
     started: bool,
     finished: Option<StopReason>,
+    model: Option<String>,
+    refusal_category: Option<String>,
     tool_names: HashMap<String, String>,
     /// A `tool_use` block's input was not a JSON object: an error unless the message stops for
     /// `max_tokens`, which cut it.
@@ -108,6 +110,8 @@ impl Translator {
             stop: None,
             started: false,
             finished: None,
+            model: None,
+            refusal_category: None,
             tool_names: HashMap::new(),
             cut_tool: false,
         }
@@ -141,6 +145,7 @@ impl Translator {
                 }
                 self.started = true;
                 self.merge_usage(&message.usage);
+                self.model = Some(message.model).filter(|m| !m.is_empty());
                 out.push(StreamEvent::Usage {
                     usage: usage(&self.usage),
                 });
@@ -163,7 +168,12 @@ impl Translator {
                 self.require_started()?;
                 self.merge_usage(&u);
                 if let Some(reason) = delta.stop_reason.as_deref() {
-                    self.stop = Some(stop_reason(reason));
+                    let stop = stop_reason(reason);
+                    self.stop = Some(stop);
+                    self.refusal_category = delta
+                        .stop_details
+                        .and_then(|d| d.category)
+                        .filter(|c| stop == StopReason::Refusal && !c.is_empty());
                 }
                 if self.cut_tool && self.stop != Some(StopReason::MaxTokens) {
                     return Err(malformed("tool input is not a JSON object"));
@@ -202,6 +212,16 @@ impl Translator {
     /// The quota windows of the response headers, for qbd's report.
     pub fn windows(&self) -> &[qb_proto::WindowReport] {
         &self.limits.windows
+    }
+
+    /// The model `message_start` named; `None` before it or when it was empty.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// The `stop_details.category` of a `refusal`; `None` for any other stop or a null category.
+    pub fn refusal_category(&self) -> Option<&str> {
+        self.refusal_category.as_deref()
     }
 
     fn start_block(
@@ -419,6 +439,16 @@ impl Reader {
     /// The quota windows of the response headers.
     pub fn windows(&self) -> &[qb_proto::WindowReport] {
         self.translator.windows()
+    }
+
+    /// The answering model; see [`Translator::model`].
+    pub fn model(&self) -> Option<&str> {
+        self.translator.model()
+    }
+
+    /// The refusal category; see [`Translator::refusal_category`].
+    pub fn refusal_category(&self) -> Option<&str> {
+        self.translator.refusal_category()
     }
 }
 

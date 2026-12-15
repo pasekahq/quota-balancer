@@ -607,7 +607,7 @@ impl SseEncoder {
             StreamEvent::TextDelta { text } => self.text_delta(text, &mut out),
             StreamEvent::Thinking { thinking } => self.thinking(thinking, &mut out),
             StreamEvent::ToolCall { tool_call } => self.tool_call(tool_call, &mut out),
-            StreamEvent::Stop { reason } => {
+            StreamEvent::Stop { reason, .. } => {
                 self.start(&mut out);
                 self.close_text(&mut out);
                 let (kind, r) = self.ended(*reason);
@@ -1019,7 +1019,7 @@ impl Assembler {
             return;
         }
         match ev {
-            StreamEvent::Stop { reason } => {
+            StreamEvent::Stop { reason, .. } => {
                 self.encoder.close_text(&mut Vec::new());
                 self.stop = Some(*reason);
             }

@@ -391,7 +391,7 @@ impl SseEncoder {
                     None,
                 ));
             }
-            StreamEvent::Stop { reason } => {
+            StreamEvent::Stop { reason, .. } => {
                 self.start(&mut out);
                 out.extend(self.chunk(ChunkDelta::default(), Some(*reason)));
                 if self.include_usage {
@@ -466,7 +466,7 @@ impl Assembler {
                     arguments: Value::Object(tool_call.input.clone()).to_string(),
                 },
             }),
-            StreamEvent::Stop { reason } => self.stop = Some(*reason),
+            StreamEvent::Stop { reason, .. } => self.stop = Some(*reason),
             StreamEvent::Error { error } => self.error = Some(error.clone()),
         }
     }

@@ -143,7 +143,11 @@ fn front_stream_reads_back_through_the_upstream_reader() {
         for e in &events {
             bytes.extend(enc.push(e));
         }
-        bytes.extend(enc.push(&StreamEvent::Stop { reason: stop }));
+        bytes.extend(enc.push(&StreamEvent::Stop {
+            reason: stop,
+            refusal_category: None,
+            model: None,
+        }));
         let read = run(&bytes);
         assert_eq!(read.end, Ok(stop));
         let content = |v: &[StreamEvent]| {

@@ -92,6 +92,8 @@ burst = 1000
 enum Script {
     /// Emit the events, then finish with the stop reason and windows.
     Finish(Vec<StreamEvent>, StopReason, Vec<WindowReport>),
+    /// Emit the events, then finish as given.
+    Answered(Vec<StreamEvent>, Finished),
     /// Emit the events, then fail.
     Fail(Vec<StreamEvent>, FailureKind, Vec<WindowReport>),
     /// Emit the events, then finish with `end` or fail with that kind, reporting the cost.
@@ -177,7 +179,13 @@ impl Upstream for Shared {
                     stop,
                     windows,
                     cost: None,
+                    refusal_category: None,
+                    model: None,
                 })
+            }
+            Script::Answered(events, done) => {
+                emit(events, sink)?;
+                Ok(done)
             }
             Script::Fail(events, kind, windows) => {
                 emit(events, sink)?;
@@ -195,6 +203,8 @@ impl Upstream for Shared {
                         stop: StopReason::End,
                         windows: Vec::new(),
                         cost,
+                        refusal_category: None,
+                        model: None,
                     }),
                     Some(kind) => Err(Failure {
                         kind,
@@ -232,6 +242,8 @@ impl Upstream for Shared {
                     stop: StopReason::End,
                     windows: Vec::new(),
                     cost: None,
+                    refusal_category: None,
+                    model: None,
                 })
             }
             Script::Hang(events) => {
@@ -276,6 +288,14 @@ impl Refresher for Counting {
 
 fn text(t: &str) -> StreamEvent {
     StreamEvent::TextDelta { text: t.into() }
+}
+
+fn stop(reason: StopReason) -> StreamEvent {
+    StreamEvent::Stop {
+        reason,
+        refusal_category: None,
+        model: None,
+    }
 }
 
 fn window(utilization: f64, resets_at: u64) -> Vec<WindowReport> {
@@ -630,7 +650,7 @@ fn kinds(events: &[StreamEvent]) -> Vec<String> {
             StreamEvent::Thinking { .. } => "thinking".into(),
             StreamEvent::ToolCall { .. } => "tool_call".into(),
             StreamEvent::Usage { .. } => "usage".into(),
-            StreamEvent::Stop { reason } => format!("stop {reason:?}"),
+            StreamEvent::Stop { reason, .. } => format!("stop {reason:?}"),
             StreamEvent::Error { error } => format!("error {:?}", error.class),
         })
         .collect()
@@ -673,9 +693,7 @@ fn a_turn_streams_route_content_and_stop_in_order() {
                     },
                 },
                 StreamEvent::Usage { usage },
-                StreamEvent::Stop {
-                    reason: StopReason::End,
-                },
+                stop(StopReason::End),
             ],
             StopReason::ToolUse,
             window(0.25, resets),
@@ -747,6 +765,33 @@ fn a_turn_streams_route_content_and_stop_in_order() {
         "windows are reported"
     );
     assert_eq!(status_of(&s, "login-1"), LoginStatus::Ok);
+}
+
+#[test]
+fn the_stop_event_carries_the_refusal_category_and_the_model_the_adapter_reported() {
+    let r = rig();
+    r.fake.script(
+        "login-1",
+        Script::Answered(
+            vec![text("I can't help with that.")],
+            Finished {
+                stop: StopReason::Refusal,
+                windows: Vec::new(),
+                cost: None,
+                refusal_category: Some("cyber".into()),
+                model: Some("model-large-2".into()),
+            },
+        ),
+    );
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-refused"));
+    assert_eq!(
+        events.last(),
+        Some(&StreamEvent::Stop {
+            reason: StopReason::Refusal,
+            refusal_category: Some("cyber".into()),
+            model: Some("model-large-2".into()),
+        })
+    );
 }
 
 #[test]
@@ -4015,6 +4060,47 @@ fn the_anthropic_adapter_streams_signed_thinking_text_and_tool_calls_to_stop() {
 }
 
 #[test]
+fn an_anthropic_refusal_stops_with_its_category_and_the_model_that_answered() {
+    let (r, vendor) = vendor_rig(&key_files(), two_keys);
+    vendor.answer(recorded("200_allowed", Some("upstream_refusal_cyber.sse")));
+    vendor.answer(recorded(
+        "200_allowed",
+        Some("upstream_refusal_no_category.sse"),
+    ));
+    let refusal = |category: Option<&str>| StreamEvent::Stop {
+        reason: StopReason::Refusal,
+        refusal_category: category.map(str::to_owned),
+        model: Some("model-a".into()),
+    };
+
+    let (_, _, cyber) = turn(&r.gw, &turn_body("turn-1"));
+    assert_eq!(cyber.last(), Some(&refusal(Some("cyber"))));
+    let (_, _, unnamed) = turn(&r.gw, &turn_body("turn-2"));
+    assert_eq!(unnamed.last(), Some(&refusal(None)));
+}
+
+#[test]
+fn an_anthropic_end_turn_stops_with_the_model_of_message_start_not_the_requested_one() {
+    let (r, vendor) = vendor_rig(&key_files(), two_keys);
+    vendor.answer(recorded("200_allowed", Some("upstream_other_model.sse")));
+
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-1"));
+    let StreamEvent::Route { route } = &events[0] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(route.model, "model-large");
+    assert_eq!(vendor.received()[0].body["model"], "model-large");
+    assert_eq!(
+        events.last(),
+        Some(&StreamEvent::Stop {
+            reason: StopReason::End,
+            refusal_category: None,
+            model: Some("model-small".into()),
+        })
+    );
+}
+
+#[test]
 fn rate_limit_headers_of_a_success_reach_qbd_as_a_report() {
     let (r, vendor) = vendor_rig(&key_files(), two_keys);
     vendor.answer(recorded("200_allowed", Some("upstream_text.sse")));
@@ -6136,6 +6222,29 @@ fn the_openai_adapter_streams_reasoning_text_and_a_tool_call_on_a_key_login() {
     assert_eq!(req.body["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(state(&r.qbd).leases, Vec::new());
     assert!(!logged.contains(KEY), "{logged}");
+}
+
+#[test]
+fn an_openai_responses_turn_stops_with_the_model_of_its_response() {
+    let (r, vendor) = openai_rig(
+        "vendor-o",
+        &key_files(),
+        |v| [v.login(OPENAI_KEY), v.login(OPENAI_KEY)],
+        &fronts(""),
+        None,
+    );
+    vendor.answer(openai_recorded("200_api_key", Some("upstream_model.sse")));
+
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-1"));
+    assert_eq!(vendor.received()[0].body["model"], "model-o");
+    assert_eq!(
+        events.last(),
+        Some(&StreamEvent::Stop {
+            reason: StopReason::End,
+            refusal_category: None,
+            model: Some("model-o-2026-01-01".into()),
+        })
+    );
 }
 
 #[test]

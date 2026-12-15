@@ -172,6 +172,10 @@ pub struct Finished {
     pub windows: Vec<WindowReport>,
     /// USD the vendor reported the call cost; `None` when it reports none.
     pub cost: Option<f64>,
+    /// The vendor's category of a `refusal`; `None` for another stop or when it names none.
+    pub refusal_category: Option<String>,
+    /// The model that answered, as the vendor reported it; `None` when it reports none.
+    pub model: Option<String>,
 }
 
 /// How a call failed, vendor-neutral. The core maps it to a qbd outcome and decides whether to

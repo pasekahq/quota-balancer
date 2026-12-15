@@ -111,6 +111,9 @@ Events are decoded by their `type`; unknown types (such as `codex.rate_limits`,
 Usage: `input` = `input_tokens` − `cached_tokens`, `cache_read` = `cached_tokens`, `output` =
 `output_tokens` (reasoning included), `cache_write` = 0.
 
+`Reader::model` is the non-empty `response.model` of the latest lifecycle event, the gateway's
+`stop.model`.
+
 Events out of order (a content event before `response.created`, a delta outside its item, an
 item added twice, any known event after the end), arguments that are not a JSON object, a
 function call without `call_id` or name, open items holding more than 768 KiB of arguments or
@@ -213,6 +216,7 @@ with the 1 MiB event bound; comments such as `: OPENROUTER PROCESSING` are skipp
 | `delta.tool_calls[]` | accumulated by `index`: `id` and `function.name` from the first piece that has them, `function.arguments` concatenated; a piece without `index` starts a call when it has an `id` other than the last call's, and else continues the last call |
 | `finish_reason` | every accumulated call as one `tool_call{id, name, input}` in `index` order, calls without `index` last in arrival order (empty arguments are `{}`); the stop reason `stop` → `end`, `tool_calls` → `tool_use`, `length` → `max_tokens`, `content_filter` → `refusal`, any other → `end`; `end` with tool calls is `tool_use` |
 | `usage` | the last one of the stream becomes the one `usage`, emitted at `[DONE]` or when the vendor closes the stream: `input` = `prompt_tokens` − `cached_tokens`, `cache_read` = `cached_tokens`, `output` = `completion_tokens`, `cache_write` = 0; `usage.cost` (USD) is `Reader::cost()` |
+| `model` | the non-empty `model` of the latest chunk is `Reader::model()`, the gateway's `stop.model` |
 | `delta.reasoning`, `delta.reasoning_details`, other fields | nothing |
 | `data: [DONE]` | `Progress::Finished` with the stop reason |
 | `{"error": {...}}` | a classified `Failure` (below) |

@@ -409,6 +409,17 @@ pub struct MessageDeltaBody {
     /// Stop sequence that matched.
     #[serde(default)]
     pub stop_sequence: Option<String>,
+    /// Why the vendor's safety layer stopped the answer; set with `stop_reason: refusal` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_details: Option<StopDetails>,
+}
+
+/// The `stop_details` of a `refusal`; its other fields are not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopDetails {
+    /// The policy category, an open set such as `cyber`; `null` when the vendor names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 /// An error: the body of a non-200 answer and the payload of an `error` event.

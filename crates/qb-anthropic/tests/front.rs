@@ -185,6 +185,8 @@ fn turn_events() -> Vec<StreamEvent> {
         },
         StreamEvent::Stop {
             reason: StopReason::ToolUse,
+            refusal_category: None,
+            model: None,
         },
     ]
 }
@@ -260,6 +262,8 @@ fn foreign_thinking_survives_a_messages_client_round_trip() {
     });
     a.push(&StreamEvent::Stop {
         reason: StopReason::End,
+        refusal_category: None,
+        model: None,
     });
     let answer = a.finish().expect("stopped");
     let ContentBlock::RedactedThinking { data } = &answer.content[0] else {
@@ -361,6 +365,8 @@ fn an_error_after_the_start_is_an_error_event() {
     );
     let after = enc.push(&StreamEvent::Stop {
         reason: StopReason::End,
+        refusal_category: None,
+        model: None,
     });
     assert_eq!(after, b"");
 }
@@ -484,6 +490,8 @@ fn foreign_thinking_can_be_dropped_on_the_front() {
     keep.push(&foreign);
     keep.push(&StreamEvent::Stop {
         reason: StopReason::End,
+        refusal_category: None,
+        model: None,
     });
     let content = keep.finish().expect("stopped").content;
     assert!(

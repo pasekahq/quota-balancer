@@ -280,6 +280,15 @@ fn header_set_secret_and_path() {
 }
 
 #[test]
+fn a_chat_stream_reports_the_model_of_its_chunks() {
+    let mut reader = Reader::new();
+    let mut events = Vec::new();
+    let fed = reader.feed(&fixture("chat_upstream_openrouter.sse"), &mut events);
+    assert!(matches!(fed, Ok(Progress::Finished(_))), "{fed:?}");
+    assert_eq!(reader.model(), Some("vendor-x/model-r"));
+}
+
+#[test]
 fn openai_stream_with_two_split_tool_calls() {
     let want = vec![
         text("Reading "),

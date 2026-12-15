@@ -125,6 +125,8 @@ impl Upstream for Openai {
             stop,
             windows: reader.windows().to_vec(),
             cost: None,
+            refusal_category: None,
+            model: reader.model().map(str::to_owned),
         })
     }
 }

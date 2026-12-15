@@ -11,6 +11,19 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+### Added
+
+- Refusal category and answering model on `stop`: the terminal `stop` event of a gateway turn
+  carries two optional fields. `refusal_category` is the category the vendor's safety layer
+  named for a `refusal`, as it named it (an open set such as `cyber`); the Anthropic adapter
+  takes it from `stop_details.category`. `model` is the model that answered, as the vendor
+  reported it (`message_start.model`, `response.model`, the Chat Completions chunks' `model`),
+  which may differ from `route.model`. Each is absent when the vendor sends nothing, so a turn
+  without them reads as before. The `/v1/messages`, `/v1/chat/completions` and `/v1/responses`
+  fronts do not pass them on. `openapi-gateway.json` 1.5.0.
+
 ## [0.4.1] - 2026-12-10
 
 ### Fixed
@@ -228,7 +241,8 @@ provenance attestations.
   attests their build provenance. `qb --version` prints the git revision it was built from,
   e.g. `qb 0.1.0 (0123456789ab)`.
 
-[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/pasekahq/quota-balancer/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/pasekahq/quota-balancer/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/pasekahq/quota-balancer/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/pasekahq/quota-balancer/compare/v0.3.0...v0.3.1

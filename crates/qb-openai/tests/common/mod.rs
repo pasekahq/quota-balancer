@@ -245,6 +245,8 @@ pub fn anthropic_events() -> Vec<StreamEvent> {
         },
         StreamEvent::Stop {
             reason: StopReason::ToolUse,
+            refusal_category: None,
+            model: None,
         },
     ]
 }

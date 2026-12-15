@@ -1757,7 +1757,11 @@ impl Gateway {
                 if let Some(route) = relay.route.take() {
                     relay.send(route);
                 }
-                relay.send(StreamEvent::Stop { reason: done.stop });
+                relay.send(StreamEvent::Stop {
+                    reason: done.stop,
+                    refusal_category: done.refusal_category,
+                    model: done.model,
+                });
                 return Next::Done(format!("{} on {login}", done.stop.as_str()));
             }
             Err(f) => f,

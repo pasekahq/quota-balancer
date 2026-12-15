@@ -170,7 +170,11 @@ fn random_event_sequences_survive_the_front_stream() {
         for e in &events {
             bytes.extend(enc.push(e));
         }
-        bytes.extend(enc.push(&StreamEvent::Stop { reason }));
+        bytes.extend(enc.push(&StreamEvent::Stop {
+            reason,
+            refusal_category: None,
+            model: None,
+        }));
         let got = run(&bytes);
         assert_eq!(got.end, Ok(reason), "case {case}");
         let want: Vec<StreamEvent> = events.iter().map(as_read_back).collect();
