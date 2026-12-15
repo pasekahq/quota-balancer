@@ -2,6 +2,9 @@
 //! rustls ends, and (ignored, needs the network) against a vendor endpoint.
 
 #![allow(clippy::unwrap_used)]
+// rustls 0.23.48 deprecates ring::default_provider (no post-quantum groups); these tests build on
+// it as qb::pq_tls does (ADR-0002). The move to aws-lc-rs is tracked in #142.
+#![allow(deprecated)]
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
@@ -19,6 +22,17 @@ use rustls::{
 const CA: &[u8] = include_bytes!("fixtures/pq_tls/ca.der");
 const LEAF: &[u8] = include_bytes!("fixtures/pq_tls/leaf.der");
 const LEAF_KEY: &[u8] = include_bytes!("fixtures/pq_tls/leaf.key.der");
+
+/// A peer without the hybrid group that settles on X25519: ring with that group alone.
+///
+/// Not ring's defaults: since 0.23.48 a rustls server ranks its groups itself (post-quantum, then
+/// secp384r1, then X25519) whatever either side's order, so a default ring peer would pick
+/// secp384r1 and ask for its share with a retry.
+fn classic() -> Arc<CryptoProvider> {
+    let mut provider = (*pq_tls::provider()).clone();
+    provider.kx_groups = vec![ring::kx_group::X25519];
+    Arc::new(provider)
+}
 
 fn client(provider: Arc<CryptoProvider>) -> Connection {
     let mut roots = RootCertStore::empty();
@@ -99,14 +113,14 @@ fn two_hybrid_ends_agree_on_the_hybrid_group_in_one_round_trip() {
 
 #[test]
 fn a_server_without_the_hybrid_group_gets_x25519_with_no_retry() {
-    let classic = Arc::new(ring::default_provider());
+    let classic = classic();
     let (mut client, mut server) = (client(pq_tls::provider()), server(classic));
     assert_eq!(connect(&mut client, &mut server), (NamedGroup::X25519, 2));
 }
 
 #[test]
 fn a_client_without_the_hybrid_group_still_connects() {
-    let classic = Arc::new(ring::default_provider());
+    let classic = classic();
     let (mut client, mut server) = (client(classic), server(pq_tls::provider()));
     assert_eq!(connect(&mut client, &mut server), (NamedGroup::X25519, 2));
 }

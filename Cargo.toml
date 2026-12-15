@@ -31,7 +31,9 @@ serde_path_to_error = "0.1"
 # The same rustls ureq links; named to build the provider of crates/qb/src/pq_tls.rs (ADR-0002).
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+# rustls-no-provider: the provider is always set explicitly (pq_tls::tls_config, ring, ADR-0002), so
+# ureq's default aws-lc-rs provider (aws-lc-sys, a C build) stays out of the tree.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 zeroize = "1"
 
 [workspace.lints.rust]
