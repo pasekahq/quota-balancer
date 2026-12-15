@@ -40,7 +40,7 @@ pub static X25519MLKEM768: &dyn SupportedKxGroup = &Hybrid;
 /// secp384r1, in that order.
 ///
 /// The order is set here, not taken from ring's defaults: rustls 0.23.48 put secp384r1 first
-/// among them, which would make it the group a server without the hybrid one picks.
+/// among them, ahead of the X25519 whose share qb sends beside the hybrid one.
 pub fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER

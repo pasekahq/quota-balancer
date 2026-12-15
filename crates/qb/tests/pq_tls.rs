@@ -23,12 +23,14 @@ const CA: &[u8] = include_bytes!("fixtures/pq_tls/ca.der");
 const LEAF: &[u8] = include_bytes!("fixtures/pq_tls/leaf.der");
 const LEAF_KEY: &[u8] = include_bytes!("fixtures/pq_tls/leaf.key.der");
 
-/// A peer without the hybrid group: qb's provider with it removed, so X25519 leads.
+/// A peer without the hybrid group that settles on X25519: ring with that group alone.
+///
+/// Not ring's defaults: since 0.23.48 a rustls server ranks its groups itself (post-quantum, then
+/// secp384r1, then X25519) whatever either side's order, so a default ring peer would pick
+/// secp384r1 and ask for its share with a retry.
 fn classic() -> Arc<CryptoProvider> {
     let mut provider = (*pq_tls::provider()).clone();
-    provider
-        .kx_groups
-        .retain(|group| group.name() != NamedGroup::X25519MLKEM768);
+    provider.kx_groups = vec![ring::kx_group::X25519];
     Arc::new(provider)
 }
 
