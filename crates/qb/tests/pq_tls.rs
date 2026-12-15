@@ -2,6 +2,9 @@
 //! rustls ends, and (ignored, needs the network) against a vendor endpoint.
 
 #![allow(clippy::unwrap_used)]
+// rustls 0.23.48 deprecates ring::default_provider (no post-quantum groups); these tests build on
+// it as qb::pq_tls does (ADR-0002). The move to aws-lc-rs is tracked in #142.
+#![allow(deprecated)]
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;

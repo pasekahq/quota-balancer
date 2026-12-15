@@ -41,6 +41,10 @@ pub fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER
         .get_or_init(|| {
+            // rustls 0.23.48 deprecates the ring provider for lacking post-quantum groups; this
+            // module adds that group itself (ADR-0002), so ring stays. The move to aws-lc-rs is
+            // tracked in #142.
+            #[allow(deprecated)]
             let mut provider = ring::default_provider();
             provider.kx_groups.insert(0, X25519MLKEM768);
             Arc::new(provider)
