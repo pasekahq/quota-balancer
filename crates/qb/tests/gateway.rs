@@ -290,6 +290,14 @@ fn text(t: &str) -> StreamEvent {
     StreamEvent::TextDelta { text: t.into() }
 }
 
+fn stop(reason: StopReason) -> StreamEvent {
+    StreamEvent::Stop {
+        reason,
+        refusal_category: None,
+        model: None,
+    }
+}
+
 fn window(utilization: f64, resets_at: u64) -> Vec<WindowReport> {
     vec![WindowReport {
         name: "five_hour".into(),
@@ -685,11 +693,7 @@ fn a_turn_streams_route_content_and_stop_in_order() {
                     },
                 },
                 StreamEvent::Usage { usage },
-                StreamEvent::Stop {
-                    reason: StopReason::End,
-                    refusal_category: None,
-                    model: None,
-                },
+                stop(StopReason::End),
             ],
             StopReason::ToolUse,
             window(0.25, resets),
