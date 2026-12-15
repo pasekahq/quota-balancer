@@ -11,11 +11,24 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-16
+
+### Security
+
+- Outbound TLS moves from rustls' `ring` provider, which rustls 0.23.48 deprecates, to its
+  `aws-lc-rs` provider: the hybrid X25519MLKEM768 key exchange (ML-KEM-768 with X25519) is now
+  aws-lc's, and qb's own implementation of the group (`pq_tls.rs`, with `ml-kem` and its
+  RustCrypto helpers) is gone. The groups and their order are unchanged: X25519MLKEM768 first
+  with an X25519 share beside it, then secp256r1 and secp384r1
+  ([ADR 0002](docs/adr/0002-hybrid-post-quantum-tls.md), #142).
+
 ### Changed
 
 - The static x86_64 binary is linked with its relative relocations packed (`DT_RELR`) when it is
   built with Rust 1.93 or newer: a file about 100 KB smaller with the same code. An older Rust
   links it as before.
+- New build dependency: `aws-lc-sys` compiles aws-lc's C (with the `cc` toolchain the musl build
+  already used for `ring`). Binary size: SIZE_TBD.
 
 ## [0.5.0] - 2026-12-15
 
@@ -247,7 +260,8 @@ provenance attestations.
   attests their build provenance. `qb --version` prints the git revision it was built from,
   e.g. `qb 0.1.0 (0123456789ab)`.
 
-[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/pasekahq/quota-balancer/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/pasekahq/quota-balancer/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/pasekahq/quota-balancer/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/pasekahq/quota-balancer/compare/v0.3.1...v0.4.0

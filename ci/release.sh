@@ -49,7 +49,7 @@ build() {
   export SOURCE_DATE_EPOCH
   export CARGO_INCREMENTAL=0
   export RUSTFLAGS="-D warnings --remap-path-prefix=$PWD=/qb --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup"
-  # ring compiles C for the musl target; the host gcc does, as in CI's budgets job.
+  # aws-lc-sys compiles C for the musl target; the host gcc does, as in CI's budgets job.
   env_cc="CC_${target//-/_}"
   if [ -z "${!env_cc:-}" ] && ! command -v "${target%%-*}-linux-musl-gcc" >/dev/null; then
     export "$env_cc=gcc"

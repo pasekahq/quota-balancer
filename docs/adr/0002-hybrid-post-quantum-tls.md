@@ -24,20 +24,21 @@ providers would add aws-lc's C build and several hundred KiB to a binary with a 
 
 ## Decision
 
-1. `crates/qb/src/pq_tls.rs` implements X25519MLKEM768 as a rustls `SupportedKxGroup`: X25519
-   from rustls' `ring` provider, ML-KEM-768 from the pure-Rust RustCrypto crate `ml-kem` (0.3.4 or
-   later: 0.3.3 removed a secret-indexed table lookup from noise sampling, 0.3.4 hardened its
-   equality tests). The wire layout is the
-   draft's and rustls' own: ML-KEM first in both shares and in the secret. The ML-KEM key comes
-   from a 64-byte seed of the provider's random source and is zeroized on drop.
-2. `pq_tls::provider()` is the `ring` provider with that group first. Every ureq agent qb builds
-   for an outbound connection (gateway vendor transport, OAuth client, agent fetcher) uses it
-   through `pq_tls::tls_config()`.
-3. The client sends the hybrid share and an X25519 share in the same `ClientHello`
-   (`hybrid_component`), so a server without the group picks X25519 with no extra round trip and
-   no loss of compatibility.
+Amended 2026-12-16 (#142): the owner moved qb to rustls' `aws-lc-rs` provider. rustls 0.23.48
+deprecates its `ring` provider for lacking post-quantum groups, and ureq 3.6 defaults to
+aws-lc-rs for the same reason. The first version of this decision, qb's own group over `ring`,
+is under "Before #142" below.
+
+1. Every ureq agent qb builds for an outbound connection (gateway vendor transport, OAuth client,
+   agent fetcher) uses `tls::provider()` through `tls::tls_config()` (`crates/qb/src/tls.rs`).
+2. `tls::provider()` is rustls' `aws-lc-rs` provider with the key exchange groups
+   X25519MLKEM768, X25519, secp256r1 and secp384r1, in that order. The group X25519MLKEM768 is
+   aws-lc's (ML-KEM-768 per FIPS 203, X25519, the draft's wire layout); qb implements no group.
+   The order is set by qb: aws-lc-rs' default puts secp384r1 ahead of X25519.
+3. The client sends the hybrid share and an X25519 share in the same `ClientHello`, so a server
+   without the group picks X25519 with no extra round trip and no loss of compatibility.
 4. The certificate verification, the roots, TLS 1.2 support and every other setting stay ureq's
-   defaults.
+   defaults. ureq keeps `rustls-no-provider`: the provider is always named by qb.
 
 ## Consequences
 
@@ -45,14 +46,24 @@ providers would add aws-lc's C build and several hundred KiB to a binary with a 
   Authentication is still ECDSA/RSA certificates: an attacker who can forge those in real time
   can still impersonate a vendor. That needs post-quantum certificates from the vendors' CAs and
   is out of qb's hands.
-- New crates: `ml-kem` and its RustCrypto dependencies (`kem`, `module-lattice`, `hybrid-array`,
-  `sha3`, `keccak` and their helpers); `rustls`, already in the tree through ureq, becomes a
-  direct dependency so qb can name the provider. That makes 13 direct non-workspace
-  dependencies, one over the soft limit of AGENTS.md rule 4, for the reason above.
-- The MSRV rises from 1.85 to 1.87: `ml-kem` 0.3.4 and `ctutils` 0.4.4 or later, whose
-  constant-time masks no longer compile to branches (RUSTSEC-2026-0385), need it; staying on 1.85
-  would pin a crate with that advisory into the key exchange.
-- The group is ours to keep correct until rustls offers it over `ring` or a pure-Rust provider;
-  then `pq_tls.rs` shrinks to choosing that provider. The tests in `crates/qb/tests/pq_tls.rs`
-  run whole handshakes with hybrid and classical peers; the ignored
-  `vendor_endpoints_accept_the_hybrid_group` checks interop with the vendors over the network.
+- The key exchange is maintained upstream (aws-lc, rustls). `ml-kem` and its RustCrypto
+  dependencies leave the tree, and so does `ring`; `rustls` stays a direct dependency so qb can
+  name the provider.
+- New build dependency: `aws-lc-sys` compiles aws-lc's C and assembly with the `cc` toolchain of
+  the musl build (no cmake, no bindgen: its bindings for x86_64 and aarch64 musl are
+  pregenerated). Its licences (ISC, Apache-2.0, MIT, BSD-3-Clause) are already allowed in
+  `deny.toml`.
+- Binary size (static musl x86_64, release profile): SIZE_TBD.
+- The tests in `crates/qb/tests/tls.rs` check the group order and run whole handshakes with
+  hybrid and classical peers; the ignored `vendor_endpoints_accept_the_hybrid_group` checks
+  interop with the vendors over the network.
+
+## Before #142
+
+Until 2026-12-16 qb kept rustls' `ring` provider, because switching providers would add aws-lc's
+C build and several hundred KiB to the binary. `crates/qb/src/pq_tls.rs` implemented
+X25519MLKEM768 as a rustls `SupportedKxGroup`: X25519 from `ring`, ML-KEM-768 from the pure-Rust
+RustCrypto crate `ml-kem` 0.3.4 (0.3.3 removed a secret-indexed table lookup from noise sampling,
+0.3.4 hardened its equality tests), the ML-KEM key from a 64-byte seed of the provider's random
+source, zeroized on drop. That made 13 direct non-workspace dependencies and raised the MSRV from
+1.85 to 1.87 (`ml-kem` 0.3.4 and `ctutils` 0.4.4, RUSTSEC-2026-0385); the MSRV stays 1.87.

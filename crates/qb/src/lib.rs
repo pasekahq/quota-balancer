@@ -23,7 +23,6 @@ pub mod journal;
 mod jsonl;
 pub mod listen;
 pub mod log;
-pub mod pq_tls;
 pub mod rewrite;
 pub mod sandbox;
 pub mod server;
@@ -31,6 +30,7 @@ mod sha256;
 pub mod stream;
 #[cfg(test)]
 mod testdir;
+pub mod tls;
 pub mod units;
 
 /// Socket path used when neither `--socket` nor `QB_SOCKET` is given.
