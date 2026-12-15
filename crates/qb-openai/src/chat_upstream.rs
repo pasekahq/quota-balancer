@@ -270,6 +270,7 @@ struct Turn {
     stop: Option<StopReason>,
     usage: Option<Usage>,
     cost: Option<f64>,
+    model: Option<String>,
 }
 
 impl Turn {
@@ -281,6 +282,9 @@ impl Turn {
         }
         let chunk: ChatChunk = serde_json::from_value(v)
             .map_err(|_| malformed("chunk is not a chat.completion.chunk"))?;
+        if !chunk.model.is_empty() {
+            self.model = Some(chunk.model);
+        }
         for choice in chunk.choices.into_iter().filter(|c| c.index == 0) {
             self.choice(choice, out)?;
         }
@@ -476,5 +480,10 @@ impl Reader {
     /// The cost in USD the usage chunk reported (OpenRouter's `usage.cost`), if any.
     pub fn cost(&self) -> Option<f64> {
         self.turn.cost
+    }
+
+    /// The `model` of the latest chunk that named one: the model that answered.
+    pub fn model(&self) -> Option<&str> {
+        self.turn.model.as_deref()
     }
 }

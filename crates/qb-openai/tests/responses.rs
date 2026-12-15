@@ -184,6 +184,8 @@ fn native_reasoning_streams_its_summary_and_encrypted_content() {
         },
         StreamEvent::Stop {
             reason: StopReason::End,
+            refusal_category: None,
+            model: None,
         },
     ];
     let bytes = encode(&events, ForeignThinking::Drop);
@@ -227,7 +229,11 @@ fn length_and_refusal_stops_are_incomplete() {
     ] {
         let events = [
             StreamEvent::TextDelta { text: "abc".into() },
-            StreamEvent::Stop { reason },
+            StreamEvent::Stop {
+                reason,
+                refusal_category: None,
+                model: None,
+            },
         ];
         let (last, response) = check_responses(&encode(&events, ForeignThinking::Keep));
         assert_eq!(last, "response.incomplete");
@@ -258,7 +264,9 @@ fn an_error_after_the_start_is_an_error_event_and_a_failed_response() {
     assert_eq!(v["message"], "too long");
     assert_eq!(
         enc.push(&StreamEvent::Stop {
-            reason: StopReason::End
+            reason: StopReason::End,
+            refusal_category: None,
+            model: None,
         }),
         Vec::<u8>::new(),
         "nothing after the end"
@@ -506,6 +514,8 @@ fn calls_of_custom_and_tool_search_tools_stream_as_their_own_items() {
         },
         StreamEvent::Stop {
             reason: StopReason::ToolUse,
+            refusal_category: None,
+            model: None,
         },
     ];
     let mut enc = SseEncoder::new("test1", "gpt-5.5", NOW, VENDOR).tools(&req.turn.tools);
@@ -561,6 +571,8 @@ fn namespaced_calls_keep_their_namespace() {
     });
     bytes.extend(enc.push(&StreamEvent::Stop {
         reason: StopReason::ToolUse,
+        refusal_category: None,
+        model: None,
     }));
     let (_, last) = check_responses(&bytes);
     assert_eq!(last["output"][0]["namespace"], "mcp__apps__gmail");

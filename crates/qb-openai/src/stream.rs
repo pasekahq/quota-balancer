@@ -99,6 +99,7 @@ pub struct Translator {
     /// the response ends incomplete for its output token limit, which cut them.
     cut_call: Option<String>,
     finished: Option<StopReason>,
+    model: Option<String>,
 }
 
 pub(crate) fn malformed(what: &str) -> Failure {
@@ -138,6 +139,7 @@ impl Translator {
             refused: false,
             cut_call: None,
             finished: None,
+            model: None,
         }
     }
 
@@ -158,6 +160,9 @@ impl Translator {
         }
         if self.finished.is_some() {
             return Err(malformed("event after the response ended"));
+        }
+        if let Some(r) = ev.response.as_ref().filter(|r| !r.model.is_empty()) {
+            self.model = Some(r.model.clone());
         }
         match kind {
             event::CREATED => {
@@ -450,6 +455,11 @@ impl Translator {
         &self.limits.windows
     }
 
+    /// The `model` of the latest `response` that named one; `None` before any did.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
     fn require_started(&self) -> Result<(), Failure> {
         if self.started {
             Ok(())
@@ -537,6 +547,11 @@ impl Reader {
     /// The quota windows of the response headers.
     pub fn windows(&self) -> &[WindowReport] {
         self.translator.windows()
+    }
+
+    /// The answering model; see [`Translator::model`].
+    pub fn model(&self) -> Option<&str> {
+        self.translator.model()
     }
 }
 

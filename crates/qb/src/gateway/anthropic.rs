@@ -138,6 +138,8 @@ impl Upstream for Anthropic {
             stop,
             windows: reader.windows().to_vec(),
             cost: None,
+            refusal_category: reader.refusal_category().map(str::to_owned),
+            model: reader.model().map(str::to_owned),
         })
     }
 }

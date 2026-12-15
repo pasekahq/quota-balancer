@@ -124,6 +124,54 @@ fn max_tokens_stop() {
     assert_eq!(got.events[1], text("A very long ans"));
 }
 
+/// The stop, the answering model and the refusal category of the stream fixture `name`.
+fn ending(name: &str) -> (StopReason, Option<String>, Option<String>) {
+    let mut reader = Reader::new(VENDOR, RateLimits::default());
+    let mut events = Vec::new();
+    reader.feed(&fixture(name), &mut events).expect("decodes");
+    let stop = reader.finish().expect("message_stop");
+    let model = reader.model().map(str::to_owned);
+    (stop, model, reader.refusal_category().map(str::to_owned))
+}
+
+#[test]
+fn a_refusal_reports_the_category_of_its_stop_details() {
+    assert_eq!(
+        ending("upstream_refusal_cyber.sse"),
+        (
+            StopReason::Refusal,
+            Some("model-a".into()),
+            Some("cyber".into())
+        )
+    );
+}
+
+#[test]
+fn a_refusal_with_a_null_category_reports_none() {
+    assert_eq!(
+        ending("upstream_refusal_no_category.sse"),
+        (StopReason::Refusal, Some("model-a".into()), None)
+    );
+}
+
+#[test]
+fn an_end_turn_reports_the_model_of_message_start_and_no_category() {
+    assert_eq!(
+        ending("upstream_other_model.sse"),
+        (StopReason::End, Some("model-small".into()), None)
+    );
+}
+
+#[test]
+fn stop_details_on_a_stop_other_than_refusal_give_no_category() {
+    let s = String::from_utf8(fixture("upstream_refusal_cyber.sse")).expect("utf-8");
+    let s = s.replace(r#""stop_reason":"refusal""#, r#""stop_reason":"end_turn""#);
+    let mut reader = Reader::new(VENDOR, RateLimits::default());
+    reader.feed(s.as_bytes(), &mut Vec::new()).expect("decodes");
+    assert_eq!(reader.finish(), Ok(StopReason::End));
+    assert_eq!(reader.refusal_category(), None);
+}
+
 /// The tool-use fixture without its second call, the first call's input cut mid-JSON and the
 /// message stopping for `stop`.
 fn cut_tool_use(stop: &str) -> Vec<u8> {

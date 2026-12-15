@@ -479,6 +479,12 @@ pub enum StreamEvent {
     Stop {
         /// Why.
         reason: StopReason,
+        /// The vendor's category of a `refusal`, as it named it; absent when it names none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal_category: Option<String>,
+        /// The model that answered, as the vendor reported it; may differ from `route.model`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// The turn failed.
     Error {

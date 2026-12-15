@@ -572,13 +572,14 @@ impl SseEncoder {
             }
             StreamEvent::Thinking { thinking } => self.thinking(thinking, &mut out),
             StreamEvent::ToolCall { tool_call } => self.tool_call(tool_call, &mut out),
-            StreamEvent::Stop { reason } => {
+            StreamEvent::Stop { reason, .. } => {
                 self.start(&mut out);
                 self.close_text(&mut out);
                 out.extend(event_bytes(&Event::MessageDelta {
                     delta: MessageDeltaBody {
                         stop_reason: Some(stop_reason_name(*reason).into()),
                         stop_sequence: None,
+                        stop_details: None,
                     },
                     usage: wire_usage(self.usage),
                 }));
@@ -736,7 +737,7 @@ impl Assembler {
                 input: Value::Object(tool_call.input.clone()),
                 cache_control: None,
             }),
-            StreamEvent::Stop { reason } => self.stop = Some(*reason),
+            StreamEvent::Stop { reason, .. } => self.stop = Some(*reason),
             StreamEvent::Error { error } => self.error = Some(error.clone()),
         }
     }

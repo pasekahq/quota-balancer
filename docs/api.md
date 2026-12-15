@@ -557,6 +557,20 @@ with the first event:
 earlier one; `stop.reason` is `end`, `tool_use`, `max_tokens` or `refusal`. A stream ends with
 exactly one `stop` or `error`; one that ends without either was cut by a transport failure.
 
+`stop` has two optional fields, each absent when the vendor sent nothing for it:
+
+| Field | Value |
+|---|---|
+| `refusal_category` | with `reason` `refusal` only: the category the vendor's safety layer named, as it named it, an open set such as `cyber`, `bio` or `general_harms`; the Anthropic adapter takes `stop_details.category`; the OpenAI adapters never set it |
+| `model` | the model that answered, as the vendor reported it in its answer: `message_start.model` (Anthropic), `response.model` (Responses), the chunks' `model` (Chat Completions); it may differ from `route.model`, which names the model requested |
+
+```json
+{"type":"stop","reason":"refusal","refusal_category":"cyber","model":"model-large"}
+```
+
+The `/v1/messages`, `/v1/chat/completions` and `/v1/responses` fronts do not pass either field
+on.
+
 The four counts of `usage` are disjoint: `input` is the input tokens neither read from nor
 written to the prompt cache, so the whole input of the attempt is `input + cache_read +
 cache_write`. The Anthropic adapter passes the vendor's `input_tokens`,

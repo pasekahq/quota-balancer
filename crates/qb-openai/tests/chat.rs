@@ -175,7 +175,14 @@ fn finish_reasons_and_no_usage_chunk_unless_asked() {
         (StopReason::MaxTokens, "length"),
         (StopReason::Refusal, "content_filter"),
     ] {
-        let bytes = encode(&[StreamEvent::Stop { reason }], false);
+        let bytes = encode(
+            &[StreamEvent::Stop {
+                reason,
+                refusal_category: None,
+                model: None,
+            }],
+            false,
+        );
         let acc = accumulate(&bytes);
         assert_eq!(acc.finish.as_deref(), Some(want));
         assert_eq!(acc.usage, None);
@@ -206,7 +213,9 @@ fn an_error_after_the_start_is_an_error_chunk_without_done() {
     );
     assert_eq!(
         enc.push(&StreamEvent::Stop {
-            reason: StopReason::End
+            reason: StopReason::End,
+            refusal_category: None,
+            model: None,
         }),
         Vec::<u8>::new(),
         "nothing after the end"
@@ -252,6 +261,8 @@ fn non_streaming_body() {
     calls_only.push(&anthropic_events()[5]);
     calls_only.push(&StreamEvent::Stop {
         reason: StopReason::ToolUse,
+        refusal_category: None,
+        model: None,
     });
     let body = serde_json::to_value(calls_only.finish().expect("finished")).expect("json");
     assert_eq!(body["choices"][0]["message"]["content"], Value::Null);

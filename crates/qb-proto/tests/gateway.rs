@@ -120,7 +120,22 @@ fn stream_events_in_order() {
     assert_eq!(
         last,
         StreamEvent::Stop {
-            reason: StopReason::ToolUse
+            reason: StopReason::ToolUse,
+            refusal_category: None,
+            model: None,
+        }
+    );
+}
+
+#[test]
+fn a_stop_carries_the_refusal_category_and_the_model_that_answered() {
+    let stop: StreamEvent = roundtrip("gateway_stop_refusal.json");
+    assert_eq!(
+        stop,
+        StreamEvent::Stop {
+            reason: StopReason::Refusal,
+            refusal_category: Some("cyber".into()),
+            model: Some("model-a".into()),
         }
     );
 }
@@ -812,6 +827,8 @@ fn every_event() -> [StreamEvent; 7] {
         },
         Stop {
             reason: StopReason::End,
+            refusal_category: None,
+            model: None,
         },
         Error {
             error: GatewayError::new(ErrorClass::Auth, false, text()),

@@ -291,7 +291,11 @@ fn any_event_sequence_encodes_to_valid_streams() {
                 error: qb_proto::GatewayError::new(qb_proto::ErrorClass::Unavailable, true, "cut"),
             }
         } else {
-            StreamEvent::Stop { reason }
+            StreamEvent::Stop {
+                reason,
+                refusal_category: None,
+                model: None,
+            }
         };
         let mut r = responses::SseEncoder::new("h", "m", 1, VENDOR);
         let mut c = chat::SseEncoder::new("h", "m", 1, true);

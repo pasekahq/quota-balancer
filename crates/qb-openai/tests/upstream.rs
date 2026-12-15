@@ -43,6 +43,15 @@ fn usage(input: u64, output: u64, cache_read: u64) -> StreamEvent {
 }
 
 #[test]
+fn a_responses_stream_reports_the_model_of_its_response() {
+    let mut reader = Reader::new(VENDOR, RateLimits::default());
+    let mut events = Vec::new();
+    let fed = reader.feed(&fixture("upstream_model.sse"), &mut events);
+    assert_eq!(fed, Ok(Progress::Finished(StopReason::End)));
+    assert_eq!(reader.model(), Some("model-o-2026-01-01"));
+}
+
+#[test]
 fn text_stream_with_unknown_events_and_comments() {
     let want = vec![
         text("Hello"),

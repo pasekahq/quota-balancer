@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "qb model gateway (C4)",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "description": "The model gateway of quota-balancer, `qb gateway`: one model turn per request on a route alias, streamed as NDJSON events. The gateway picks a login through qbd, holds and refreshes its credential, moves to another login before the client has seen any event, and reports what it observed to qbd. Invariants: thinking blocks of another vendor than the picked one are dropped; tool-call ids pass through unchanged; vendor identity headers and prompt prefixes are added by the gateway, never by the client. Decisions: docs/adr/0001-model-gateway.md; prose contract: docs/api.md."
   },
   "x-transport": {
@@ -1421,7 +1421,7 @@
       },
       "StreamEvent": {
         "type": "object",
-        "description": "One NDJSON line of the turn stream: `type` and the one payload field of that variant (`route`: `route`, `text_delta`: `text`, `thinking`: `thinking`, `tool_call`: `tool_call`, `usage`: `usage`, `stop`: `reason`, `error`: `error`). A stream carries `route`, then any number of `text_delta`, `thinking`, `tool_call` and `usage` events, and ends with exactly one `stop` or `error`; a turn that fails before any vendor answered is one `error` without `route`. A stream that ends without a final event was cut by a transport failure.",
+        "description": "One NDJSON line of the turn stream: `type` and the one payload field of that variant (`route`: `route`, `text_delta`: `text`, `thinking`: `thinking`, `tool_call`: `tool_call`, `usage`: `usage`, `stop`: `reason`, optionally `refusal_category` and `model`, `error`: `error`). A stream carries `route`, then any number of `text_delta`, `thinking`, `tool_call` and `usage` events, and ends with exactly one `stop` or `error`; a turn that fails before any vendor answered is one `error` without `route`. A stream that ends without a final event was cut by a transport failure.",
         "properties": {
           "type": {
             "$ref": "#/components/schemas/EventType"
@@ -1445,6 +1445,14 @@
           "reason": {
             "$ref": "#/components/schemas/StopReason"
           },
+          "refusal_category": {
+            "type": "string",
+            "description": "The vendor's category of a `refusal`, as the vendor named it, e.g. `cyber` (`stop`). An open set; absent for any other reason and when the vendor names none."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model that answered, as the vendor reported it in its answer (`stop`); it may differ from `route.model`, for example a dated snapshot of the requested model. Absent when the vendor reports none."
+          },
           "error": {
             "$ref": "#/components/schemas/Error"
           }
@@ -1453,7 +1461,7 @@
           "type"
         ],
         "additionalProperties": false,
-        "maxProperties": 2,
+        "maxProperties": 4,
         "allOf": [
           {
             "if": {
@@ -1554,7 +1562,13 @@
             "then": {
               "required": [
                 "reason"
-              ]
+              ],
+              "propertyNames": {
+                "pattern": "^(type|reason|refusal_category|model)$"
+              }
+            },
+            "else": {
+              "maxProperties": 2
             }
           },
           {

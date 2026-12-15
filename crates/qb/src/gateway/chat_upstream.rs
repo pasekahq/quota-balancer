@@ -93,6 +93,8 @@ impl Upstream for ChatCompletions {
                 stop,
                 windows: Vec::new(),
                 cost,
+                refusal_category: None,
+                model: reader.model().map(str::to_owned),
             }),
             Err(f) => Err(Failure { cost, ..f }),
         }
