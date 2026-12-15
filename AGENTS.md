@@ -26,6 +26,7 @@ and a JSON `/v1` API over HTTP/1.1 on a unix socket. Design: `docs/design.md`. C
 | `ci/runtime_dir_preserve.sh` | Fails unless a unit's effective `[Service]` `RuntimeDirectoryPreserve` is `yes`; the `systemd-units` job runs it on the gateway unit. |
 | `clients/python/` | `qb_client.py`: single-file stdlib client (Python ≥ 3.9) to copy in; `contract.rs` drives it through `contract_driver.py`, so `cargo test` needs `python3`. |
 | `ci/broad_check.py` | Stdlib-only driver for fmt + clippy + test (`python3 -m ci.broad_check`); external harnesses call this. |
+| `ci/light_check.py` | Stdlib-only light check that compiles nothing (`python3 -m ci.light_check`): `cargo fmt --all --check`, and `cargo metadata --locked` when `Cargo.lock` changed against the merge base with `origin/main`. |
 
 ## Commands (all must pass before you push)
 
