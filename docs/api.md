@@ -61,6 +61,8 @@ candidate declares capabilities, so it filters nothing and the pick is the one w
 `on_behalf_of` names the end client a
 relaying caller such as `qb gateway` picks for: 1 to 128 bytes, else 400 `bad_request`. It is
 kept on the lease and in the journal; no decision, rate limit or report check reads it.
+`run_id` is at most 128 bytes, else 400 `bad_request`; it is kept on the lease and in the
+journal as well.
 
 `logins` is an allow-list of 1 to 32 distinct declared login names, else 400 `bad_request`.
 With it a candidate runs only on the logins of its vendor that are on the list, on the requested

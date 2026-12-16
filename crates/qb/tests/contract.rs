@@ -112,6 +112,11 @@ fn pick_rejects_invalid_requests() {
             "c".repeat(129)
         )
         .as_bytes(),
+        format!(
+            r#"{{"role":"worker","difficulty":1,"run_id":"{}"}}"#,
+            "r".repeat(129)
+        )
+        .as_bytes(),
     ] {
         let (status, resp) = call(&sock, "POST", paths::PICK, Some(body), None).unwrap();
         assert_eq!(status, 400, "{}", String::from_utf8_lossy(body));

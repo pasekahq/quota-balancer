@@ -11,6 +11,12 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+### Security
+
+- `POST /v1/pick` refuses a `run_id` longer than 128 bytes with 400 `bad_request`, as it does an
+  over-long `on_behalf_of`. `qbd` keeps the `run_id` on the lease and in the journal, so a local
+  client sending long ones could grow the daemon past its memory limit.
+
 ## [0.5.1] - 2026-12-16
 
 ### Security

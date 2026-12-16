@@ -130,7 +130,8 @@ pub struct PickRequest {
     /// Expected duration of the task, used for the cost estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_minutes: Option<u32>,
-    /// Caller's id of the run, echoed into the lease and the journal.
+    /// Caller's id of the run, echoed into the lease and the journal; at most [`RUN_ID_MAX`]
+    /// bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     /// End client a relaying caller picks for, echoed into the lease and the journal; at most
@@ -146,6 +147,9 @@ pub struct PickRequest {
 /// Longest accepted [`PickRequest::on_behalf_of`], in bytes.
 pub const ON_BEHALF_OF_MAX: usize = 128;
 
+/// Longest accepted [`PickRequest::run_id`], in bytes.
+pub const RUN_ID_MAX: usize = 128;
+
 /// Most names in [`PickRequest::logins`].
 pub const PICK_LOGINS_MAX: usize = 32;
 
@@ -160,6 +164,8 @@ pub enum PickRequestError {
     EmptyRole,
     /// `on_behalf_of` is empty or longer than [`ON_BEHALF_OF_MAX`] bytes.
     BadOnBehalfOf,
+    /// `run_id` is longer than [`RUN_ID_MAX`] bytes.
+    BadRunId,
     /// `logins` is empty, longer than [`PICK_LOGINS_MAX`], repeats a name or names an
     /// undeclared login.
     BadLogins,
@@ -173,6 +179,7 @@ impl PickRequestError {
             Self::AmbiguousTarget => "`difficulty` and `pin` are mutually exclusive",
             Self::EmptyRole => "`role` must not be empty",
             Self::BadOnBehalfOf => "`on_behalf_of` must be 1 to 128 bytes",
+            Self::BadRunId => "`run_id` must be at most 128 bytes",
             Self::BadLogins => "`logins` must be 1 to 32 distinct declared login names",
         }
     }
@@ -193,6 +200,9 @@ impl PickRequest {
             .is_some_and(|o| o.is_empty() || o.len() > ON_BEHALF_OF_MAX)
         {
             return Err(PickRequestError::BadOnBehalfOf);
+        }
+        if self.run_id.as_ref().is_some_and(|r| r.len() > RUN_ID_MAX) {
+            return Err(PickRequestError::BadRunId);
         }
         if let Some(logins) = &self.logins {
             let repeated = logins
@@ -859,6 +869,20 @@ mod tests {
         assert_eq!(
             with(&"a".repeat(129)).validate(),
             Err(PickRequestError::BadOnBehalfOf)
+        );
+    }
+
+    #[test]
+    fn validate_bounds_run_id() {
+        let with = |id: &str| PickRequest {
+            run_id: Some(id.into()),
+            ..req()
+        };
+        assert_eq!(with("run-0001").validate(), Ok(()));
+        assert_eq!(with(&"r".repeat(128)).validate(), Ok(()));
+        assert_eq!(
+            with(&"r".repeat(129)).validate(),
+            Err(PickRequestError::BadRunId)
         );
     }
 
