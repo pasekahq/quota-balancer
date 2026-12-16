@@ -10,7 +10,7 @@ use qb_proto::{Block, Elsewhere, Role, StopReason, StreamEvent, ToolCall, TurnRe
 use serde_json::Value;
 
 use crate::limits::{Failure, FailureKind, classify_chat_stream_error};
-use crate::request::{AuthMode, BuildError, data_url, identity};
+use crate::request::{AuthMode, BuildError, arguments_json, data_url, identity};
 use crate::sse::{self, Frame};
 use crate::stream::{MAX_BLOCK_BYTES, MAX_OPEN_ITEMS, Progress, call_input, counts, malformed};
 use crate::wire::{
@@ -71,21 +71,21 @@ pub fn headers(
 ///
 /// # Errors
 /// [`BuildError::ImagePath`] for an image given by path.
-pub fn build(req: &TurnRequest, model: &str) -> Result<ChatRequest, BuildError> {
+pub fn build<'a>(req: &'a TurnRequest, model: &str) -> Result<ChatRequest<'a>, BuildError> {
     let mut messages = Vec::with_capacity(req.messages.len() + 1);
     if let Some(system) = system_prompt(req) {
-        messages.push(message("system", Some(ChatContent::Text(system))));
+        messages.push(message("system", Some(ChatContent::Text(system.into()))));
     }
     for m in req.messages.iter().filter(|m| m.role != Role::System) {
-        let mut parts: Vec<ChatPart> = Vec::new();
+        let mut parts: Vec<ChatPart<'a>> = Vec::new();
         let mut calls: Vec<ChatToolCall> = Vec::new();
-        let mut results: Vec<ChatMessage> = Vec::new();
+        let mut results: Vec<ChatMessage<'a>> = Vec::new();
         for b in &m.content {
             match b {
                 Block::Text { text } if text.is_empty() => {}
                 Block::Text { text } => parts.push(ChatPart {
                     kind: "text".into(),
-                    text: Some(text.clone()),
+                    text: Some(text.into()),
                     ..ChatPart::default()
                 }),
                 Block::Image {
@@ -108,12 +108,12 @@ pub fn build(req: &TurnRequest, model: &str) -> Result<ChatRequest, BuildError> 
                     kind: "function".into(),
                     function: FunctionCall {
                         name: name.clone(),
-                        arguments: Value::Object(input.clone()).to_string(),
+                        arguments: arguments_json(input),
                     },
                 }),
                 Block::ToolResult { id, content, .. } => results.push(ChatMessage {
                     tool_call_id: Some(tool_id(id).into_owned()),
-                    ..message("tool", Some(ChatContent::Text(content.clone())))
+                    ..message("tool", Some(ChatContent::Text(content.into())))
                 }),
                 Block::Thinking { .. } => {}
             }
@@ -127,7 +127,11 @@ pub fn build(req: &TurnRequest, model: &str) -> Result<ChatRequest, BuildError> 
             }
             Role::System => {}
             Role::Assistant => {
-                let text: String = parts.into_iter().filter_map(|p| p.text).collect();
+                let mut texts = parts.into_iter().filter_map(|p| p.text);
+                let mut text = texts.next().unwrap_or_default();
+                for more in texts {
+                    text.to_mut().push_str(&more);
+                }
                 if !text.is_empty() || !calls.is_empty() {
                     messages.push(ChatMessage {
                         tool_calls: (!calls.is_empty()).then_some(calls),
@@ -205,7 +209,7 @@ fn system_prompt(req: &TurnRequest) -> Option<String> {
 }
 
 /// The function tools of `req`; a tool of another API follows its `elsewhere`.
-fn chat_tools(req: &TurnRequest) -> Result<Vec<ChatTool>, BuildError> {
+fn chat_tools(req: &TurnRequest) -> Result<Vec<ChatTool<'_>>, BuildError> {
     let mut tools = Vec::with_capacity(req.tools.len());
     for t in &req.tools {
         match t.native.as_ref().map(|n| n.elsewhere) {
@@ -217,8 +221,8 @@ fn chat_tools(req: &TurnRequest) -> Result<Vec<ChatTool>, BuildError> {
             kind: "function".into(),
             function: Some(FunctionDef {
                 name: t.name.clone(),
-                description: Some(t.description.clone()),
-                parameters: Some(t.input_schema.clone()),
+                description: Some(t.description.as_str().into()),
+                parameters: Some(Cow::Borrowed(&t.input_schema)),
                 strict: None,
             }),
         });
@@ -226,7 +230,7 @@ fn chat_tools(req: &TurnRequest) -> Result<Vec<ChatTool>, BuildError> {
     Ok(tools)
 }
 
-fn message(role: &str, content: Option<ChatContent>) -> ChatMessage {
+fn message<'a>(role: &str, content: Option<ChatContent<'a>>) -> ChatMessage<'a> {
     ChatMessage {
         role: role.into(),
         content,

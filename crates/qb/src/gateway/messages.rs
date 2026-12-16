@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use qb_anthropic::front::{Assembler, SseEncoder, decode_request, error_response};
+use qb_anthropic::front::{Assembler, SseEncoder, decode_json, error_response, parse_body};
 use qb_anthropic::wire::ErrorBody;
 use qb_proto::{ErrorClass, GatewayError};
 use zeroize::Zeroizing;
@@ -87,11 +87,15 @@ pub(super) fn turn(
     };
     let id = format!("msg_{}", answer::next_id(unix_now()));
     let route_of = |model: &str| config.route_of_model(model).map(|r| r.alias.clone());
-    let req = match decode_request(&body, &id, &front.vendor, &route_of) {
-        Ok(r) => r,
+    let raw = match parse_body(&body) {
+        Ok(v) => v,
         Err(e) => return reject(&mut stream, None, &e),
     };
     drop(body);
+    let req = match decode_json(raw, &id, &front.vendor, &route_of) {
+        Ok(r) => r,
+        Err(e) => return reject(&mut stream, None, &e),
+    };
     let answer = if req.stream {
         Answer::Stream(SseEncoder::new(&id, &req.model, &front.vendor))
     } else {

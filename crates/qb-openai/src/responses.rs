@@ -5,6 +5,8 @@
 //! The gateway is stateless: `previous_response_id`, `conversation` and item references are
 //! refused, and reasoning travels in the client's history as `encrypted_content`.
 
+use std::borrow::Cow;
+
 use qb_proto::{
     Block, CacheMode, Elsewhere, ErrorClass, GatewayError, Message, NativeApi, NativeTool, Object,
     Role, StopReason, StreamEvent, Thinking, Tool, TurnRequest, Usage,
@@ -70,7 +72,8 @@ pub fn decode_request(
         ))
     })?;
 
-    let (system, messages) = conversation(req.instructions, req.input, native_vendor)?;
+    let instructions = req.instructions.map(Cow::into_owned);
+    let (system, messages) = conversation(instructions, req.input, native_vendor)?;
     let tools = tools(req.tools.unwrap_or_default())?;
 
     let turn = TurnRequest {
@@ -105,7 +108,7 @@ pub fn decode_request(
 /// The system prompt parts and canonical messages of `instructions` and `input`.
 fn conversation(
     instructions: Option<String>,
-    input: Option<Input>,
+    input: Option<Input<'_>>,
     native_vendor: &str,
 ) -> Result<(Vec<String>, Vec<Message>), GatewayError> {
     let mut system: Vec<String> = instructions.into_iter().collect();
@@ -115,7 +118,7 @@ fn conversation(
         None => Vec::new(),
         Some(Input::Text(text)) => vec![Item {
             role: Some("user".into()),
-            content: Some(Content::Text(text)),
+            content: Some(Content::Text(text.into())),
             ..Item::default()
         }],
         Some(Input::Items(items)) => items,
@@ -421,9 +424,9 @@ fn reject_unsupported(req: &CreateResponse) -> Result<(), GatewayError> {
 }
 
 /// The text of content that may hold text and refusal parts only, joined without separator.
-fn text_of(content: Content, at: &str) -> Result<String, GatewayError> {
+fn text_of(content: Content<'_>, at: &str) -> Result<String, GatewayError> {
     match content {
-        Content::Text(s) => Ok(s),
+        Content::Text(s) => Ok(s.into_owned()),
         Content::Parts(parts) => {
             let mut out = String::new();
             for (j, p) in parts.into_iter().enumerate() {
@@ -442,17 +445,21 @@ fn text_of(content: Content, at: &str) -> Result<String, GatewayError> {
     }
 }
 
-fn user_blocks(content: Content, at: &str) -> Result<Vec<Block>, GatewayError> {
+fn user_blocks(content: Content<'_>, at: &str) -> Result<Vec<Block>, GatewayError> {
     match content {
-        Content::Text(text) => Ok(vec![Block::Text { text }]),
+        Content::Text(text) => Ok(vec![Block::Text {
+            text: text.into_owned(),
+        }]),
         Content::Parts(parts) => parts
             .into_iter()
             .enumerate()
             .map(|(j, p)| {
                 let at = format!("{at}.content[{j}]");
                 match (p.kind.as_str(), p.text, p.image_url) {
-                    ("input_text" | "text", Some(text), _) => Ok(Block::Text { text }),
-                    ("input_image", _, Some(url)) => image(&url, &format!("{at}.image_url")),
+                    ("input_text" | "text", Some(text), _) => Ok(Block::Text {
+                        text: text.into_owned(),
+                    }),
+                    ("input_image", _, Some(url)) => image(&url.text(), &format!("{at}.image_url")),
                     ("input_image", _, None) => Err(bad(format!(
                         "`{at}` needs an image_url; stored files are not supported"
                     ))),
@@ -488,7 +495,7 @@ fn thinking_of(item: &Item, native_vendor: &str, at: &str) -> Result<Option<Bloc
 /// The reasoning item (without id) a canonical thinking event is shown as: the vendor's own item
 /// when it comes from `native_vendor`, else one whose `encrypted_content` wraps vendor and
 /// payload.
-pub fn reasoning_item(t: &Thinking, native_vendor: &str) -> Item {
+pub fn reasoning_item(t: &Thinking, native_vendor: &str) -> Item<'static> {
     if t.vendor == native_vendor {
         if let Some(item) = reasoning_from_opaque(&t.opaque) {
             return item;
@@ -532,7 +539,7 @@ pub struct SseEncoder {
     write: bool,
     seq: u64,
     started: bool,
-    items: Vec<Item>,
+    items: Vec<Item<'static>>,
     text: Option<OpenText>,
     usage: Usage,
     done: bool,
@@ -776,12 +783,12 @@ impl SseEncoder {
         );
         self.emit(
             ResponseEvent {
-                part: Some(output_text(&text)),
+                part: Some(output_text(text.clone())),
                 ..text_ev(event::CONTENT_PART_DONE)
             },
             out,
         );
-        let item = message_item(&id, "completed", vec![output_text(&text)]);
+        let item = message_item(&id, "completed", vec![output_text(text)]);
         self.emit(
             item_event(event::OUTPUT_ITEM_DONE, index, item.clone()),
             out,
@@ -818,7 +825,7 @@ impl SseEncoder {
                 summary_index: Some(j),
                 part: Some(Part {
                     kind: "summary_text".into(),
-                    text: Some(text.into()),
+                    text: Some(text.to_owned().into()),
                     ..Part::default()
                 }),
                 ..ResponseEvent::of(kind)
@@ -948,7 +955,7 @@ impl SseEncoder {
 
 impl SseEncoder {
     /// One output item without deltas: `output_item.added`, then `output_item.done`.
-    fn whole_item(&mut self, added: Item, done: Item, out: &mut Vec<u8>) {
+    fn whole_item(&mut self, added: Item<'static>, done: Item<'static>, out: &mut Vec<u8>) {
         let index = self.next_index();
         self.emit(item_event(event::OUTPUT_ITEM_ADDED, index, added), out);
         self.emit(
@@ -959,7 +966,7 @@ impl SseEncoder {
     }
 }
 
-fn item_event(kind: &str, index: u32, item: Item) -> ResponseEvent {
+fn item_event(kind: &str, index: u32, item: Item<'static>) -> ResponseEvent {
     ResponseEvent {
         output_index: Some(index),
         item: Some(item),
@@ -967,7 +974,7 @@ fn item_event(kind: &str, index: u32, item: Item) -> ResponseEvent {
     }
 }
 
-fn message_item(id: &str, status: &str, content: Vec<Part>) -> Item {
+fn message_item(id: &str, status: &str, content: Vec<Part<'static>>) -> Item<'static> {
     Item {
         kind: Some("message".into()),
         id: Some(id.into()),

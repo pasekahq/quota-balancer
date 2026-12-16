@@ -6,11 +6,10 @@ use std::collections::HashMap;
 use std::fmt;
 
 use qb_proto::{Block, CacheMode, Effort, Elsewhere, MediaType, Role, TurnRequest};
-use serde_json::Value;
 
 use crate::wire::{
     CacheControl, Content, ContentBlock, CreateMessage, ImageSource, MessageParam, OutputConfig,
-    System, TextBlock, TextKind, ThinkingConfig, ToolParam, ToolResultContent,
+    System, TextBlock, TextKind, ThinkingConfig, ToolInput, ToolParam, ToolResultContent,
 };
 
 /// Every vendor-identity value the adapter sends, in one place.
@@ -168,11 +167,11 @@ const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// # Errors
 /// [`BuildError::Image`] when `load` fails, [`BuildError::Tool`] for a tool whose `elsewhere`
 /// is `refuse`.
-pub fn build(
-    req: &TurnRequest,
+pub fn build<'a>(
+    req: &'a TurnRequest,
     at: &Target<'_>,
     load: &mut dyn FnMut(&str) -> Option<String>,
-) -> Result<CreateMessage, BuildError> {
+) -> Result<CreateMessage<'a>, BuildError> {
     let mut messages = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
         let mut blocks = Vec::with_capacity(m.content.len());
@@ -204,7 +203,7 @@ pub fn build(
     if let Some(s) = req.system.as_deref().filter(|s| !s.is_empty()) {
         system.push(text_block(s));
     }
-    system.extend(lifted.iter().map(|s| text_block(s)));
+    system.extend(lifted.into_iter().map(text_block));
 
     let renamed = wire_tool_names(req, at.auth);
     if !renamed.is_empty() {
@@ -229,8 +228,8 @@ pub fn build(
         }
         tools.push(ToolParam {
             name: renamed.get(&t.name).unwrap_or(&t.name).clone(),
-            description: Some(t.description.clone()),
-            input_schema: t.input_schema.clone(),
+            description: Some(t.description.as_str().into()),
+            input_schema: Cow::Borrowed(&t.input_schema),
             cache_control: None,
         });
     }
@@ -289,9 +288,9 @@ pub fn takes_system_messages(model: &str) -> bool {
 /// Keeps each run of system messages where the vendor accepts one (when `in_place`), right after
 /// a `user` message and followed by an `assistant` message or the end, and takes every other run
 /// out, returning its text, in order, for the system prompt.
-fn lift_misplaced_system(messages: &mut Vec<MessageParam>, in_place: bool) -> Vec<String> {
+fn lift_misplaced_system(messages: &mut Vec<MessageParam<'_>>, in_place: bool) -> Vec<String> {
     let mut lifted = Vec::new();
-    let mut out: Vec<MessageParam> = Vec::with_capacity(messages.len());
+    let mut out: Vec<MessageParam<'_>> = Vec::with_capacity(messages.len());
     let mut all = std::mem::take(messages).into_iter().peekable();
     while let Some(m) = all.next() {
         if m.role != "system" {
@@ -312,7 +311,7 @@ fn lift_misplaced_system(messages: &mut Vec<MessageParam>, in_place: bool) -> Ve
                     let text: Vec<&str> = blocks
                         .iter()
                         .filter_map(|b| match b {
-                            ContentBlock::Text { text, .. } => Some(text.as_str()),
+                            ContentBlock::Text { text, .. } => Some(text.as_ref()),
                             _ => None,
                         })
                         .collect();
@@ -344,7 +343,7 @@ fn tool_call_lacks_thinking(messages: &[MessageParam]) -> bool {
     calls && !starts_thinking
 }
 
-fn text_block(text: &str) -> TextBlock {
+fn text_block<'a>(text: impl Into<Cow<'a, str>>) -> TextBlock<'a> {
     TextBlock {
         kind: TextKind::Text,
         text: text.into(),
@@ -372,15 +371,15 @@ pub fn media_type_name(m: MediaType) -> &'static str {
     }
 }
 
-fn block(
-    b: &Block,
+fn block<'a>(
+    b: &'a Block,
     vendor: &str,
     load: &mut dyn FnMut(&str) -> Option<String>,
-) -> Result<Option<ContentBlock>, BuildError> {
+) -> Result<Option<ContentBlock<'a>>, BuildError> {
     Ok(Some(match b {
         Block::Text { text } if text.is_empty() => return Ok(None),
         Block::Text { text } => ContentBlock::Text {
-            text: text.clone(),
+            text: text.into(),
             cache_control: None,
         },
         Block::Image {
@@ -389,8 +388,8 @@ fn block(
             base64,
         } => {
             let data = match (base64, path) {
-                (Some(b), _) => b.clone(),
-                (None, Some(p)) => load(p).ok_or_else(|| BuildError::Image(p.clone()))?,
+                (Some(b), _) => Cow::Borrowed(b.as_str()),
+                (None, Some(p)) => load(p).ok_or_else(|| BuildError::Image(p.clone()))?.into(),
                 (None, None) => return Err(BuildError::Image(String::new())),
             };
             ContentBlock::Image {
@@ -404,7 +403,7 @@ fn block(
         Block::ToolUse { id, name, input } => ContentBlock::ToolUse {
             id: tool_id(id).into_owned(),
             name: name.clone(),
-            input: Value::Object(input.clone()),
+            input: ToolInput::Borrowed(input),
             cache_control: None,
         },
         Block::ToolResult {
@@ -415,7 +414,7 @@ fn block(
         } => ContentBlock::ToolResult {
             tool_use_id: tool_id(id).into_owned(),
             content: Some(if parts.is_empty() {
-                ToolResultContent::Text(content.clone())
+                ToolResultContent::Text(content.into())
             } else {
                 let mut blocks = Vec::with_capacity(parts.len());
                 for p in parts {
@@ -468,7 +467,7 @@ pub fn tool_id(id: &str) -> Cow<'_, str> {
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// The Anthropic thinking block an opaque payload of this adapter holds: the block's own JSON.
-pub fn thinking_from_opaque(opaque: &str) -> Option<ContentBlock> {
+pub fn thinking_from_opaque(opaque: &str) -> Option<ContentBlock<'static>> {
     match serde_json::from_str(opaque).ok()? {
         b @ (ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }) => Some(b),
         _ => None,
@@ -521,7 +520,7 @@ pub fn place_cache_breakpoints(body: &mut CreateMessage, mark: &CacheControl) {
 fn mark_message(m: &mut MessageParam, mark: &CacheControl) {
     if let Content::Text(text) = &mut m.content {
         m.content = Content::Blocks(vec![ContentBlock::Text {
-            text: std::mem::take(text),
+            text: std::mem::take(text).into(),
             cache_control: None,
         }]);
     }

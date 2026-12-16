@@ -3,6 +3,8 @@
 //! SSE byte stream ([`SseEncoder`]) or one response body ([`Assembler`]); a canonical error
 //! becomes an Anthropic error answer ([`error_response`]).
 
+use std::borrow::Cow;
+
 use qb_proto::{
     Block, CacheMode, Effort, ErrorClass, GatewayError, MediaType, Message, Object, Role,
     StopReason, StreamEvent, Thinking, Tool, TurnRequest, Usage,
@@ -15,7 +17,7 @@ use crate::sse;
 use crate::stream::stop_reason_name;
 use crate::wire::{
     Content, ContentBlock, CreateMessage, Delta, ErrorBody, Event, MessageDeltaBody,
-    MessageResponse, System, ToolResultContent, WireUsage,
+    MessageResponse, System, ToolInput, ToolResultContent, WireUsage,
 };
 
 /// Prefix of a `redacted_thinking` payload that carries another vendor's thinking block, so a
@@ -77,8 +79,28 @@ pub fn decode_request(
     native_vendor: &str,
     route_of: &dyn Fn(&str) -> Option<String>,
 ) -> Result<FrontRequest, GatewayError> {
-    let raw: Value =
-        serde_json::from_slice(body).map_err(|e| bad(format!("body is not JSON: {e}")))?;
+    decode_json(parse_body(body)?, request_id, native_vendor, route_of)
+}
+
+/// The JSON of a Messages request body, the first step of [`decode_request`]: a caller that takes
+/// the steps apart can free the body between them.
+///
+/// # Errors
+/// A `bad_request` error for a body that is not JSON.
+pub fn parse_body(body: &[u8]) -> Result<Value, GatewayError> {
+    serde_json::from_slice(body).map_err(|e| bad(format!("body is not JSON: {e}")))
+}
+
+/// The canonical turn of the JSON `raw` of a Messages request; see [`decode_request`].
+///
+/// # Errors
+/// Those of [`decode_request`].
+pub fn decode_json(
+    raw: Value,
+    request_id: &str,
+    native_vendor: &str,
+    route_of: &dyn Fn(&str) -> Option<String>,
+) -> Result<FrontRequest, GatewayError> {
     let cache = cache_mode(&raw);
     let req: CreateMessage = serde_json::from_value(raw)
         .map_err(|e| bad(format!("body is not a Messages request: {e}")))?;
@@ -127,8 +149,8 @@ pub fn decode_request(
             .into_iter()
             .map(|t| Tool {
                 name: t.name,
-                description: t.description.unwrap_or_default(),
-                input_schema: t.input_schema,
+                description: t.description.unwrap_or_default().into_owned(),
+                input_schema: t.input_schema.into_owned(),
                 native: None,
             })
             .collect(),
@@ -279,7 +301,9 @@ fn media_type(s: &str) -> Option<MediaType> {
 
 fn canonical_block(b: ContentBlock, native_vendor: &str, at: &str) -> Result<Block, GatewayError> {
     Ok(match b {
-        ContentBlock::Text { text, .. } => Block::Text { text },
+        ContentBlock::Text { text, .. } => Block::Text {
+            text: text.into_owned(),
+        },
         ContentBlock::Image { source, .. } => match source {
             crate::wire::ImageSource::Base64 {
                 media_type: m,
@@ -288,7 +312,7 @@ fn canonical_block(b: ContentBlock, native_vendor: &str, at: &str) -> Result<Blo
                 media_type: media_type(&m)
                     .ok_or_else(|| bad(format!("`{at}` has unsupported media type `{m}`")))?,
                 path: None,
-                base64: Some(data),
+                base64: Some(data.into_owned()),
             },
             crate::wire::ImageSource::Other => {
                 return Err(bad(format!("`{at}` needs a base64 image source")));
@@ -300,8 +324,11 @@ fn canonical_block(b: ContentBlock, native_vendor: &str, at: &str) -> Result<Blo
             id,
             name,
             input: match input {
-                Value::Object(m) => m,
-                _ => return Err(bad(format!("`{at}.input` is not an object"))),
+                ToolInput::Owned(Value::Object(m)) => m,
+                ToolInput::Borrowed(m) => m.clone(),
+                ToolInput::Owned(_) => {
+                    return Err(bad(format!("`{at}.input` is not an object")));
+                }
             },
         },
         ContentBlock::ToolResult {
@@ -312,7 +339,7 @@ fn canonical_block(b: ContentBlock, native_vendor: &str, at: &str) -> Result<Blo
         } => {
             let (content, parts) = match content {
                 None => (String::new(), Vec::new()),
-                Some(ToolResultContent::Text(s)) => (s, Vec::new()),
+                Some(ToolResultContent::Text(s)) => (s.into_owned(), Vec::new()),
                 Some(ToolResultContent::Blocks(blocks)) => tool_output(blocks, at)?,
             };
             Block::ToolResult {
@@ -360,7 +387,7 @@ fn tool_output(blocks: Vec<ContentBlock>, at: &str) -> Result<(String, Vec<Block
     let mut parts = Vec::with_capacity(blocks.len());
     for (k, b) in blocks.into_iter().enumerate() {
         let text = match b {
-            ContentBlock::Text { text, .. } => text,
+            ContentBlock::Text { text, .. } => text.into_owned(),
             ContentBlock::ToolReference { tool_name, name } => {
                 loaded(tool_name.or(name).as_deref())
             }
@@ -381,7 +408,7 @@ fn tool_output(blocks: Vec<ContentBlock>, at: &str) -> Result<(String, Vec<Block
                 parts.push(Block::Image {
                     media_type,
                     path: None,
-                    base64: Some(data),
+                    base64: Some(data.into_owned()),
                 });
                 continue;
             }
@@ -417,7 +444,7 @@ fn loaded(name: Option<&str>) -> String {
 
 /// The Anthropic block a canonical thinking event is shown as: the vendor's own block when it
 /// comes from `native_vendor`, else a `redacted_thinking` block wrapping vendor and payload.
-pub fn thinking_block(t: &Thinking, native_vendor: &str) -> ContentBlock {
+pub fn thinking_block(t: &Thinking, native_vendor: &str) -> ContentBlock<'static> {
     if t.vendor == native_vendor {
         if let Some(block) = thinking_from_opaque(&t.opaque) {
             return block;
@@ -438,7 +465,7 @@ fn shown_thinking(
     t: &Thinking,
     native_vendor: &str,
     policy: ForeignThinking,
-) -> Option<ContentBlock> {
+) -> Option<ContentBlock<'static>> {
     match thinking_block(t, native_vendor) {
         ContentBlock::RedactedThinking { data }
             if policy == ForeignThinking::Drop && data.starts_with(FOREIGN_THINKING) =>
@@ -557,7 +584,7 @@ impl SseEncoder {
                 } else {
                     let i = self.open_block(
                         ContentBlock::Text {
-                            text: String::new(),
+                            text: Cow::Borrowed(""),
                             cache_control: None,
                         },
                         &mut out,
@@ -641,7 +668,7 @@ impl SseEncoder {
             ContentBlock::ToolUse {
                 id: tool_call.id.clone(),
                 name: tool_call.name.clone(),
-                input: Value::Object(Object::new()),
+                input: ToolInput::Owned(Value::Object(Object::new())),
                 cache_control: None,
             },
             out,
@@ -664,7 +691,7 @@ impl SseEncoder {
         }
     }
 
-    fn open_block(&mut self, block: ContentBlock, out: &mut Vec<u8>) -> u32 {
+    fn open_block(&mut self, block: ContentBlock<'static>, out: &mut Vec<u8>) -> u32 {
         let index = self.next_index;
         self.next_index += 1;
         out.extend(event_bytes(&Event::ContentBlockStart {
@@ -722,9 +749,9 @@ impl Assembler {
             StreamEvent::Route { .. } => {}
             StreamEvent::Usage { usage } => self.usage = *usage,
             StreamEvent::TextDelta { text } => match content.last_mut() {
-                Some(ContentBlock::Text { text: t, .. }) => t.push_str(text),
+                Some(ContentBlock::Text { text: t, .. }) => t.to_mut().push_str(text),
                 _ => content.push(ContentBlock::Text {
-                    text: text.clone(),
+                    text: text.clone().into(),
                     cache_control: None,
                 }),
             },
@@ -734,7 +761,7 @@ impl Assembler {
             StreamEvent::ToolCall { tool_call } => content.push(ContentBlock::ToolUse {
                 id: tool_call.id.clone(),
                 name: tool_call.name.clone(),
-                input: Value::Object(tool_call.input.clone()),
+                input: ToolInput::Owned(Value::Object(tool_call.input.clone())),
                 cache_control: None,
             }),
             StreamEvent::Stop { reason, .. } => self.stop = Some(*reason),

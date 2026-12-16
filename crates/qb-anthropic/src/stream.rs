@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::limits::{Failure, FailureKind, RateLimits, classify_stream_error};
 use crate::request::thinking_to_opaque;
 use crate::sse::{self, Frame};
-use crate::wire::{ContentBlock, Delta, Event, WireUsage};
+use crate::wire::{ContentBlock, Delta, Event, ToolInput, WireUsage};
 
 /// Bound of the bytes one open block accumulates (tool input JSON, thinking text and signature).
 /// About 190 000 characters, beyond the longest output a model writes into one block.
@@ -240,7 +240,9 @@ impl Translator {
         let open = match content_block {
             ContentBlock::Text { text, .. } => {
                 if !text.is_empty() {
-                    out.push(StreamEvent::TextDelta { text });
+                    out.push(StreamEvent::TextDelta {
+                        text: text.into_owned(),
+                    });
                 }
                 Open::Text
             }
@@ -250,7 +252,9 @@ impl Translator {
                 id,
                 name,
                 json: match input {
-                    Value::Object(m) if !m.is_empty() => Value::Object(m).to_string(),
+                    ToolInput::Owned(Value::Object(m)) if !m.is_empty() => {
+                        Value::Object(m).to_string()
+                    }
                     _ => String::new(),
                 },
             },

@@ -235,9 +235,10 @@ size and static linking of the musl release binary. The acceptance lane,
 - `qb gateway` with its default caps and loopback listener, a daemon, and a scripted vendor on
   loopback port 443, the only port the gateway's sandbox connects to: it fails on an idle
   gateway `VmHWM` above 4096 kB, on a `VmHWM` above 4096 kB + 1 MiB + twice the request body
-  after 20 turns of a 1 MiB body, on any context switch of an idle gateway over 10 s, and on a
-  p99 above 5 ms from the client's connect to the vendor holding the upstream request over 300
-  turns.
+  after 20 turns of a 1 MiB body or one turn with an image of 5 MB in base64, on an `RssAnon`
+  above 1 MiB + twice that image's body while the vendor has not answered, on any context switch
+  of an idle gateway over 10 s, and on a p99 above 5 ms from the client's connect to the vendor
+  holding the upstream request over 300 turns.
 
 These tests are timing-bound and `#[ignore]`d, so `cargo test --workspace` skips them. The binary
 comes from `QB_ACCEPTANCE_BIN`, an absolute path, or else the cargo-built one. The gateway cases
