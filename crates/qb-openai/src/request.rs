@@ -5,13 +5,14 @@
 //! (`chatgpt_oauth`, the endpoint the Codex CLI uses); the body is the same apart from
 //! `max_output_tokens`, which the subscription endpoint refuses.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use qb_proto::{Block, Effort, MediaType, NativeApi, Role, Tool, TurnRequest};
 use serde_json::Value;
 
 use crate::wire::{
-    Content, CreateResponse, Item, Part, ReasoningConfig, ResponseTool, SummaryPart,
+    Content, CreateResponse, Item, Part, ReasoningConfig, ResponseTool, SummaryPart, Url,
 };
 
 /// Every vendor-identity value the adapter sends, in one place.
@@ -223,8 +224,11 @@ pub fn media_type_name(m: MediaType) -> &'static str {
 }
 
 /// A `data:` URL of base64 image bytes.
-pub fn data_url(media_type: MediaType, base64: &str) -> String {
-    format!("data:{};base64,{base64}", media_type_name(media_type))
+pub fn data_url(media_type: MediaType, base64: &str) -> Url<'_> {
+    Url::Data {
+        media_type: media_type_name(media_type),
+        base64,
+    }
 }
 
 /// The upstream body of `req` on `at`, always streaming and never stored.
@@ -236,7 +240,7 @@ pub fn data_url(media_type: MediaType, base64: &str) -> String {
 ///
 /// # Errors
 /// [`BuildError::ImagePath`] for an image given by path.
-pub fn build(req: &TurnRequest, at: &Target<'_>) -> Result<CreateResponse, BuildError> {
+pub fn build<'a>(req: &'a TurnRequest, at: &Target<'_>) -> Result<CreateResponse<'a>, BuildError> {
     let input = input_items(req, at.vendor)?;
     let effort = req
         .effort
@@ -262,8 +266,12 @@ pub fn build(req: &TurnRequest, at: &Target<'_>) -> Result<CreateResponse, Build
     Ok(CreateResponse {
         model: at.model.into(),
         instructions: match at.auth {
-            AuthMode::ChatgptOauth => Some(req.system.clone().unwrap_or_default()),
-            AuthMode::ApiKey => req.system.clone().filter(|s| !s.is_empty()),
+            AuthMode::ChatgptOauth => Some(req.system.as_deref().unwrap_or_default().into()),
+            AuthMode::ApiKey => req
+                .system
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(Cow::Borrowed),
         },
         input: Some(crate::wire::Input::Items(input)),
         tools: has_tools.then_some(tools),
@@ -289,7 +297,7 @@ pub fn build(req: &TurnRequest, at: &Target<'_>) -> Result<CreateResponse, Build
 
 /// The input items of the conversation, in order. Calls of a declared `custom` or
 /// `tool_search` tool and their results take that tool's item types.
-fn input_items(req: &TurnRequest, vendor: &str) -> Result<Vec<Item>, BuildError> {
+fn input_items<'a>(req: &'a TurnRequest, vendor: &str) -> Result<Vec<Item<'a>>, BuildError> {
     let kind_of = |name: &str| {
         req.tools
             .iter()
@@ -298,20 +306,20 @@ fn input_items(req: &TurnRequest, vendor: &str) -> Result<Vec<Item>, BuildError>
             .map(str::to_owned)
     };
     let mut call_kinds: Vec<(String, String)> = Vec::new();
-    let mut input: Vec<Item> = Vec::with_capacity(req.messages.len());
+    let mut input: Vec<Item<'a>> = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
         let role = match m.role {
             Role::User => "user",
             Role::Assistant => "assistant",
             Role::System => "developer",
         };
-        let mut parts: Vec<Part> = Vec::new();
+        let mut parts: Vec<Part<'a>> = Vec::new();
         for b in &m.content {
             match b {
                 Block::Text { text } if text.is_empty() => {}
                 Block::Text { text } => parts.push(match m.role {
-                    Role::User | Role::System => text_part("input_text", text),
-                    Role::Assistant => output_text(text),
+                    Role::User | Role::System => text_part("input_text", text.as_str()),
+                    Role::Assistant => output_text(text.as_str()),
                 }),
                 Block::Image {
                     media_type,
@@ -367,7 +375,7 @@ fn input_items(req: &TurnRequest, vendor: &str) -> Result<Vec<Item>, BuildError>
 }
 
 /// The input item of a tool call, by the Responses type `kind` of the tool it calls.
-fn call_item(kind: Option<&str>, id: &str, name: &str, args: &qb_proto::Object) -> Item {
+fn call_item(kind: Option<&str>, id: &str, name: &str, args: &qb_proto::Object) -> Item<'static> {
     let (namespace, name) = split_namespace(name);
     match kind {
         Some("custom") => Item {
@@ -391,7 +399,7 @@ fn call_item(kind: Option<&str>, id: &str, name: &str, args: &qb_proto::Object) 
             call_id: Some(id.into()),
             name: Some(name),
             namespace,
-            arguments: Some(Value::String(Value::Object(args.clone()).to_string())),
+            arguments: Some(Value::String(arguments_json(args))),
             ..Item::default()
         },
     }
@@ -399,7 +407,7 @@ fn call_item(kind: Option<&str>, id: &str, name: &str, args: &qb_proto::Object) 
 
 /// The input item of a tool result, by the Responses type `kind` of the tool whose call it
 /// answers; a `tool_search` result is the loaded tools as a JSON array.
-fn result_item(kind: Option<&str>, id: &str, content: &str) -> Item {
+fn result_item<'a>(kind: Option<&str>, id: &str, content: &'a str) -> Item<'a> {
     match kind {
         Some("custom") => Item {
             kind: Some("custom_tool_call_output".into()),
@@ -429,11 +437,16 @@ fn result_item(kind: Option<&str>, id: &str, content: &str) -> Item {
 pub fn custom_input(args: &qb_proto::Object) -> String {
     match args.get(CUSTOM_INPUT) {
         Some(Value::String(s)) if args.len() == 1 => s.clone(),
-        _ => Value::Object(args.clone()).to_string(),
+        _ => arguments_json(args),
     }
 }
 
-fn text_part(kind: &str, text: &str) -> Part {
+/// Tool arguments as JSON text.
+pub(crate) fn arguments_json(args: &qb_proto::Object) -> String {
+    serde_json::to_string(args).unwrap_or_default()
+}
+
+fn text_part<'a>(kind: &str, text: impl Into<Cow<'a, str>>) -> Part<'a> {
     Part {
         kind: kind.into(),
         text: Some(text.into()),
@@ -442,14 +455,14 @@ fn text_part(kind: &str, text: &str) -> Part {
 }
 
 /// An `output_text` part with no annotations.
-pub(crate) fn output_text(text: &str) -> Part {
+pub(crate) fn output_text<'a>(text: impl Into<Cow<'a, str>>) -> Part<'a> {
     Part {
         annotations: Some(Vec::new()),
         ..text_part("output_text", text)
     }
 }
 
-fn flush(input: &mut Vec<Item>, role: &str, parts: &mut Vec<Part>) {
+fn flush<'a>(input: &mut Vec<Item<'a>>, role: &str, parts: &mut Vec<Part<'a>>) {
     if parts.is_empty() {
         return;
     }
@@ -463,14 +476,14 @@ fn flush(input: &mut Vec<Item>, role: &str, parts: &mut Vec<Part>) {
 
 /// The reasoning item an opaque payload of this adapter holds: `type`, `summary` and
 /// `encrypted_content`, without id or status. `None` for any other payload.
-pub fn reasoning_from_opaque(opaque: &str) -> Option<Item> {
-    let item: Item = serde_json::from_str(opaque).ok()?;
+pub fn reasoning_from_opaque(opaque: &str) -> Option<Item<'static>> {
+    let item: Item<'_> = serde_json::from_str(opaque).ok()?;
     normal_reasoning(&item)
 }
 
 /// A reasoning item reduced to what the vendor needs back: `type`, `summary` and
 /// `encrypted_content`. `None` when it is not a reasoning item or has no encrypted content.
-pub fn normal_reasoning(item: &Item) -> Option<Item> {
+pub fn normal_reasoning(item: &Item<'_>) -> Option<Item<'static>> {
     if item.kind.as_deref() != Some("reasoning") {
         return None;
     }
@@ -494,6 +507,6 @@ pub fn normal_reasoning(item: &Item) -> Option<Item> {
 
 /// The opaque payload of a reasoning item: its normal form as JSON; `None` when the item has no
 /// encrypted content and so cannot be passed back.
-pub fn reasoning_to_opaque(item: &Item) -> Option<String> {
+pub fn reasoning_to_opaque(item: &Item<'_>) -> Option<String> {
     serde_json::to_string(&normal_reasoning(item)?).ok()
 }

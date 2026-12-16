@@ -531,6 +531,59 @@ fn gateway_peak_rss_stays_within_budget_idle_and_per_turn() {
     assert!(hwm <= bound, "gateway VmHWM {hwm} kB > {bound} kB");
 }
 
+/// Base64 bytes of the image of the turn below, the largest the Anthropic API takes.
+const IMAGE_BYTES: usize = 5_000_000;
+
+#[test]
+#[ignore = "acceptance lane, run by the budgets CI job"]
+fn an_image_turn_holds_at_most_two_copies_of_its_body() {
+    let gw = Gateway::start("acc-gw-image");
+    let body = json!({
+        "route": "chat",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "What is this?"},
+            {"type": "image", "media_type": "image/jpeg", "base64": "A".repeat(IMAGE_BYTES)},
+        ]}],
+        "max_tokens": 64,
+        "request_id": "turn-image",
+    })
+    .to_string();
+    let body_kb = (body.len() as u64).div_ceil(1024);
+    let (open, gate) = std::sync::mpsc::channel();
+    let sse = fixture_of("qb-anthropic", "upstream_text.sse");
+    let head = vec![("content-type".to_owned(), "text/event-stream".to_owned())];
+    gw.vendor
+        .answer(Answer::Gated(gate, Box::new(Answer::Full(200, head, sse))));
+    let waiting = std::thread::scope(|s| {
+        let turn = s.spawn(|| {
+            let body = Some(body.as_bytes());
+            call(&gw.sock, "POST", paths::MODEL_TURN, body, None).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while gw.vendor.received().is_empty() {
+            assert!(Instant::now() < deadline, "no upstream request");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waiting = status_kb(gw.pid(), "RssAnon:");
+        open.send(()).unwrap();
+        assert_eq!(turn.join().unwrap().0, 200);
+        waiting
+    });
+    let hwm = status_kb(gw.pid(), "VmHWM:");
+    let most = TURN_KB + 2 * body_kb;
+    eprintln!(
+        "acceptance: gateway with an image turn of {body_kb} kB: RssAnon {waiting} kB while the \
+         vendor thinks (budget {most} kB), VmHWM {hwm} kB (budget {} kB)",
+        MAX_HWM_KB + most
+    );
+    assert!(waiting <= most, "gateway RssAnon {waiting} kB > {most} kB");
+    assert!(
+        hwm <= MAX_HWM_KB + most,
+        "gateway VmHWM {hwm} kB > {} kB",
+        MAX_HWM_KB + most
+    );
+}
+
 #[test]
 #[ignore = "acceptance lane, run by the budgets CI job"]
 fn an_idle_gateway_with_its_loopback_listener_does_not_wake_up() {

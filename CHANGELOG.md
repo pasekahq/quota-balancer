@@ -19,6 +19,9 @@ made and verified is in [docs/release.md](docs/release.md).
   while the vendor answers; a batch submit frees the client's body too; a route that ignores the
   client's effort and a conversation with another vendor's `thinking` no longer copy the turn. The
   requests to the vendors are the same bytes.
+- `qb gateway` builds a vendor request from borrowed texts, images, tool results and schemas instead
+  of a second copy of the turn, and `/v1/messages` frees the client's body once it is parsed. A turn
+  takes about twice its body at the peak, not three times.
 
 ## [0.5.1] - 2026-12-16
 

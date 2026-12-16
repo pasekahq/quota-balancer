@@ -7,8 +7,14 @@
 //! Items, parts and events are flat structs with a `type` string and optional fields rather than
 //! tagged enums: decoding stays lenient (unknown fields and types pass through), and the code stays
 //! small. Absent optional fields are not serialised, except where OpenAI always writes `null`.
+//!
+//! A request upstream borrows its texts, images and schemas from the canonical turn, whose copy
+//! would double the memory of a large turn; a decoded message owns them.
 
-use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use qb_proto::Object;
@@ -58,14 +64,14 @@ impl ErrorBody {
 /// `POST /v1/chat/completions` request body. Fields the gateway rejects when set are declared so
 /// that the front can name them.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ChatRequest {
+pub struct ChatRequest<'a> {
     /// Model; the route alias on the front.
     pub model: String,
     /// Conversation, oldest first.
-    pub messages: Vec<ChatMessage>,
+    pub messages: Vec<ChatMessage<'a>>,
     /// Tools the model may call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<ChatTool>>,
+    pub tools: Option<Vec<ChatTool<'a>>>,
     /// `auto`, `none`, `required` or a named function.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,
@@ -120,12 +126,12 @@ pub struct StreamOptions {
 
 /// One chat message, in a request or as a response's `choices[].message`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ChatMessage {
+pub struct ChatMessage<'a> {
     /// `system`, `developer`, `user`, `assistant` or `tool`.
     pub role: String,
     /// A string or parts; `null` for an assistant message with tool calls only.
     #[serde(default)]
-    pub content: Option<ChatContent>,
+    pub content: Option<ChatContent<'a>>,
     /// Participant name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -143,35 +149,80 @@ pub struct ChatMessage {
 /// Chat message content: a string or parts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ChatContent {
+pub enum ChatContent<'a> {
     /// Plain text.
-    Text(String),
+    Text(Cow<'a, str>),
     /// Parts in order.
-    Parts(Vec<ChatPart>),
+    Parts(Vec<ChatPart<'a>>),
 }
 
 /// One content part: `text`, `image_url`, `refusal`, or another type the front rejects.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ChatPart {
+pub struct ChatPart<'a> {
     /// Part type.
     #[serde(rename = "type")]
     pub kind: String,
     /// Text of a `text` part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
+    pub text: Option<Cow<'a, str>>,
     /// Image of an `image_url` part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_url: Option<ImageUrl>,
+    pub image_url: Option<ImageUrl<'a>>,
     /// Text of a `refusal` part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusal: Option<String>,
+    pub refusal: Option<Cow<'a, str>>,
+}
+
+/// The URL of an image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Url<'a> {
+    /// A `data:` URL or an `https:` URL, as decoded.
+    Text(String),
+    /// The `data:` URL of an image of the canonical turn, written without a copy of its bytes.
+    Data {
+        /// Media type, e.g. `image/png`.
+        media_type: &'static str,
+        /// Standard base64.
+        base64: &'a str,
+    },
+}
+
+impl Url<'_> {
+    /// The whole URL.
+    pub fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text(s) => Cow::Borrowed(s),
+            Self::Data { .. } => Cow::Owned(self.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for Url<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(s) => f.write_str(s),
+            Self::Data { media_type, base64 } => write!(f, "data:{media_type};base64,{base64}"),
+        }
+    }
+}
+
+impl Serialize for Url<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Url<'_> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(Self::Text)
+    }
 }
 
 /// The image of an `image_url` part.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ImageUrl {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUrl<'a> {
     /// A `data:` URL or an `https:` URL.
-    pub url: String,
+    pub url: Url<'a>,
     /// `auto`, `low` or `high`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -205,26 +256,26 @@ pub struct FunctionCall {
 
 /// A tool of a [`ChatRequest`]: `{"type": "function", "function": {...}}`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ChatTool {
+pub struct ChatTool<'a> {
     /// `function`, or another type the front rejects.
     #[serde(rename = "type")]
     pub kind: String,
     /// The function.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub function: Option<FunctionDef>,
+    pub function: Option<FunctionDef<'a>>,
 }
 
 /// A function the model may call.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct FunctionDef {
+pub struct FunctionDef<'a> {
     /// Function name.
     pub name: String,
     /// What it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub description: Option<Cow<'a, str>>,
     /// JSON Schema of the arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parameters: Option<Object>,
+    pub parameters: Option<Cow<'a, Object>>,
     /// Strict schema adherence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
@@ -254,7 +305,7 @@ pub struct Choice {
     /// Always 0.
     pub index: u32,
     /// The assistant message.
-    pub message: ChatMessage,
+    pub message: ChatMessage<'static>,
     /// `stop`, `length`, `tool_calls` or `content_filter`.
     #[serde(default)]
     pub finish_reason: Option<String>,
@@ -388,15 +439,15 @@ pub struct ChunkFunction {
 /// `POST /v1/responses` request body. Fields the gateway rejects when set are declared so that
 /// the front can name them.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct CreateResponse {
+pub struct CreateResponse<'a> {
     /// Model id upstream; the route alias on the front.
     pub model: String,
     /// System prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
+    pub instructions: Option<Cow<'a, str>>,
     /// A string or items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<Input>,
+    pub input: Option<Input<'a>>,
     /// Tools the model may call, each a [`ResponseTool`] when its `type` is `function`; other
     /// types keep their own shape, which an upstream of the same API receives as is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -456,17 +507,17 @@ pub struct ReasoningConfig {
 /// Responses input: a string or items.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum Input {
+pub enum Input<'a> {
     /// One user message.
     Text(String),
     /// Items in order.
-    Items(Vec<Item>),
+    Items(Vec<Item<'a>>),
 }
 
 /// One input or output item: `message`, `function_call`, `function_call_output`, `reasoning`,
 /// or another type. An input item without `type` is a message.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct Item {
+pub struct Item<'a> {
     /// Item type.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
@@ -481,7 +532,7 @@ pub struct Item {
     pub role: Option<String>,
     /// Content of a message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<Content>,
+    pub content: Option<Content<'a>>,
     /// Tool-call id of a `function_call` or `function_call_output`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
@@ -508,7 +559,7 @@ pub struct Item {
     pub tools: Option<Vec<Value>>,
     /// Output of a `function_call_output` or `custom_tool_call_output`: a string or parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<Content>,
+    pub output: Option<Content<'a>>,
     /// Summary parts of a `reasoning` item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<Vec<SummaryPart>>,
@@ -517,7 +568,7 @@ pub struct Item {
     pub encrypted_content: Option<String>,
 }
 
-impl Item {
+impl Item<'_> {
     /// The arguments as text: a JSON string's value, an object as JSON, empty when absent.
     pub fn arguments_text(&self) -> String {
         match &self.arguments {
@@ -531,28 +582,28 @@ impl Item {
 /// Message content or tool output: a string or parts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum Content {
+pub enum Content<'a> {
     /// Plain text.
-    Text(String),
+    Text(Cow<'a, str>),
     /// Parts in order.
-    Parts(Vec<Part>),
+    Parts(Vec<Part<'a>>),
 }
 
 /// One content part: `input_text`, `input_image`, `output_text`, `refusal`, or another type.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct Part {
+pub struct Part<'a> {
     /// Part type.
     #[serde(rename = "type")]
     pub kind: String,
     /// Text of a text part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
+    pub text: Option<Cow<'a, str>>,
     /// Annotations of an `output_text` part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<Vec<Value>>,
     /// Image of an `input_image` part, as a URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_url: Option<String>,
+    pub image_url: Option<Url<'a>>,
     /// Detail of an `input_image` part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -561,7 +612,7 @@ pub struct Part {
     pub file_id: Option<String>,
     /// Text of a `refusal` part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusal: Option<String>,
+    pub refusal: Option<Cow<'a, str>>,
 }
 
 /// One part of a reasoning summary.
@@ -610,7 +661,7 @@ pub struct ResponseObject {
     /// Model as the client named it.
     pub model: String,
     /// Output items in order.
-    pub output: Vec<Item>,
+    pub output: Vec<Item<'static>>,
     /// Token counts, once the response ended.
     pub usage: Option<ResponsesUsage>,
     /// Why the response is `incomplete`.
@@ -726,10 +777,10 @@ pub struct ResponseEvent {
     pub summary_index: Option<u32>,
     /// The item, in `output_item.*` events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item: Option<Item>,
+    pub item: Option<Item<'static>>,
     /// The part, in `content_part.*` and `reasoning_summary_part.*` events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub part: Option<Part>,
+    pub part: Option<Part<'static>>,
     /// The next piece, in `*.delta` events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<String>,

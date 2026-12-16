@@ -126,7 +126,8 @@ fn turn() -> TurnRequest {
 
 #[test]
 fn request_body() {
-    let body = build(&turn(), "vendor-x/model-r").expect("builds");
+    let req = turn();
+    let body = build(&req, "vendor-x/model-r").expect("builds");
     let got = serde_json::to_value(&body).expect("json");
     let want = json!({
         "model": "vendor-x/model-r",

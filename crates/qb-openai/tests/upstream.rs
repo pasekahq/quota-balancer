@@ -269,7 +269,8 @@ fn target(auth: AuthMode) -> Target<'static> {
 
 #[test]
 fn api_key_body() {
-    let body = build(&turn(), &target(AuthMode::ApiKey)).expect("builds");
+    let req = turn();
+    let body = build(&req, &target(AuthMode::ApiKey)).expect("builds");
     let got = serde_json::to_value(&body).expect("json");
     let want = json!({
         "model": "model-o",

@@ -319,7 +319,8 @@ fn load(path: &str) -> Option<String> {
 
 #[test]
 fn request_body_in_api_key_mode() {
-    let body = build(&turn(), &target(AuthMode::ApiKey), &mut load).expect("builds");
+    let req = turn();
+    let body = build(&req, &target(AuthMode::ApiKey), &mut load).expect("builds");
     let got = serde_json::to_value(&body).expect("serialises");
     let want = json!({
         "model": "model-a",
@@ -354,7 +355,8 @@ fn request_body_in_api_key_mode() {
 
 #[test]
 fn oauth_mode_adds_the_identity_prefix_and_headers() {
-    let body = build(&turn(), &target(AuthMode::Oauth), &mut load).expect("builds");
+    let req = turn();
+    let body = build(&req, &target(AuthMode::Oauth), &mut load).expect("builds");
     let system = serde_json::to_value(&body.system).expect("serialises");
     assert_eq!(
         system,

@@ -5,6 +5,8 @@
 //! Chat Completions has no field for reasoning, so canonical thinking is not shown and cannot
 //! come back on this front.
 
+use std::borrow::Cow;
+
 use qb_proto::{
     Block, CacheMode, ErrorClass, GatewayError, Message, Role, StopReason, StreamEvent, Tool,
     TurnRequest, Usage,
@@ -168,8 +170,8 @@ fn tools(input: Vec<ChatTool>) -> Result<Vec<Tool>, GatewayError> {
         };
         tools.push(Tool {
             name: f.name,
-            description: f.description.unwrap_or_default(),
-            input_schema: f.parameters.unwrap_or_else(empty_schema),
+            description: f.description.unwrap_or_default().into_owned(),
+            input_schema: f.parameters.map_or_else(empty_schema, Cow::into_owned),
             native: None,
         });
     }
@@ -209,7 +211,7 @@ fn reject_unsupported(req: &ChatRequest) -> Result<(), GatewayError> {
 fn text_of(content: Option<ChatContent>, at: &str) -> Result<String, GatewayError> {
     match content {
         None => Ok(String::new()),
-        Some(ChatContent::Text(s)) => Ok(s),
+        Some(ChatContent::Text(s)) => Ok(s.into_owned()),
         Some(ChatContent::Parts(parts)) => {
             let mut out = String::new();
             for (j, p) in parts.into_iter().enumerate() {
@@ -228,7 +230,9 @@ fn text_of(content: Option<ChatContent>, at: &str) -> Result<String, GatewayErro
 fn user_blocks(content: Option<ChatContent>, at: &str) -> Result<Vec<Block>, GatewayError> {
     match content {
         None => Err(bad(format!("`{at}.content` is missing"))),
-        Some(ChatContent::Text(text)) => Ok(vec![Block::Text { text }]),
+        Some(ChatContent::Text(text)) => Ok(vec![Block::Text {
+            text: text.into_owned(),
+        }]),
         Some(ChatContent::Parts(parts)) => parts
             .into_iter()
             .enumerate()
@@ -239,12 +243,16 @@ fn user_blocks(content: Option<ChatContent>, at: &str) -> Result<Vec<Block>, Gat
                         kind,
                         text: Some(text),
                         ..
-                    } if kind == "text" => Ok(Block::Text { text }),
+                    } if kind == "text" => Ok(Block::Text {
+                        text: text.into_owned(),
+                    }),
                     ChatPart {
                         kind,
                         image_url: Some(url),
                         ..
-                    } if kind == "image_url" => image(&url.url, &format!("{at}.image_url.url")),
+                    } if kind == "image_url" => {
+                        image(&url.url.text(), &format!("{at}.image_url.url"))
+                    }
                     ChatPart { kind, .. } => {
                         Err(bad(format!("`{at}` has unsupported part type `{kind}`")))
                     }
@@ -497,7 +505,7 @@ impl Assembler {
                 message: ChatMessage {
                     role: "assistant".into(),
                     content: (!self.text.is_empty() || !has_calls)
-                        .then_some(ChatContent::Text(self.text)),
+                        .then_some(ChatContent::Text(self.text.into())),
                     tool_calls: has_calls.then_some(self.tool_calls),
                     ..ChatMessage::default()
                 },

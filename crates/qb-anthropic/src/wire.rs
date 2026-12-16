@@ -4,27 +4,32 @@
 //!
 //! Decoding is lenient: unknown fields are ignored and unknown block, delta and event types decode
 //! to an `Other` variant, because vendors and SDKs add fields faster than this crate changes.
+//!
+//! A request upstream borrows its texts, images, tool arguments and schemas from the canonical
+//! turn, whose copy would double the memory of a large turn; a decoded message owns them.
 
-use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use qb_proto::Object;
 
 /// `POST /v1/messages` request body.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CreateMessage {
+pub struct CreateMessage<'a> {
     /// Model id upstream; the route alias on the front.
     pub model: String,
     /// Upper bound of output tokens.
     pub max_tokens: u32,
     /// System prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system: Option<System>,
+    pub system: Option<System<'a>>,
     /// Conversation, oldest first.
-    pub messages: Vec<MessageParam>,
+    pub messages: Vec<MessageParam<'a>>,
     /// Tools the model may call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<ToolParam>,
+    pub tools: Vec<ToolParam<'a>>,
     /// Answer as server-sent events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
@@ -45,21 +50,21 @@ pub struct CreateMessage {
 /// System prompt: a string or text blocks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum System {
+pub enum System<'a> {
     /// Plain text.
     Text(String),
     /// Text blocks, concatenated by the model.
-    Blocks(Vec<TextBlock>),
+    Blocks(Vec<TextBlock<'a>>),
 }
 
 /// A text block of a system prompt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TextBlock {
+pub struct TextBlock<'a> {
     /// Always `text`.
     #[serde(rename = "type")]
     pub kind: TextKind,
     /// The text.
-    pub text: String,
+    pub text: Cow<'a, str>,
     /// Cache breakpoint after this block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
@@ -112,11 +117,11 @@ pub struct Metadata {
 
 /// One conversation message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MessageParam {
+pub struct MessageParam<'a> {
     /// `user`, `assistant` or `system` (a mid-conversation system message).
     pub role: String,
     /// A string or blocks.
-    pub content: Content,
+    pub content: Content<'a>,
     /// When a system message stops rendering (`never`, `next_user_message`); read by the front
     /// only, to refuse what it cannot carry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,21 +131,21 @@ pub struct MessageParam {
 /// Message content: a string or blocks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum Content {
+pub enum Content<'a> {
     /// One text block.
     Text(String),
     /// Blocks in order.
-    Blocks(Vec<ContentBlock>),
+    Blocks(Vec<ContentBlock<'a>>),
 }
 
 /// A content block of a request message or a response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentBlock {
+pub enum ContentBlock<'a> {
     /// Text.
     Text {
         /// The text.
-        text: String,
+        text: Cow<'a, str>,
         /// Cache breakpoint after this block.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
@@ -148,7 +153,7 @@ pub enum ContentBlock {
     /// An image.
     Image {
         /// Where the bytes are.
-        source: ImageSource,
+        source: ImageSource<'a>,
         /// Cache breakpoint after this block.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
@@ -160,7 +165,7 @@ pub enum ContentBlock {
         /// Tool name.
         name: String,
         /// Arguments.
-        input: Value,
+        input: ToolInput<'a>,
         /// Cache breakpoint after this block.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
@@ -171,7 +176,7 @@ pub enum ContentBlock {
         tool_use_id: String,
         /// Output: a string or blocks.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        content: Option<ToolResultContent>,
+        content: Option<ToolResultContent<'a>>,
         /// The tool failed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
@@ -219,16 +224,32 @@ pub enum ContentBlock {
     Other,
 }
 
+/// The `input` of a tool call: an object of the canonical turn, or any value as decoded.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ToolInput<'a> {
+    /// Arguments of a call in the turn.
+    Borrowed(&'a Object),
+    /// A decoded or built value.
+    Owned(Value),
+}
+
+impl<'de> Deserialize<'de> for ToolInput<'_> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d).map(Self::Owned)
+    }
+}
+
 /// Where an image's bytes are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ImageSource {
+pub enum ImageSource<'a> {
     /// Inline base64.
     Base64 {
         /// Media type, e.g. `image/png`.
         media_type: String,
         /// Standard base64.
-        data: String,
+        data: Cow<'a, str>,
     },
     /// Any other source (URL, file id); not supported by the gateway.
     #[serde(other)]
@@ -238,23 +259,23 @@ pub enum ImageSource {
 /// Tool output: a string or blocks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ToolResultContent {
+pub enum ToolResultContent<'a> {
     /// Plain text.
-    Text(String),
+    Text(Cow<'a, str>),
     /// Blocks.
-    Blocks(Vec<ContentBlock>),
+    Blocks(Vec<ContentBlock<'a>>),
 }
 
 /// A tool definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolParam {
+pub struct ToolParam<'a> {
     /// Tool name.
     pub name: String,
     /// What the tool does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub description: Option<Cow<'a, str>>,
     /// JSON Schema of the arguments.
-    pub input_schema: Object,
+    pub input_schema: Cow<'a, Object>,
     /// Cache breakpoint after this tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
@@ -293,7 +314,7 @@ pub struct MessageResponse {
     pub model: String,
     /// Answer blocks.
     #[serde(default)]
-    pub content: Vec<ContentBlock>,
+    pub content: Vec<ContentBlock<'static>>,
     /// Why the model stopped; `null` in `message_start`.
     pub stop_reason: Option<String>,
     /// Stop sequence that matched; always `null` from the gateway.
@@ -335,7 +356,7 @@ pub enum Event {
         /// Block index.
         index: u32,
         /// The block's initial state.
-        content_block: ContentBlock,
+        content_block: ContentBlock<'static>,
     },
     /// More of the block at `index`.
     ContentBlockDelta {
