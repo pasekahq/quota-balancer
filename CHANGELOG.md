@@ -11,20 +11,6 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
-### Changed
-
-- `qbd` replays its journal a line at a time, so a restart no longer takes memory in proportion to
-  `rotate_bytes`.
-- `qb gateway` holds fewer copies of a turn. Once a vendor request is built, only its JSON is kept
-  while the vendor answers; a batch submit frees the client's body too; a route that ignores the
-  client's effort and a conversation with another vendor's `thinking` no longer copy the turn. The
-  requests to the vendors are the same bytes.
-- `qb gateway` builds a vendor request from borrowed texts, images, tool results and schemas instead
-  of a second copy of the turn, and `/v1/messages` frees the client's body once it is parsed. A turn
-  takes about twice its body at the peak, not three times.
-- A smaller binary: its sorts share one copy of the standard sort (`qb_proto::sort`), and JSON is read
-  from bytes everywhere, through one copy of the reader instead of two.
-
 ## [0.5.1] - 2026-12-16
 
 ### Security
@@ -42,8 +28,19 @@ made and verified is in [docs/release.md](docs/release.md).
   built with Rust 1.93 or newer: a file about 100 KB smaller with the same code. An older Rust
   links it as before.
 - New build dependency: `aws-lc-sys` compiles aws-lc's C (with the `cc` toolchain the musl build
-  already used for `ring`). The static x86_64 binary grows from 3,888,184 to about 4,564,248 bytes,
-  and its budget in `ci/budgets.sh` rises from 4 MiB to 4.5 MiB (owner decision).
+  already used for `ring`). It adds about 676,000 bytes to the static x86_64 binary, whose budget in
+  `ci/budgets.sh` rises from 4 MiB to 4.5 MiB (owner decision); the binary is 4,502,808 bytes.
+- `qbd` replays its journal a line at a time, so a restart no longer takes memory in proportion to
+  `rotate_bytes`.
+- `qb gateway` holds fewer copies of a turn. Once a vendor request is built, only its JSON is kept
+  while the vendor answers; a batch submit frees the client's body too; a route that ignores the
+  client's effort and a conversation with another vendor's `thinking` no longer copy the turn. The
+  requests to the vendors are the same bytes.
+- `qb gateway` builds a vendor request from borrowed texts, images, tool results and schemas instead
+  of a second copy of the turn, and `/v1/messages` frees the client's body once it is parsed. A turn
+  of texts and images takes about twice its body at the peak, not three times.
+- A smaller binary: its sorts share one copy of the standard sort (`qb_proto::sort`), and JSON is
+  read from bytes everywhere, through one copy of the reader instead of two.
 
 ## [0.5.0] - 2026-12-15
 
