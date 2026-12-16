@@ -834,7 +834,7 @@ fn handle(mut stream: Conn, gateway: &Gateway, watch: &Watch, own_uid: u32, star
         }
         Some(limit.get())
     };
-    let req = match read(&stream, &max_body) {
+    let mut req = match read(&stream, &max_body) {
         Ok(r) => r,
         Err(e) => {
             if let Some((name, action)) = login_target.take() {
@@ -845,7 +845,7 @@ fn handle(mut stream: Conn, gateway: &Gateway, watch: &Watch, own_uid: u32, star
             return unreadable(&mut stream, &e, limit.get(), dialect.get());
         }
     };
-    if named(&mut stream, gateway, watch, &req, &caller, uid, own_uid) {
+    if named(&mut stream, gateway, watch, &mut req, &caller, uid, own_uid) {
         // A batch submit may have stored a create of unknown outcome, whose expiry the main
         // thread sleeps until.
         watch.ring();
@@ -921,7 +921,7 @@ fn named(
     stream: &mut Conn,
     gateway: &Gateway,
     watch: &Watch,
-    req: &http::Request,
+    req: &mut http::Request,
     caller: &Caller,
     uid: u32,
     own_uid: u32,
@@ -1184,7 +1184,7 @@ fn batch(
     stream: &mut Conn,
     gateway: &Gateway,
     watch: &Watch,
-    req: &http::Request,
+    req: &mut http::Request,
     caller: &str,
     own: bool,
 ) -> bool {
@@ -1192,7 +1192,9 @@ fn batch(
         return false;
     };
     let answer = match (req.method, target) {
-        (Method::Post, BatchTarget::All) => batches::submit(gateway, caller, &req.body),
+        (Method::Post, BatchTarget::All) => {
+            batches::submit(gateway, caller, std::mem::take(&mut req.body))
+        }
         (Method::Get, BatchTarget::One(id)) => batches::get(gateway, caller, own, id),
         (Method::Get, BatchTarget::Results(id)) => {
             batch_results(stream, gateway, watch, (caller, own), id);
@@ -1757,7 +1759,7 @@ fn turn(
             Err(_) => Flow::Stop,
         }
     };
-    gateway.run(&admitted, &req, &mut emit);
+    gateway.run(&admitted, req, &mut emit);
     if started {
         let _ = http::write_stream_end(&mut stream);
     }

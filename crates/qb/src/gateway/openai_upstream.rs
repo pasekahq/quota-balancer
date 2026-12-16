@@ -82,10 +82,11 @@ impl Upstream for Openai {
             auth,
             reasoning: at.reasoning,
         };
+        // Only the JSON outlives this statement: an attempt may wait minutes for its answer.
         let body = request::build(req, &target)
-            .map_err(|e| Failure::new(FailureKind::BadRequest, e.to_string()))?;
-        let body = serde_json::to_vec(&body)
-            .map_err(|e| Failure::new(FailureKind::BadRequest, e.to_string()))?;
+            .map_err(|e| e.to_string())
+            .and_then(|built| serde_json::to_vec(&built).map_err(|e| e.to_string()))
+            .map_err(|message| Failure::new(FailureKind::BadRequest, message))?;
         let max_event = stream::event_bound(body.len());
         let url = match at.base_url {
             Some(base) => format!("{base}{RESPONSES_PATH}"),

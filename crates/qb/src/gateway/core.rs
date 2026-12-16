@@ -4,7 +4,6 @@
 //! boundary"), on a chain route also to its next step; after that, or when qbd has nothing
 //! left, the turn ends with `error`.
 
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -376,30 +375,6 @@ pub(crate) fn edit_action(put: Option<&ConfigRoutesPut>) -> AuditAction {
         }) => AuditAction::ConfigSpendCaps,
         _ => AuditAction::ConfigRoutes,
     }
-}
-
-/// `req` without `thinking` blocks of another vendor than `vendor`; borrowed when it has none.
-fn own_thinking<'a>(req: &'a TurnRequest, vendor: &str) -> Cow<'a, TurnRequest> {
-    let foreign = |b: &Block| matches!(b, Block::Thinking { vendor: v, .. } if v != vendor);
-    if !req.messages.iter().flat_map(|m| &m.content).any(foreign) {
-        return Cow::Borrowed(req);
-    }
-    let mut owned = req.clone();
-    for m in &mut owned.messages {
-        m.content.retain(|b| !foreign(b));
-    }
-    owned.messages.retain(|m| !m.content.is_empty());
-    Cow::Owned(owned)
-}
-
-/// `req` without the client's effort on a route whose turns send the pick's only.
-fn route_effort<'a>(req: &'a TurnRequest, route: &Route) -> Cow<'a, TurnRequest> {
-    if route.client_effort != Some(ClientEffort::Ignore) || req.effort.is_none() {
-        return Cow::Borrowed(req);
-    }
-    let mut owned = req.clone();
-    owned.effort = None;
-    Cow::Owned(owned)
 }
 
 fn cancelled() -> GatewayError {
@@ -1466,11 +1441,13 @@ impl Gateway {
     pub fn run(
         &self,
         turn: &Admitted,
-        req: &TurnRequest,
+        mut req: TurnRequest,
         emit: &mut dyn FnMut(StreamEvent) -> Flow,
     ) {
-        let req = route_effort(req, &turn.route);
-        let req = req.as_ref();
+        if turn.route.client_effort == Some(ClientEffort::Ignore) {
+            req.effort = None;
+        }
+        let req = &req;
         let emit = &mut |event: StreamEvent| {
             if matches!(event, StreamEvent::Stop { .. } | StreamEvent::Error { .. }) {
                 turn.finish();
@@ -1701,7 +1678,7 @@ impl Gateway {
             let result = upstream.turn(
                 &at,
                 &credential,
-                &own_thinking(req, at.vendor),
+                req,
                 &mut |e| relay.pass(e, at.vendor, &turn.cancel),
                 &turn.cancel,
             );

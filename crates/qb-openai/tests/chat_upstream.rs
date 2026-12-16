@@ -760,3 +760,34 @@ fn system_messages_join_the_system_prompt_and_native_tools_follow_their_rule() {
         BuildError::Tool("local_shell".into())
     );
 }
+
+/// The turn of `turn_every_block.json`: every block kind, every place of a system message and
+/// text that JSON escapes.
+fn every_block() -> TurnRequest {
+    serde_json::from_slice(&fixture("turn_every_block.json")).expect("a canonical turn")
+}
+
+/// `req` without thinking of another vendor than [`VENDOR`] and the messages this empties.
+fn without_foreign_thinking(mut req: TurnRequest) -> TurnRequest {
+    for m in &mut req.messages {
+        m.content
+            .retain(|b| !matches!(b, Block::Thinking { vendor, .. } if vendor != VENDOR));
+    }
+    req.messages.retain(|m| !m.content.is_empty());
+    req
+}
+
+/// The vendor's prompt cache matches bytes, and the gateway builds the body in place of the client.
+#[test]
+fn the_body_keeps_its_bytes_and_leaves_out_thinking() {
+    let body = |req: &TurnRequest| {
+        serde_json::to_string(&build(req, "model-c").expect("builds")).expect("json") + "\n"
+    };
+    let sent = body(&every_block());
+    assert_eq!(
+        sent.as_bytes(),
+        fixture("turn_every_block_chat.json"),
+        "{sent}"
+    );
+    assert_eq!(sent, body(&without_foreign_thinking(every_block())));
+}

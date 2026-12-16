@@ -228,6 +228,7 @@ size and static linking of the musl release binary. The acceptance lane,
 - 10⁴ picks, each released by a report, one connection per request, journal on: it prints the
   latency distribution from connect to full response and fails on p99 > 1 ms or a daemon
   `VmHWM` above 4096 kB;
+- a daemon restarted on two full journals of 8 MiB: it fails on a `VmHWM` above 4096 kB;
 - the same picks with `journal = off`: it fails unless the daemon's `write_bytes` is 0;
 - an idle daemon with a parked agent and hooks: it fails on any context switch over 10 s;
 - an agent's probe back-off after a failed probe;

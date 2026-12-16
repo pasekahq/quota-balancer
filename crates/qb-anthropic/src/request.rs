@@ -292,24 +292,22 @@ pub fn takes_system_messages(model: &str) -> bool {
 fn lift_misplaced_system(messages: &mut Vec<MessageParam>, in_place: bool) -> Vec<String> {
     let mut lifted = Vec::new();
     let mut out: Vec<MessageParam> = Vec::with_capacity(messages.len());
-    let mut i = 0;
-    let all = std::mem::take(messages);
-    while i < all.len() {
-        if all[i].role != "system" {
-            out.push(all[i].clone());
-            i += 1;
+    let mut all = std::mem::take(messages).into_iter().peekable();
+    while let Some(m) = all.next() {
+        if m.role != "system" {
+            out.push(m);
             continue;
         }
-        let end = all[i..]
-            .iter()
-            .position(|m| m.role != "system")
-            .map_or(all.len(), |p| i + p);
+        let mut run = vec![m];
+        while let Some(m) = all.next_if(|m| m.role == "system") {
+            run.push(m);
+        }
         let after_user = out.last().is_some_and(|m| m.role == "user");
-        let before_assistant = all.get(end).is_none_or(|m| m.role == "assistant");
+        let before_assistant = all.peek().is_none_or(|m| m.role == "assistant");
         if in_place && after_user && before_assistant {
-            out.extend_from_slice(&all[i..end]);
+            out.append(&mut run);
         } else {
-            for m in &all[i..end] {
+            for m in &run {
                 if let Content::Blocks(blocks) = &m.content {
                     let text: Vec<&str> = blocks
                         .iter()
@@ -322,7 +320,6 @@ fn lift_misplaced_system(messages: &mut Vec<MessageParam>, in_place: bool) -> Ve
                 }
             }
         }
-        i = end;
     }
     *messages = out;
     lifted

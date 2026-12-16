@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -211,47 +211,51 @@ pub struct Replayed {
 
 /// Restores every record of `file` into `core` in order; `None` when the file does not exist.
 /// A final line without its newline was torn by a crash and is skipped with a warning; a record
-/// that does not fit the config is skipped with a warning. The file is only read.
+/// that does not fit the config is skipped with a warning. The file is only read, a line at a
+/// time, so that a restart takes no memory in proportion to `rotate_bytes`.
 ///
 /// # Errors
-/// The file cannot be read, or a complete line does not decode.
+/// The file cannot be read, or a complete line does not decode; `core` then holds the records
+/// before it.
 pub fn replay_file(core: &mut Core, file: &Path) -> Result<Option<Replayed>, ReplayError> {
     let fail = |line, reason: String| ReplayError {
         file: file.to_owned(),
         line,
         reason,
     };
-    let mut text = Vec::new();
-    match File::open(file) {
-        Ok(mut f) => f
-            .read_to_end(&mut text)
-            .map_err(|e| fail(None, format!("cannot read: {e}")))?,
+    let mut reader = match File::open(file) {
+        Ok(f) => BufReader::new(f),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(fail(None, format!("cannot open: {e}"))),
     };
-    let complete = text.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let mut n = 0;
+    let mut valid_len = 0;
     let mut last_at = None;
-    for line in text[..complete].split_inclusive(|&b| b == b'\n') {
+    let mut read = Vec::new();
+    loop {
+        read.clear();
+        reader
+            .read_until(b'\n', &mut read)
+            .map_err(|e| fail(None, format!("cannot read: {e}")))?;
+        let Some(line) = read.strip_suffix(b"\n") else {
+            break;
+        };
         n += 1;
-        let line = &line[..line.len() - 1];
+        valid_len += read.len() as u64;
         let (record, at) = decode(line).map_err(|reason| fail(Some(n), reason))?;
         last_at = Some(at);
         if let Err(e) = core.restore(&record, at) {
             log::warn(&format!("{}: line {n}: skipped: {e}", file.display()));
         }
     }
-    if complete < text.len() {
+    if !read.is_empty() {
         log::warn(&format!(
             "{}: line {}: torn final line skipped",
             file.display(),
             n + 1
         ));
     }
-    Ok(Some(Replayed {
-        valid_len: complete as u64,
-        last_at,
-    }))
+    Ok(Some(Replayed { valid_len, last_at }))
 }
 
 /// Replays `<path>.1`, then `path`: the length of the complete lines of `path` and the time of

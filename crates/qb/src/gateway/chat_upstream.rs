@@ -56,10 +56,11 @@ impl Upstream for ChatCompletions {
         };
         let headers = chat_upstream::headers(at.referer, at.title)
             .map_err(|e| Failure::new(FailureKind::Unavailable, e.to_string()))?;
+        // Only the JSON outlives this statement: an attempt may wait minutes for its answer.
         let body = chat_upstream::build(req, at.model)
-            .map_err(|e| Failure::new(FailureKind::BadRequest, e.to_string()))?;
-        let body = serde_json::to_vec(&body)
-            .map_err(|e| Failure::new(FailureKind::BadRequest, e.to_string()))?;
+            .map_err(|e| e.to_string())
+            .and_then(|built| serde_json::to_vec(&built).map_err(|e| e.to_string()))
+            .map_err(|message| Failure::new(FailureKind::BadRequest, message))?;
         let url = format!("{base}{}", chat_upstream::PATH);
         let request = Request {
             url: &url,

@@ -264,7 +264,8 @@ pub type Sink<'a> = dyn FnMut(StreamEvent) -> Flow + 'a;
 /// adapter value serves concurrent turns.
 pub trait Upstream: Send + Sync {
     /// Runs `req` once on `at` with `credential`, handing content events to `sink` in order.
-    /// `req` has no `thinking` blocks of another vendor than `at.vendor`.
+    /// `req` may hold `thinking` blocks of another vendor than `at.vendor`, which the adapter
+    /// leaves out, along with a message that has nothing else.
     ///
     /// # Errors
     /// The call failed; events already handed to the sink stay delivered.
