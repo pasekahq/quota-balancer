@@ -579,14 +579,20 @@ fn request(
     Err(Fault::Failed(f))
 }
 
-/// [`request`] whose 200 answer is a batch object, bounded by the gateway's batch attempt bound.
-fn call(gateway: &Gateway, login: &GatewayLogin, path: &str, body: Option<Vec<u8>>) -> Sent {
+/// [`request`] whose 200 answer is a batch object, bounded by the gateway's batch attempt bound
+/// and shut down by `cancel`.
+fn call(
+    gateway: &Gateway,
+    login: &GatewayLogin,
+    path: &str,
+    body: Option<Vec<u8>>,
+    cancel: &CancelToken,
+) -> Sent {
     let config = vendor::attempt_within(gateway.batch_bounds.0);
-    let cancel = CancelToken::new();
-    let mut answer = request(gateway, login, path, body, (&config, &cancel))?;
+    let mut answer = request(gateway, login, path, body, (&config, cancel))?;
     let windows = limits::rate_limits(&answer.headers()).windows;
     let body = answer
-        .short_body(&cancel)
+        .short_body(cancel)
         .map_err(|f| Fault::Lost(f.message))?;
     let batch = serde_json::from_slice::<MessageBatch>(&body)
         .map_err(|e| Fault::Lost(format!("the vendor answered 200 without a batch: {e}")))?;
@@ -638,7 +644,9 @@ pub(super) fn submit(
     let sha = sha256::hex(sha256::digest(&body));
     drop(body);
     let claim = match store.claim(client, &submit.idempotency_key, &sha)? {
-        Found::Batch(batch_id, record) => return read(gateway, &record, &batch_id),
+        Found::Batch(batch_id, record) => {
+            return read(gateway, &record, &batch_id, &CancelToken::new());
+        }
         Found::Claimed(claim) => claim,
     };
     let config = gateway.config();
@@ -724,7 +732,13 @@ pub(super) fn submit(
     drop(create);
     drop(submit);
     let sent = match json {
-        Ok(body) => call(gateway, entry, BATCHES_PATH, Some(body)),
+        Ok(body) => call(
+            gateway,
+            entry,
+            BATCHES_PATH,
+            Some(body),
+            &CancelToken::new(),
+        ),
         Err(e) => Err(Fault::Unsent(e.to_string())),
     };
     created(gateway, (lease, &fingerprint), &claim, &record, sent)
@@ -941,13 +955,15 @@ pub(super) fn get(
     batch_id: &str,
 ) -> Result<BatchStatus, Refused> {
     let record = owned(gateway, client, own, batch_id)?;
-    read(gateway, &record, batch_id)
+    read(gateway, &record, batch_id, &CancelToken::new())
 }
 
 /// Answers `GET /v1/model/batches/{batch_id}/results` of `client`, the gateway's own uid when
 /// `own`: the body of the vendor's results of the ended batch, read as it arrives from the base
-/// URL of the login that created it on a connection that `cancel` shuts down. A read that gets
-/// no byte within the gateway's idle bound fails; the body has no bound on its total time.
+/// URL of the login that created it on a connection that `cancel` shuts down; the batch's status
+/// is read first under the same `cancel`. A read that gets no byte within the gateway's idle
+/// bound fails, the wait for the answer's head included; the body has no bound on its total
+/// time.
 ///
 /// # Errors
 /// As [`owned`] and [`read`]; 409 a batch that has not ended, the vendor's refusal, 502 no
@@ -960,7 +976,7 @@ pub(super) fn results<'g>(
     cancel: &CancelToken,
 ) -> Result<Results<'g, impl Read>, Refused> {
     let record = owned(gateway, client, own, batch_id)?;
-    let status = read(gateway, &record, batch_id)?;
+    let status = read(gateway, &record, batch_id, cancel)?;
     if status.processing_status != BatchProcessing::Ended {
         let message = format!(
             "batch `{batch_id}` is `{}`; its results exist once it is `ended`",
@@ -1253,7 +1269,7 @@ pub(super) fn cancel(
     let config = gateway.config();
     let entry = batch_login(&config, &record)?;
     let path = format!("{BATCHES_PATH}/{batch_id}/cancel");
-    let sent = call(gateway, entry, &path, Some(Vec::new()));
+    let sent = call(gateway, entry, &path, Some(Vec::new()), &CancelToken::new());
     let status = answered(gateway, (entry, &record), sent)?;
     log::info(&format!(
         "gateway: batch {batch_id} of {client} cancel asked on {}",
@@ -1263,14 +1279,20 @@ pub(super) fn cancel(
 }
 
 /// The vendor's status of the batch `batch_id` of `record`, read through its login without a
-/// pick.
+/// pick on a connection that `cancel` shuts down.
 ///
 /// # Errors
 /// As [`batch_login`] and [`answered`].
-fn read(gateway: &Gateway, record: &Record, batch_id: &str) -> Result<BatchStatus, Refused> {
+fn read(
+    gateway: &Gateway,
+    record: &Record,
+    batch_id: &str,
+    cancel: &CancelToken,
+) -> Result<BatchStatus, Refused> {
     let config = gateway.config();
     let entry = batch_login(&config, record)?;
-    let sent = call(gateway, entry, &format!("{BATCHES_PATH}/{batch_id}"), None);
+    let path = format!("{BATCHES_PATH}/{batch_id}");
+    let sent = call(gateway, entry, &path, None, cancel);
     answered(gateway, (entry, record), sent)
 }
 

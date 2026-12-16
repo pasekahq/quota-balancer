@@ -28,6 +28,10 @@ made and verified is in [docs/release.md](docs/release.md).
   installed unit that sets `RuntimeDirectoryPreserve=no` and then `=yes` no longer drifts from a
   shipped `=yes`; and it keeps the whitespace inside a quoted value, so `Environment="A=b  c"`
   drifts from `Environment="A=b c"`.
+- A caller who hangs up on `GET /v1/model/batches/{batch_id}/results` while the gateway still
+  reads the batch's status now shuts that vendor request down at once, as it does the results
+  request; it ran up to the 600 s attempt bound. `docs/api.md` states that the 120 s idle bound
+  also covers the results answer's head, and `qb batch`'s usage error names `--timeout`.
 
 ## [0.5.1] - 2026-12-16
 

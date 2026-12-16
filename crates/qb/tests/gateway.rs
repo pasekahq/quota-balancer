@@ -12957,7 +12957,15 @@ fn a_results_body_that_keeps_flowing_outlasts_the_attempt_bound_and_a_silent_one
 #[test]
 fn a_caller_who_hangs_up_mid_body_ends_the_vendor_read_and_the_batch_stays_unsettled() {
     let idle = Duration::from_secs(30);
-    let b = bounded_batch_rig(Duration::from_secs(60), idle);
+    let usage = temp_dir("gwu").join("usage.jsonl");
+    let b = batch_rig_with(
+        &key_files(),
+        two_keys,
+        &usage_table(&usage, 1 << 20),
+        own_uid(),
+        &[],
+        |g| g.batch_bounds(Duration::from_secs(60), idle),
+    );
     b.vendor.answer(message_batch("msgbatch_01", false));
     batch_status(submit_batch(&b.gw, &batch_body("key-1", &["item-1"])));
     let prefix = canceled("item-1");
@@ -12983,12 +12991,59 @@ fn a_caller_who_hangs_up_mid_body_ends_the_vendor_read_and_the_batch_stays_unset
         after < Duration::from_secs(2),
         "the vendor connection closed {after:?} after the hang-up, idle bound {idle:?}"
     );
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(settled_of(&b, "msgbatch_01"), Value::Null, "unsettled");
-    read_results(&b, &b.gw, "msgbatch_01", &prefix);
+    // Until the hung-up read lets go of the batch, a complete read copies the body but settles
+    // nothing; the first complete read after it settles the batch and appends its usage line,
+    // which a batch the hung-up read had settled would not get.
+    let tokens = json!({"input_tokens": 10, "output_tokens": 20});
+    let body = results_body(&[succeeded("item-1", "end_turn", &tokens)]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while settled_of(&b, "msgbatch_01").is_null() {
+        assert!(
+            Instant::now() < deadline,
+            "no complete read settles the batch"
+        );
+        read_results(&b, &b.gw, "msgbatch_01", &body);
+    }
+    let lines = usage_lines(&usage);
+    let ids: Vec<_> = lines.iter().map(|l| l.custom_id.as_deref()).collect();
+    assert_eq!(ids, [Some("item-1")], "a complete read settled it");
+}
+
+#[test]
+fn a_caller_who_hangs_up_during_the_status_read_ends_the_vendor_read() {
+    let attempt = Duration::from_secs(60);
+    let b = bounded_batch_rig(attempt, Duration::from_secs(30));
+    b.vendor.answer(message_batch("msgbatch_01", false));
+    batch_status(submit_batch(&b.gw, &batch_body("key-1", &["item-1"])));
+    b.vendor
+        .answer(Answer::Hold(b"{\"id\": \"msgbatch_01\"".to_vec()));
+    let before = b.vendor.received().len();
+    let s = results_of(&b.gw, "msgbatch_01");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while b.vendor.received().len() == before {
+        assert!(
+            Instant::now() < deadline,
+            "the status read reaches the vendor"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let hung_up = Instant::now();
+    drop(s);
+    let closed = b
+        .vendor
+        .closed
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let after = closed.duration_since(hung_up);
     assert!(
-        settled_of(&b, "msgbatch_01").is_object(),
-        "the next complete read settles it"
+        after < Duration::from_secs(2),
+        "the status read closed {after:?} after the hang-up, attempt bound {attempt:?}"
+    );
+    let paths: Vec<_> = b.vendor.received().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(
+        paths.last().map(String::as_str),
+        Some("/v1/messages/batches/msgbatch_01"),
+        "no results request follows: {paths:?}"
     );
 }
 

@@ -1342,11 +1342,12 @@ status and the cancel leave the store as it is.
 
 Each vendor request of the create, the status and the cancel is bounded by 10 s for its connect
 and 600 s in all. A results body has no bound on its total time: the results request and the
-head of its answer are bounded by 600 s each, and a read of the answer that gets no byte for
-120 s breaks it, so a body that keeps flowing is copied whole and one that stalls ends as a cut
-transfer. While it reads the results the gateway watches the caller's connection: a caller who
-hangs up shuts the vendor connection down when the gateway's main thread sees the hang-up,
-without waiting for the 120 s.
+head of its answer are bounded by 600 s each, and any read of the answer, of its head as of its
+body, that gets no byte for 120 s breaks it. So a head that does not arrive within 120 s is no
+answer (502), a body that keeps flowing is copied whole and one that stalls ends as a cut
+transfer. From the status read that precedes the results request to the body's end the gateway
+watches the caller's connection: a caller who hangs up shuts the vendor connection down when the
+gateway's main thread sees the hang-up, without waiting for the 120 s.
 
 The CLI sends these four requests to the gateway on `--socket`. `qb batch submit --route <alias>
 --key <idempotency_key> <file>` reads `file` (`-` for stdin) as JSONL, one `BatchRequest`
