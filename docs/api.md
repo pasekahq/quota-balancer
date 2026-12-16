@@ -1091,7 +1091,7 @@ their lines; new steps follow the last one in the chain's own form, inline table
 `[[routes.chain]]` tables. Only the text of a value that changes is rewritten, and text is
 added or removed only for added or removed keys and steps; a value equal to the file's changes
 no byte, and comments inside and between items, key order, blank lines and every other route stay
-byte for byte. A field that does not fit the route's kind is 400 `bad_request` naming it and
+byte for byte. Added lines end in `\r\n` when the file's first line does. A field that does not fit the route's kind is 400 `bad_request` naming it and
 the kind, for example `` `chain` does not fit route `fast`, a pin route ``; an alias the file
 has no item for is 404 `bad_request`; an empty `chain` is 400 `bad_request`. A route's kind,
 alias, role, difficulty, `logins`, `client_effort` and `expected_minutes`, and adding or removing

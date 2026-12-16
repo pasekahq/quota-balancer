@@ -22,6 +22,8 @@ made and verified is in [docs/release.md](docs/release.md).
 - `qb gateway` answers a method other than `PATCH` on `/v1/model/config/routes/{alias}` with 405
   to every caller and records no audit line; another uid's `GET` or `POST` got a 403 with a
   `config_routes` refusal in the audit file.
+- The lines a `PUT` or `PATCH` of `/v1/model/config/routes` adds to a gateway config file whose
+  lines end in `\r\n` end in `\r\n` too, not in a bare `\n`.
 
 ## [0.5.1] - 2026-12-16
 

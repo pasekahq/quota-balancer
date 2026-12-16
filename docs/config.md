@@ -388,7 +388,8 @@ path that is a symlink becomes a regular 0600 file, and the symlink's target kee
 bytes. `routes` given as an inline array, or an item whose `[[routes.chain]]` follows another
 table, cannot be edited this way. `PATCH /v1/model/config/routes/{alias}` sets a pin's `effort` or a
 chain's steps in place and keeps the comments inside the items
-([api.md](api.md#patch-v1modelconfigroutesalias)).
+([api.md](api.md#patch-v1modelconfigroutesalias)). Lines either edit adds, `spend_cap` lines
+included, end in `\r\n` when the file's first line does, else in `\n`.
 
 `qbd` needs a `[[clients]]` entry for the gateway (by bearer with `qbd_bearer_file`, or by uid
 when `qbd` runs without `PrivateUsers=`) whose `role` is one the routes name, with `admin = true` when the gateway's
