@@ -468,7 +468,7 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// The Anthropic thinking block an opaque payload of this adapter holds: the block's own JSON.
 pub fn thinking_from_opaque(opaque: &str) -> Option<ContentBlock<'static>> {
-    match serde_json::from_str(opaque).ok()? {
+    match serde_json::from_slice(opaque.as_bytes()).ok()? {
         b @ (ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }) => Some(b),
         _ => None,
     }

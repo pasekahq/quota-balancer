@@ -14,6 +14,7 @@ pub mod rfc3339;
 use std::fmt;
 
 use qb_proto::WindowReport;
+use qb_proto::sort::sort_by;
 use serde_json::{Map, Value};
 
 /// Why an input could not be read as quota data.
@@ -168,7 +169,7 @@ fn claude_windows(
             })
         })
         .collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    sort_by(&mut out, |a, b| a.name.cmp(&b.name));
     out
 }
 

@@ -479,7 +479,7 @@ fn thinking_of(item: &Item, native_vendor: &str, at: &str) -> Result<Option<Bloc
         .as_deref()
         .and_then(|e| e.strip_prefix(FOREIGN_THINKING))
     {
-        let f: Foreign = serde_json::from_str(wrapped)
+        let f: Foreign = serde_json::from_slice(wrapped.as_bytes())
             .map_err(|_| bad(format!("`{at}` is a damaged reasoning item")))?;
         return Ok(Some(Block::Thinking {
             vendor: f.vendor,

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use qb_proto::sort::sort_by;
 use qb_proto::{
     ApiFamily, Attempt, AuditAction, AuditEntry, Block, ClientRotateAnswer, ConfigRoutePatch,
     ConfigRoutes, ConfigRoutesPut, ConfigRoutesWritten, Decision, ErrorClass, GatewayError,
@@ -2239,7 +2240,7 @@ impl Gateway {
                 })
             })
             .collect();
-        steps.sort_by_key(|s| s.difficulty);
+        sort_by(&mut steps, |a, b| a.difficulty.cmp(&b.difficulty));
         if let (Some((difficulty, _)), true) = (only, steps.is_empty()) {
             let message = format!("qbd's role `{role}` has no step of difficulty {difficulty}");
             return Err(missing(message));

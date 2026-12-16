@@ -420,7 +420,7 @@ fn result_item<'a>(kind: Option<&str>, id: &str, content: &'a str) -> Item<'a> {
             status: Some("completed".into()),
             call_id: Some(id.into()),
             execution: Some("client".into()),
-            tools: Some(serde_json::from_str(content).unwrap_or_default()),
+            tools: Some(serde_json::from_slice(content.as_bytes()).unwrap_or_default()),
             ..Item::default()
         },
         _ => Item {
@@ -477,7 +477,7 @@ fn flush<'a>(input: &mut Vec<Item<'a>>, role: &str, parts: &mut Vec<Part<'a>>) {
 /// The reasoning item an opaque payload of this adapter holds: `type`, `summary` and
 /// `encrypted_content`, without id or status. `None` for any other payload.
 pub fn reasoning_from_opaque(opaque: &str) -> Option<Item<'static>> {
-    let item: Item<'_> = serde_json::from_str(opaque).ok()?;
+    let item: Item<'_> = serde_json::from_slice(opaque.as_bytes()).ok()?;
     normal_reasoning(&item)
 }
 

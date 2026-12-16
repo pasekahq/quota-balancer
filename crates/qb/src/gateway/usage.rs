@@ -3,7 +3,7 @@
 //! than `keep_days` are removed at each rotation. `GET /v1/model/usage` sums the lines back by
 //! period and group.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::ops::ControlFlow;
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use qb_proto::gateway::{MAX_USAGE_ROWS, MAX_USAGE_WINDOW_S};
+use qb_proto::sort::sort;
 use qb_proto::{Outcome, UsageAnswer, UsageBucket, UsageGroupBy, UsageLine, UsageQuery, UsageRow};
 
 use super::audit::{json_line, write_line};
@@ -114,7 +115,7 @@ pub fn rotated(file: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
             files.push((stamp, path));
         }
     }
-    files.sort();
+    sort(&mut files);
     Ok(files)
 }
 
@@ -317,7 +318,9 @@ fn groups(group_by: Option<UsageGroupBy>, line: &UsageLine) -> Vec<Option<String
         Some(UsageGroupBy::Model) => one(&line.model),
         Some(UsageGroupBy::Route) => one(&line.route),
         Some(UsageGroupBy::Tool) => {
-            let tools: BTreeSet<&String> = line.tools.iter().collect();
+            let mut tools: Vec<&String> = line.tools.iter().collect();
+            sort(&mut tools);
+            tools.dedup();
             tools.into_iter().map(|t| Some(t.clone())).collect()
         }
         Some(UsageGroupBy::Tag) => line.tag.iter().map(|t| Some(t.clone())).collect(),

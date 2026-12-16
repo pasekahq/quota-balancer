@@ -65,7 +65,7 @@ pub(crate) fn call_input(args: &str) -> Option<Object> {
     if args.trim().is_empty() {
         return Some(Object::new());
     }
-    match serde_json::from_str::<Value>(args) {
+    match serde_json::from_slice::<Value>(args.as_bytes()) {
         Ok(Value::Object(m)) => Some(m),
         _ => None,
     }
@@ -561,7 +561,7 @@ impl Reader {
 /// # Errors
 /// [`FailureKind::Unavailable`] for a known event type whose payload does not decode.
 pub fn decode(frame: &Frame) -> Result<Option<ResponseEvent>, Failure> {
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&frame.data) else {
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(frame.data.as_bytes()) else {
         return if KNOWN.contains(&frame.event.as_str()) {
             Err(malformed("event data is not a JSON object"))
         } else {

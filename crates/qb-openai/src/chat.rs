@@ -267,7 +267,7 @@ pub(crate) fn arguments(s: &str, at: &str) -> Result<qb_proto::Object, GatewayEr
     if s.trim().is_empty() {
         return Ok(qb_proto::Object::new());
     }
-    match serde_json::from_str::<Value>(s) {
+    match serde_json::from_slice::<Value>(s.as_bytes()) {
         Ok(Value::Object(m)) => Ok(m),
         _ => Err(bad(format!("`{at}` arguments are not a JSON object"))),
     }
