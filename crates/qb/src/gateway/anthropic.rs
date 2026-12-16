@@ -95,10 +95,11 @@ impl Upstream for Anthropic {
             adaptive_thinking: true,
         };
         // The core admits images inline only, so there is never a path to load.
+        // Only the JSON outlives this statement: an attempt may wait minutes for its answer.
         let body = request::build(req, &target, &mut |_| None)
-            .map_err(|e| Failure::new(FailureKind::BadRequest, e.to_string()))?;
-        let body = serde_json::to_vec(&body)
-            .map_err(|e| Failure::new(FailureKind::BadRequest, e.to_string()))?;
+            .map_err(|e| e.to_string())
+            .and_then(|built| serde_json::to_vec(&built).map_err(|e| e.to_string()))
+            .map_err(|message| Failure::new(FailureKind::BadRequest, message))?;
         let url = format!("{}{MESSAGES_PATH}", at.base_url.unwrap_or(DEFAULT_BASE_URL));
         let headers = auth.headers();
         let request = Request {

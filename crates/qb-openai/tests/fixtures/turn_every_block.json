@@ -1,0 +1,318 @@
+{
+ "route": "chat",
+ "system": "Answer \"yes\" or \"no\", naïvely.\n",
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Quotes \"x\", slashes \\ and /, tab\t, line\nCR\r, \u0001\u001f,  , 😀, </script>"
+    },
+    {
+     "type": "text",
+     "text": ""
+    },
+    {
+     "type": "image",
+     "media_type": "image/png",
+     "base64": "iVBORw0K+/AA=="
+    },
+    {
+     "type": "text",
+     "text": "after the image"
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": [
+    {
+     "type": "text",
+     "text": "in place"
+    },
+    {
+     "type": "text",
+     "text": "and its second"
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "thinking",
+     "vendor": "vendor-a",
+     "opaque": "{\"type\": \"thinking\", \"thinking\": \"Cöunting \\\"2+2\\\"\\n\", \"signature\": \"c2ln+/==\"}"
+    },
+    {
+     "type": "thinking",
+     "vendor": "vendor-a",
+     "opaque": "{\"type\": \"redacted_thinking\", \"data\": \"ZGF0YQ==\"}"
+    },
+    {
+     "type": "thinking",
+     "vendor": "vendor-o",
+     "opaque": "{\"type\": \"reasoning\", \"summary\": [{\"type\": \"summary_text\", \"text\": \"Plan \\\\ step\"}], \"encrypted_content\": \"ZW5j+/==\"}"
+    },
+    {
+     "type": "text",
+     "text": "Looking \u0007"
+    },
+    {
+     "type": "tool_use",
+     "id": "call_1",
+     "name": "read_file",
+     "input": {
+      "z": 1,
+      "a": {
+       "påth": "/tmp/\"x\"",
+       "n": [
+        1,
+        2.5,
+        null,
+        true,
+        -0.0,
+        1e+21
+       ]
+      },
+      "m": "\n"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "functions.read:0",
+     "name": "read_file",
+     "input": {}
+    },
+    {
+     "type": "tool_use",
+     "id": "call_0123456789012345678901234567890123456789abcdef",
+     "name": "ns/lookup",
+     "input": {
+      "input": "tëxt"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "call_c",
+     "name": "apply_patch",
+     "input": {
+      "input": "*** \"Begin\"\n"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "call_s",
+     "name": "tool_search",
+     "input": {
+      "query": "mail",
+      "limit": 3
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "id": "call_1",
+     "content": "Quotes \"x\", slashes \\ and /, tab\t, line\nCR\r, \u0001\u001f,  , 😀, </script>"
+    },
+    {
+     "type": "tool_result",
+     "id": "functions.read:0",
+     "content": "no such file",
+     "is_error": true
+    },
+    {
+     "type": "tool_result",
+     "id": "call_0123456789012345678901234567890123456789abcdef",
+     "content": "[image omitted: image/jpeg]\ncaptiön",
+     "is_error": false,
+     "parts": [
+      {
+       "type": "image",
+       "media_type": "image/jpeg",
+       "base64": "/9j/4AAQ+Q=="
+      },
+      {
+       "type": "text",
+       "text": ""
+      },
+      {
+       "type": "text",
+       "text": "captiön"
+      }
+     ]
+    },
+    {
+     "type": "tool_result",
+     "id": "call_c",
+     "content": ""
+    },
+    {
+     "type": "tool_result",
+     "id": "call_s",
+     "content": "[{\"type\":\"function\",\"name\":\"mail\",\"parameters\":{\"b\":1,\"a\":2}}]"
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "thinking",
+     "vendor": "vendor-z",
+     "opaque": "foreign \"payload\""
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": [
+    {
+     "type": "text",
+     "text": "misplaced"
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": [
+    {
+     "type": "text",
+     "text": "misplaced too"
+    },
+    {
+     "type": "text",
+     "text": ""
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Then?"
+    },
+    {
+     "type": "image",
+     "media_type": "image/webp",
+     "base64": "UklGRg=="
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "thinking",
+     "vendor": "vendor-z",
+     "opaque": "x"
+    },
+    {
+     "type": "text",
+     "text": "Yes."
+    },
+    {
+     "type": "text",
+     "text": " Here."
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": [
+    {
+     "type": "text",
+     "text": "misplaced again"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Thanks"
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": [
+    {
+     "type": "text",
+     "text": "at the end"
+    }
+   ]
+  }
+ ],
+ "tools": [
+  {
+   "name": "read_file",
+   "description": "Reads a \"file\"",
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "z": {
+      "type": "integer"
+     },
+     "a": {
+      "type": "object",
+      "description": "a line\n"
+     }
+    },
+    "required": [
+     "z"
+    ]
+   }
+  },
+  {
+   "name": "ns/lookup",
+   "description": "",
+   "input_schema": {}
+  },
+  {
+   "name": "apply_patch",
+   "description": "An edit",
+   "input_schema": {
+    "type": "object"
+   },
+   "native": {
+    "api": "openai_responses",
+    "spec": {
+     "type": "custom",
+     "name": "apply_patch",
+     "format": {
+      "type": "text"
+     }
+    },
+    "elsewhere": "function"
+   }
+  },
+  {
+   "name": "tool_search",
+   "description": "A search",
+   "input_schema": {
+    "type": "object"
+   },
+   "native": {
+    "api": "openai_responses",
+    "spec": {
+     "type": "tool_search",
+     "execution": "client"
+    },
+    "elsewhere": "omit"
+   }
+  }
+ ],
+ "max_tokens": 4096,
+ "effort": "high",
+ "session_key": "s-\"1\"",
+ "cache": "auto_1h",
+ "request_id": "turn-1"
+}

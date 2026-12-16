@@ -136,7 +136,7 @@ pub(super) fn chat_turn(
         gateway,
         watch,
         caller,
-        &req.turn,
+        req.turn,
         answer,
         format(fronts),
     );
@@ -184,7 +184,7 @@ pub(super) fn responses_turn(
         gateway,
         watch,
         caller,
-        &req.turn,
+        req.turn,
         answer,
         format(fronts),
     );

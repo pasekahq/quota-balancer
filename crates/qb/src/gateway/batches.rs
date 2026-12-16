@@ -24,6 +24,7 @@ use qb_proto::{
 };
 use qb_vendors::rfc3339;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::anthropic::{self, DEFAULT_BASE_URL};
 use super::config::{Api, CredentialKind, GatewayConfig, GatewayLogin, Price, Route};
@@ -624,12 +625,17 @@ fn publish_spend(gateway: &Gateway, config: &GatewayConfig, login: &str) {
 /// key used with another body, an earlier submit of unknown outcome or a running one; 429 a
 /// reserve the login's cap cannot take; qbd's and the vendor's refusals; 502 a create whose
 /// outcome is unknown; 500 the store could not be written.
-pub(super) fn submit(gateway: &Gateway, client: &str, body: &[u8]) -> Result<BatchStatus, Refused> {
+pub(super) fn submit(
+    gateway: &Gateway,
+    client: &str,
+    body: Zeroizing<Vec<u8>>,
+) -> Result<BatchStatus, Refused> {
     let store = gateway.batches().ok_or_else(no_store)?;
     let bad = |message: String| refused(400, ErrorClass::BadRequest, message);
-    let submit: BatchSubmit = serde_json::from_slice(body).map_err(|e| bad(e.to_string()))?;
+    let submit: BatchSubmit = serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
     submit.validate().map_err(bad)?;
-    let sha = sha256::hex(sha256::digest(body));
+    let sha = sha256::hex(sha256::digest(&body));
+    drop(body);
     let claim = match store.claim(client, &submit.idempotency_key, &sha)? {
         Found::Batch(batch_id, record) => return read(gateway, &record, &batch_id),
         Found::Claimed(claim) => claim,
@@ -712,7 +718,11 @@ pub(super) fn submit(gateway: &Gateway, client: &str, body: &[u8]) -> Result<Bat
             .collect(),
     };
     let fingerprint = creds::fingerprint(&entry.credentials);
-    let sent = match serde_json::to_vec(&create) {
+    let json = serde_json::to_vec(&create);
+    // Only the JSON waits for the vendor's answer.
+    drop(create);
+    drop(submit);
+    let sent = match json {
         Ok(body) => call(gateway, entry, BATCHES_PATH, Some(body)),
         Err(e) => Err(Fault::Unsent(e.to_string())),
     };

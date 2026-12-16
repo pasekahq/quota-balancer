@@ -234,6 +234,35 @@ fn ten_thousand_picks_keep_p99_and_peak_rss_within_budget() {
     assert!(hwm <= MAX_HWM_KB, "daemon VmHWM {hwm} kB > {MAX_HWM_KB} kB");
 }
 
+/// `rotate_bytes` of the restart below, eight times the default: what a busy install may set.
+const FULL_JOURNAL: usize = 8 << 20;
+
+#[test]
+#[ignore = "acceptance lane, run by the budgets CI job"]
+fn a_restart_on_two_full_journals_keeps_peak_rss_within_budget() {
+    let dir = temp_dir("acc-replay");
+    let sock = dir.join("qb.sock");
+    let file = config(&dir, true, &A_AND_B, "");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mode = "mode = \"path\"\n";
+    assert!(text.contains(mode));
+    let rotate = format!("{mode}rotate_bytes = {FULL_JOURNAL}\n");
+    std::fs::write(&file, text.replace(mode, &rotate)).unwrap();
+    let line = "{\"at\":1700000000,\"issued\":12}\n";
+    let full = line.repeat(FULL_JOURNAL / line.len() - 1);
+    for name in ["journal.1", "journal"] {
+        std::fs::write(dir.join(name), &full).unwrap();
+    }
+    let d = start(&file, &sock);
+    let hwm = status_kb(d.0.id(), "VmHWM:");
+    eprintln!(
+        "acceptance: daemon restarted on two journals of {} kB: VmHWM {hwm} kB",
+        full.len() / 1024
+    );
+    assert!(hwm <= MAX_HWM_KB, "daemon VmHWM {hwm} kB > {MAX_HWM_KB} kB");
+    pick_worker(&sock);
+}
+
 #[test]
 #[ignore = "acceptance lane, run by the budgets CI job"]
 fn journal_off_writes_no_bytes_over_ten_thousand_picks() {

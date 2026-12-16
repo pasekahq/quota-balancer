@@ -124,7 +124,7 @@ pub(super) fn serve<E: Encoder, A: Assembler>(
     gateway: &Gateway,
     watch: &Watch,
     caller: &Caller,
-    turn: &TurnRequest,
+    turn: TurnRequest,
     answer: Answer<E, A>,
     format: Format,
 ) {
@@ -140,7 +140,7 @@ pub(super) fn serve<E: Encoder, A: Assembler>(
         );
         return (format.forbid)(&mut stream, &message);
     }
-    let admitted = match gateway.admit_as(&caller.name, turn, caller.priority) {
+    let admitted = match gateway.admit_as(&caller.name, &turn, caller.priority) {
         Ok(a) => a,
         Err(e) if is_gateway_busy(&e) => return (format.busy)(&mut stream, &e),
         Err(e) => return (format.reject)(&mut stream, None, &e),
@@ -169,9 +169,9 @@ pub(super) fn serve<E: Encoder, A: Assembler>(
     };
     match answer {
         Answer::Stream(encoder) => {
-            stream_answer(&mut stream, &run, encoder, format.reject, watch, &keepalive);
+            stream_answer(&mut stream, run, encoder, format.reject, watch, &keepalive);
         }
-        Answer::Body(assembler) => body_answer(&mut stream, &run, assembler, format.reject),
+        Answer::Body(assembler) => body_answer(&mut stream, run, assembler, format.reject),
     }
 }
 
@@ -179,11 +179,11 @@ pub(super) fn serve<E: Encoder, A: Assembler>(
 struct Run<'a> {
     gateway: &'a Gateway,
     admitted: &'a Admitted,
-    turn: &'a TurnRequest,
+    turn: TurnRequest,
 }
 
 impl Run<'_> {
-    fn run(&self, emit: &mut dyn FnMut(StreamEvent) -> Flow) {
+    fn run(self, emit: &mut dyn FnMut(StreamEvent) -> Flow) {
         self.gateway.run(self.admitted, self.turn, emit);
     }
 }
@@ -193,7 +193,7 @@ impl Run<'_> {
 /// schedules the pings from then on.
 fn stream_answer(
     stream: &mut Conn,
-    run: &Run<'_>,
+    run: Run<'_>,
     mut encoder: impl Encoder,
     reject: Reject,
     watch: &Watch,
@@ -233,7 +233,7 @@ fn stream_answer(
 }
 
 /// Assembles the turn into one body; a failed turn is an HTTP error answer.
-fn body_answer(stream: &mut Conn, run: &Run<'_>, mut assembler: impl Assembler, reject: Reject) {
+fn body_answer(stream: &mut Conn, run: Run<'_>, mut assembler: impl Assembler, reject: Reject) {
     run.run(&mut |event| {
         assembler.push(&event);
         Flow::Continue

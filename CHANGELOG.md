@@ -11,6 +11,15 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+### Changed
+
+- `qbd` replays its journal a line at a time, so a restart no longer takes memory in proportion to
+  `rotate_bytes`.
+- `qb gateway` holds fewer copies of a turn. Once a vendor request is built, only its JSON is kept
+  while the vendor answers; a batch submit frees the client's body too; a route that ignores the
+  client's effort and a conversation with another vendor's `thinking` no longer copy the turn. The
+  requests to the vendors are the same bytes.
+
 ## [0.5.1] - 2026-12-16
 
 ### Security

@@ -745,18 +745,11 @@ fn a_turn_streams_route_content_and_stop_in_order() {
     let calls = r.fake.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].1, "test-token-1");
-    let sent: Vec<&Block> = calls[0]
-        .2
-        .messages
-        .iter()
-        .flat_map(|m| &m.content)
-        .collect();
     assert_eq!(
-        sent.len(),
-        3,
-        "foreign thinking and emptied messages are dropped: {sent:?}"
+        serde_json::to_value(&calls[0].2.messages).unwrap(),
+        body["messages"],
+        "the adapter gets the conversation as it came and leaves foreign thinking out itself"
     );
-    assert!(matches!(sent[0], Block::Thinking { vendor, .. } if vendor == "vendor-a"));
 
     let s = state(&r.qbd);
     assert_eq!(s.leases, Vec::new(), "the lease is released");
@@ -1370,7 +1363,7 @@ fn a_turn_that_sent_its_last_event_can_no_longer_be_cancelled() {
     let req: TurnRequest = serde_json::from_value(turn_body("turn-1")).unwrap();
     let admitted = gateway.admit("client-a", &req).unwrap();
     let (mut cancel, mut slot_free) = (None, None);
-    gateway.run(&admitted, &req, &mut |event| {
+    gateway.run(&admitted, req, &mut |event| {
         if matches!(event, StreamEvent::Stop { .. }) {
             // The client is still being written to; the turn itself is over.
             cancel = Some(gateway.cancel("client-a", "turn-1"));

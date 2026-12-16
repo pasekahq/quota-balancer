@@ -1058,3 +1058,40 @@ fn cache_auto_1h_puts_the_one_hour_ttl_on_every_breakpoint() {
         assert_eq!((marks, hours), (3, 3), "{mode:?}");
     }
 }
+
+/// The turn of `turn_every_block.json`: every block kind, every place of a system message and
+/// text that JSON escapes.
+fn every_block() -> TurnRequest {
+    serde_json::from_slice(&fixture("turn_every_block.json")).expect("a canonical turn")
+}
+
+/// `req` without thinking of another vendor than [`VENDOR`] and the messages this empties.
+fn without_foreign_thinking(mut req: TurnRequest) -> TurnRequest {
+    for m in &mut req.messages {
+        m.content
+            .retain(|b| !matches!(b, Block::Thinking { vendor, .. } if vendor != VENDOR));
+    }
+    req.messages.retain(|m| !m.content.is_empty());
+    req
+}
+
+/// The vendor's prompt cache matches bytes, and the gateway builds the body in place of the client.
+#[test]
+fn the_body_keeps_its_bytes_and_leaves_out_foreign_thinking() {
+    for (name, target) in [
+        ("turn_every_block_api_key.json", on(SYSTEM_MODEL)),
+        ("turn_every_block_oauth.json", target(AuthMode::Oauth)),
+    ] {
+        let body = |req: &TurnRequest| {
+            let built = build(req, &target, &mut load).expect("builds");
+            serde_json::to_string(&built).expect("json") + "\n"
+        };
+        let sent = body(&every_block());
+        assert_eq!(sent.as_bytes(), fixture(name), "{name}: {sent}");
+        assert_eq!(
+            sent,
+            body(&without_foreign_thinking(every_block())),
+            "{name}"
+        );
+    }
+}

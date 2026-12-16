@@ -104,5 +104,5 @@ pub(super) fn turn(
         ping: SseEncoder::ping(),
         ping_interval: Duration::from_secs(fronts.ping_interval_s.into()),
     };
-    answer::serve(stream, gateway, watch, caller, &req.turn, answer, format);
+    answer::serve(stream, gateway, watch, caller, req.turn, answer, format);
 }
