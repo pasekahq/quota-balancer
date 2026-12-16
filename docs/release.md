@@ -46,9 +46,10 @@ Without `gh`, download the assets with any HTTP client from the URLs above; `sha
 
 The binaries are meant to be reproducible: the workflow builds each target twice, from checkouts
 at different paths, with paths remapped and `SOURCE_DATE_EPOCH` set to the commit time, and fails
-unless both builds are the same bytes. Rebuilding with the same stable Rust release as the
-release's log shows (`rustc -V` in the build job) and `ci/release.sh build <target>` should give
-the same SHA-256 as the release's bare binary.
+unless both builds are the same bytes. Rebuilding with the same stable Rust release and the same
+Ubuntu packages of gcc, binutils and musl as the release's log shows (`rustc -V` and `dpkg-query` in
+the build job) and `ci/release.sh build <target>` should give the same SHA-256 as the release's bare
+binary. The packages count because gcc writes its package version into the binary.
 
 ## What the workflow checks
 
@@ -84,7 +85,8 @@ builds, checks and checksums, and a dispatch also attests, but nothing is publis
    git push origin v<version>
    ```
 
-6. Watch the `Release` workflow. If it fails before the release exists, fix the cause in a pull
+6. Watch the `Release` workflow. After a failure outside the code, such as a lost download, rerun
+   the failed jobs. Otherwise, if it fails before the release exists, fix the cause in a pull
    request, delete the tag (`git push origin :refs/tags/v<version>` and `git tag -d v<version>`)
    and tag the new merge commit. Once a release is published, never move its tag: publish a new
    patch version instead.
