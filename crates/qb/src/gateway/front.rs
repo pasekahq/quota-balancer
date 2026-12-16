@@ -1106,7 +1106,7 @@ fn config_route_target(path: &str) -> Option<&str> {
 }
 
 /// Answers `req` of `actor` to `/v1/model/config/routes/{alias}`, which only the gateway's `own`
-/// uid may `PATCH`.
+/// uid may `PATCH`: another method is 405 from anyone and leaves no audit line.
 fn patch_config_route(
     stream: &mut Conn,
     gateway: &Gateway,
@@ -1115,14 +1115,14 @@ fn patch_config_route(
     actor: &str,
     own: bool,
 ) {
+    if req.method != Method::Patch {
+        return reject(stream, 405, ErrorClass::BadRequest, "method not allowed");
+    }
     if !own {
         let object = Some(gateway.config().file.display().to_string());
         let entry = audit::entry(actor, AuditAction::ConfigRoutes, object);
         gateway.record(&audit::refused(entry, CONFIG_OWNER));
         return reject(stream, 403, ErrorClass::Auth, CONFIG_OWNER);
-    }
-    if req.method != Method::Patch {
-        return reject(stream, 405, ErrorClass::BadRequest, "method not allowed");
     }
     let if_match = req.if_match.as_deref();
     respond(

@@ -17,6 +17,12 @@ made and verified is in [docs/release.md](docs/release.md).
   over-long `on_behalf_of`. `qbd` keeps the `run_id` on the lease and in the journal, so a local
   client sending long ones could grow the daemon past its memory limit.
 
+### Fixed
+
+- `qb gateway` answers a method other than `PATCH` on `/v1/model/config/routes/{alias}` with 405
+  to every caller and records no audit line; another uid's `GET` or `POST` got a 403 with a
+  `config_routes` refusal in the audit file.
+
 ## [0.5.1] - 2026-12-16
 
 ### Security

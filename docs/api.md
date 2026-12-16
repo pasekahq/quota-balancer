@@ -1072,7 +1072,7 @@ and no other backup.
 Changes one `[[routes]]` item of the config file in place, keeping every comment: the reasoning
 effort of a pin route or the steps of a chain route. Only the gateway's own uid may call it: any
 other caller gets 403 `auth` and an audit line; the loopback listener answers 404. Another
-method is 405 `bad_request`.
+method is 405 `bad_request` to any caller, checked first and not recorded.
 
 The body is a `ConfigRoutePatch` with `effort`, `chain` or both, unknown fields refused, a body
 with neither 400 `bad_request`:

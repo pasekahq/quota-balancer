@@ -9436,6 +9436,15 @@ fn only_the_gateway_s_own_uid_patches_a_route() {
     );
     assert_eq!((status, e.class), (403, ErrorClass::Auth), "{e:?}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    for method in ["GET", "POST", "PUT"] {
+        let (status, answer) = call(&r.gw, method, &route_path("spare"), "{}");
+        assert_eq!(
+            status,
+            405,
+            "{method}: {}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
     let entries: Vec<AuditEntry> = std::fs::read_to_string(&audit)
         .unwrap()
         .lines()
