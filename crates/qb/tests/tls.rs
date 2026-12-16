@@ -1,17 +1,14 @@
-//! Whole TLS 1.3 handshakes with the provider of `qb::pq_tls` (ADR-0002): in memory between two
+//! Whole TLS 1.3 handshakes with the provider of `qb::tls` (ADR-0002): in memory between two
 //! rustls ends, and (ignored, needs the network) against a vendor endpoint.
 
 #![allow(clippy::unwrap_used)]
-// rustls 0.23.48 deprecates ring::default_provider (no post-quantum groups); these tests build on
-// it as qb::pq_tls does (ADR-0002). The move to aws-lc-rs is tracked in #142.
-#![allow(deprecated)]
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::sync::Arc;
 
-use qb::pq_tls;
-use rustls::crypto::{CryptoProvider, ring};
+use qb::tls;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{
     ClientConfig, ClientConnection, Connection, NamedGroup, RootCertStore, ServerConfig,
@@ -19,18 +16,18 @@ use rustls::{
 };
 
 /// A test CA and a `localhost` leaf it signed (ECDSA P-256), made for these tests only.
-const CA: &[u8] = include_bytes!("fixtures/pq_tls/ca.der");
-const LEAF: &[u8] = include_bytes!("fixtures/pq_tls/leaf.der");
-const LEAF_KEY: &[u8] = include_bytes!("fixtures/pq_tls/leaf.key.der");
+const CA: &[u8] = include_bytes!("fixtures/tls/ca.der");
+const LEAF: &[u8] = include_bytes!("fixtures/tls/leaf.der");
+const LEAF_KEY: &[u8] = include_bytes!("fixtures/tls/leaf.key.der");
 
-/// A peer without the hybrid group that settles on X25519: ring with that group alone.
+/// A peer without the hybrid group that settles on X25519: aws-lc-rs with that group alone.
 ///
-/// Not ring's defaults: since 0.23.48 a rustls server ranks its groups itself (post-quantum, then
-/// secp384r1, then X25519) whatever either side's order, so a default ring peer would pick
-/// secp384r1 and ask for its share with a retry.
+/// Not a classical default: since 0.23.48 a rustls server ranks its groups itself (post-quantum,
+/// then secp384r1, then X25519) whatever either side's order, so a peer with every classical
+/// group would pick secp384r1 and ask for its share with a retry.
 fn classic() -> Arc<CryptoProvider> {
-    let mut provider = (*pq_tls::provider()).clone();
-    provider.kx_groups = vec![ring::kx_group::X25519];
+    let mut provider = (*tls::provider()).clone();
+    provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
     Arc::new(provider)
 }
 
@@ -103,8 +100,22 @@ fn connect(client: &mut Connection, server: &mut Connection) -> (NamedGroup, usi
 }
 
 #[test]
+fn the_provider_is_aws_lc_rs_with_the_hybrid_group_first_and_x25519_beside_it() {
+    let groups: Vec<_> = tls::provider().kx_groups.iter().map(|g| g.name()).collect();
+    assert_eq!(
+        groups,
+        [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ]
+    );
+}
+
+#[test]
 fn two_hybrid_ends_agree_on_the_hybrid_group_in_one_round_trip() {
-    let (mut client, mut server) = (client(pq_tls::provider()), server(pq_tls::provider()));
+    let (mut client, mut server) = (client(tls::provider()), server(tls::provider()));
     assert_eq!(
         connect(&mut client, &mut server),
         (NamedGroup::X25519MLKEM768, 2)
@@ -114,22 +125,22 @@ fn two_hybrid_ends_agree_on_the_hybrid_group_in_one_round_trip() {
 #[test]
 fn a_server_without_the_hybrid_group_gets_x25519_with_no_retry() {
     let classic = classic();
-    let (mut client, mut server) = (client(pq_tls::provider()), server(classic));
+    let (mut client, mut server) = (client(tls::provider()), server(classic));
     assert_eq!(connect(&mut client, &mut server), (NamedGroup::X25519, 2));
 }
 
 #[test]
 fn a_client_without_the_hybrid_group_still_connects() {
     let classic = classic();
-    let (mut client, mut server) = (client(classic), server(pq_tls::provider()));
+    let (mut client, mut server) = (client(classic), server(tls::provider()));
     assert_eq!(connect(&mut client, &mut server), (NamedGroup::X25519, 2));
 }
 
 #[test]
 fn a_hybrid_only_client_and_a_hybrid_server_need_no_classical_group() {
-    let mut only = ring::default_provider();
-    only.kx_groups = vec![pq_tls::X25519MLKEM768];
-    let (mut client, mut server) = (client(Arc::new(only)), server(pq_tls::provider()));
+    let mut only = aws_lc_rs::default_provider();
+    only.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
+    let (mut client, mut server) = (client(Arc::new(only)), server(tls::provider()));
     assert_eq!(
         connect(&mut client, &mut server),
         (NamedGroup::X25519MLKEM768, 2)
@@ -138,12 +149,12 @@ fn a_hybrid_only_client_and_a_hybrid_server_need_no_classical_group() {
 
 /// Interop with independent implementations: a client offering only the hybrid group completes
 /// a handshake with each vendor endpoint qb talks to. Needs the network:
-/// `cargo test -p qb --test pq_tls -- --ignored`.
+/// `cargo test -p qb --test tls -- --ignored`.
 #[test]
 #[ignore = "needs the network"]
 fn vendor_endpoints_accept_the_hybrid_group() {
-    let mut only = ring::default_provider();
-    only.kx_groups = vec![pq_tls::X25519MLKEM768];
+    let mut only = aws_lc_rs::default_provider();
+    only.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
     let only = Arc::new(only);
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),

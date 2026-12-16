@@ -35,7 +35,7 @@ Order matters; each item lands as its own PR with tests.
    bearer auth, singleflight probe requests to agents.
 5. **CLI**: `pick/report/state/why`, `report --from-stream-json <file>`, `simulate <journal>`.
 6. **Agent**: reverse connection to the daemon, lazy probe (TTL, back-off, `Retry-After`) via
-   `ureq` + rustls (ring), landlock (read-only credential dirs, TCP 443 only), `zeroize`,
+   `ureq` + rustls (aws-lc-rs), landlock (read-only credential dirs, TCP 443 only), `zeroize`,
    non-dumpable; probe **off by default**.
 7. **Service hardening check**: `systemd-analyze security` in CI for all units; `on_dead` /
    `on_recover` hooks (exec).

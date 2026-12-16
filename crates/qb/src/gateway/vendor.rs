@@ -34,7 +34,7 @@ const MAX_SHORT_BODY: u64 = 64 << 10;
 const READ_BYTES: usize = 16 << 10;
 
 /// The ureq config of an attempt: [`CONNECT_TIMEOUT`], [`ATTEMPT_TIMEOUT`], no proxy, no
-/// redirects, every status as an answer, and the hybrid post-quantum TLS of [`crate::pq_tls`].
+/// redirects, every status as an answer, and the hybrid post-quantum TLS of [`crate::tls`].
 pub fn attempt_config() -> ureq::config::Config {
     attempt_within(ATTEMPT_TIMEOUT)
 }
@@ -60,7 +60,7 @@ fn builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
         .max_redirects(0)
         .proxy(None)
         .timeout_connect(Some(CONNECT_TIMEOUT))
-        .tls_config(crate::pq_tls::tls_config())
+        .tls_config(crate::tls::tls_config())
 }
 
 /// ureq's resolver with no deadline, so a lookup runs on the calling thread: given one, it
