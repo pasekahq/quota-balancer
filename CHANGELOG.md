@@ -24,6 +24,10 @@ made and verified is in [docs/release.md](docs/release.md).
   `config_routes` refusal in the audit file.
 - The lines a `PUT` or `PATCH` of `/v1/model/config/routes` adds to a gateway config file whose
   lines end in `\r\n` end in `\r\n` too, not in a bare `\n`.
+- `qb units check` takes the last assignment of a single-valued directive, as systemd does, so an
+  installed unit that sets `RuntimeDirectoryPreserve=no` and then `=yes` no longer drifts from a
+  shipped `=yes`; and it keeps the whitespace inside a quoted value, so `Environment="A=b  c"`
+  drifts from `Environment="A=b c"`.
 
 ## [0.5.1] - 2026-12-16
 

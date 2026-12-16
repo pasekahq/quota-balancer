@@ -56,7 +56,67 @@ impl fmt::Display for Malformed {
 
 impl std::error::Error for Malformed {}
 
-/// One directive's effective values in assignment order: an empty assignment clears the list.
+/// Directives that take one value, where systemd's last assignment wins: the ones of this kind
+/// the shipped units set, and a few more an installed copy commonly adds. Any other directive is
+/// compared as a list that each assignment extends, as `Environment` or `ExecStartPre` are.
+const SINGLE_VALUED: &[&str] = &[
+    "Accept",
+    "CPUQuota",
+    "CPUWeight",
+    "Description",
+    "DevicePolicy",
+    "DirectoryMode",
+    "DynamicUser",
+    "Group",
+    "KeyringMode",
+    "KillMode",
+    "KillSignal",
+    "LimitNOFILE",
+    "LockPersonality",
+    "MemoryDenyWriteExecute",
+    "MemoryHigh",
+    "MemoryMax",
+    "MemorySwapMax",
+    "Nice",
+    "NoNewPrivileges",
+    "PrivateDevices",
+    "PrivateNetwork",
+    "PrivateTmp",
+    "PrivateUsers",
+    "ProcSubset",
+    "ProtectClock",
+    "ProtectControlGroups",
+    "ProtectHome",
+    "ProtectHostname",
+    "ProtectKernelLogs",
+    "ProtectKernelModules",
+    "ProtectKernelTunables",
+    "ProtectProc",
+    "ProtectSystem",
+    "RemoveIPC",
+    "RemoveOnStop",
+    "Restart",
+    "RestartSec",
+    "RestrictRealtime",
+    "RestrictSUIDSGID",
+    "RuntimeDirectoryMode",
+    "RuntimeDirectoryPreserve",
+    "SocketGroup",
+    "SocketMode",
+    "SocketUser",
+    "StateDirectoryMode",
+    "SystemCallErrorNumber",
+    "TasksMax",
+    "TimeoutStartSec",
+    "TimeoutStopSec",
+    "Type",
+    "UMask",
+    "User",
+    "WorkingDirectory",
+];
+
+/// One directive's effective values in assignment order: an empty assignment clears the list,
+/// and an assignment of a [`SINGLE_VALUED`] directive replaces its value.
 struct Directive {
     section: String,
     key: String,
@@ -64,8 +124,9 @@ struct Directive {
 }
 
 /// The directives of `text` in order of first assignment, with systemd's rules: `#` and `;`
-/// lines are comments, a trailing `\` continues the line, whitespace around `=` and inside a
-/// value collapses. A directive whose effective list is empty counts as unset.
+/// lines are comments, a trailing `\` continues the line, whitespace around `=` and between the
+/// words of a value collapses, the last assignment of a [`SINGLE_VALUED`] directive wins. Text in
+/// quotes keeps its whitespace. A directive whose effective list is empty counts as unset.
 fn directives(text: &str) -> Result<Vec<Directive>, Malformed> {
     let mut out: Vec<Directive> = Vec::new();
     let mut section = String::new();
@@ -102,7 +163,7 @@ fn directives(text: &str) -> Result<Vec<Directive>, Malformed> {
         if key.is_empty() {
             return Err(Malformed { line: i + 1 });
         }
-        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        let value = collapsed(value);
         let at = out
             .iter()
             .position(|d| d.section == section && d.key == key);
@@ -116,14 +177,50 @@ fn directives(text: &str) -> Result<Vec<Directive>, Malformed> {
             });
             out.last_mut().expect("a directive was just pushed")
         };
-        if value.is_empty() {
+        if value.is_empty() || SINGLE_VALUED.contains(&key) {
             directive.values.clear();
-        } else {
+        }
+        if !value.is_empty() {
             directive.values.push(value);
         }
     }
     out.retain(|d| !d.values.is_empty());
     Ok(out)
+}
+
+/// `value` with each run of whitespace outside quotes made one space and none at either end; a
+/// part in single or double quotes that start a word, a backslash escape inside it included,
+/// stays as written, as systemd reads quotes only at the start of a word.
+fn collapsed(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut quote = None;
+    let mut blank = false;
+    let mut chars = value.trim().chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                out.push(c);
+                if c == '\\' {
+                    out.extend(chars.next());
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None if c.is_whitespace() => blank = true,
+            None => {
+                let word_start = out.is_empty() || blank;
+                if blank {
+                    out.push(' ');
+                    blank = false;
+                }
+                if word_start && (c == '"' || c == '\'') {
+                    quote = Some(c);
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// The values `list` gives the directive of `d`'s section and key, `None` if it sets none.
@@ -207,6 +304,47 @@ mod tests {
                 "u.service: [Service] UMask: shipped 0077, installed unset".to_owned()
             ])
         );
+    }
+
+    #[test]
+    fn the_last_assignment_of_a_single_valued_directive_wins() {
+        let shipped = "[Service]\nRuntimeDirectoryPreserve=yes\nEnvironment=A=1\n";
+        let installed = "[Service]\nRuntimeDirectoryPreserve=no\nRuntimeDirectoryPreserve=yes\n\
+                         Environment=A=1\n";
+        assert_eq!(drift("u.service", shipped, installed), Ok(Vec::new()));
+        let back = "[Service]\nRuntimeDirectoryPreserve=yes\nRuntimeDirectoryPreserve=no\n\
+                    Environment=A=1\n";
+        assert_eq!(
+            drift("u.service", shipped, back),
+            Ok(vec![
+                "u.service: [Service] RuntimeDirectoryPreserve: shipped yes, installed no"
+                    .to_owned()
+            ])
+        );
+        let twice = "[Service]\nRuntimeDirectoryPreserve=yes\nEnvironment=B=0\nEnvironment=A=1\n";
+        assert_eq!(
+            drift("u.service", shipped, twice),
+            Ok(vec![
+                "u.service: [Service] Environment: shipped A=1, installed B=0 | A=1".to_owned()
+            ])
+        );
+    }
+
+    #[test]
+    fn whitespace_in_quotes_counts_and_outside_them_collapses() {
+        let shipped = "[Service]\nEnvironment=\"A=b c\" B=1\n";
+        let spaced = "[Service]\nEnvironment=  \"A=b c\"   B=1 \n";
+        assert_eq!(drift("u.service", shipped, spaced), Ok(Vec::new()));
+        let quoted = "[Service]\nEnvironment=\"A=b  c\" B=1\n";
+        assert_eq!(
+            drift("u.service", shipped, quoted),
+            Ok(vec![
+                "u.service: [Service] Environment: shipped \"A=b c\" B=1, installed \"A=b  c\" B=1"
+                    .to_owned()
+            ])
+        );
+        assert_eq!(collapsed(r#" 'x  \'  y'   z "#), r#"'x  \'  y' z"#);
+        assert_eq!(collapsed("qbd's  daemon   'a  b'"), "qbd's daemon 'a  b'");
     }
 
     #[test]
