@@ -213,7 +213,7 @@ refreshes the login for later picks.
 | daemon RSS idle / after 10⁴ picks | ≲ 2 MiB / ≤ 4 MiB (`MemoryMax=16M`) |
 | agent RSS idle / during probe | ≲ 2 MiB / ≲ 6 MiB |
 | gateway RSS idle / per turn in flight | ≤ 4 MiB / ≲ 1 MiB plus twice the request body |
-| binary | static musl, ≤ 4 MiB with TLS, the gateway and both of its fronts (owner decision) |
+| binary | static musl, ≤ 4.5 MiB with TLS (aws-lc-rs), the gateway and both of its fronts (owner decision; 4 MiB before #142) |
 | dependencies | ≤ 12 direct, ≲ 50 total |
 | CPU | 0 wake-ups/s idle (daemon, agent and gateway); pick ≤ 50 µs server-side, p99 ≤ 1 ms over UDS from connect to response; gateway p99 ≤ 5 ms from a request to its upstream request |
 | disk | ≤ ~150 B per pick, or 0 with `journal = off`; `qbd` writes its `roles_file` with a 0600 backup only on an admin's `PUT /v1/admin/roles` that changes it; the gateway writes credential files on a refresh without a backup and on a key replacement or a sign-in with 0600 backups of the replaced ones, `spend_file`, `audit_file`, the usage ledger, named clients' token files, `grace_file`, and its config file with a 0600 backup on a `PUT /v1/model/config/routes` or `PATCH /v1/model/config/routes/{alias}` that changes it |

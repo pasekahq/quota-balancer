@@ -28,7 +28,8 @@ made and verified is in [docs/release.md](docs/release.md).
   built with Rust 1.93 or newer: a file about 100 KB smaller with the same code. An older Rust
   links it as before.
 - New build dependency: `aws-lc-sys` compiles aws-lc's C (with the `cc` toolchain the musl build
-  already used for `ring`). Binary size: SIZE_TBD.
+  already used for `ring`). The static x86_64 binary grows from 3,888,184 to about 4,564,248 bytes,
+  and its budget in `ci/budgets.sh` rises from 4 MiB to 4.5 MiB (owner decision).
 
 ## [0.5.0] - 2026-12-15
 

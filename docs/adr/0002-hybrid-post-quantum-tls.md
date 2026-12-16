@@ -53,7 +53,9 @@ is under "Before #142" below.
   the musl build (no cmake, no bindgen: its bindings for x86_64 and aarch64 musl are
   pregenerated). Its licences (ISC, Apache-2.0, MIT, BSD-3-Clause) are already allowed in
   `deny.toml`.
-- Binary size (static musl x86_64, release profile): SIZE_TBD.
+- Binary size (static musl x86_64, release profile): 4,564,248 bytes against 3,888,184 with `ring`
+  and `pq_tls.rs` (+676,064). The owner raised the binary budget from 4 MiB to 4.5 MiB
+  (4,718,592 bytes) for this move.
 - The tests in `crates/qb/tests/tls.rs` check the group order and run whole handshakes with
   hybrid and classical peers; the ignored `vendor_endpoints_accept_the_hybrid_group` checks
   interop with the vendors over the network.

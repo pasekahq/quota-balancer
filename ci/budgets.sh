@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Static release binary: size <= QB_MAX_BINARY_BYTES (default 4 MiB) and static linking, for the one
+# Static release binary: size <= QB_MAX_BINARY_BYTES (default 4.5 MiB) and static linking, for the one
 # binary that runs as qbd, qb agent, the CLI and qb gateway.
 # The budgets CI job then runs the acceptance lane, crates/qb/tests/acceptance.rs, on this binary
 # (docs/design.md, "Budgets"):
@@ -12,8 +12,9 @@
 set -euo pipefail
 
 bin="${1:-target/x86_64-unknown-linux-musl/release/qb}"
-max_bytes="${QB_MAX_BINARY_BYTES:-4194304}"
-# 4 MiB (owner decision): room for TLS, the gateway and its qb-anthropic and qb-openai fronts.
+max_bytes="${QB_MAX_BINARY_BYTES:-4718592}"
+# 4.5 MiB (owner decision, #142): room for TLS from aws-lc-rs, the gateway and its qb-anthropic
+# and qb-openai fronts. It was 4 MiB with the ring provider.
 fail=0
 
 size=$(stat -c %s "$bin")
