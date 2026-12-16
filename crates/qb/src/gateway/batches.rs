@@ -621,6 +621,23 @@ fn publish_spend(gateway: &Gateway, config: &GatewayConfig, login: &str) {
     }
 }
 
+/// The pick of a batch submit: the route's role and pin among its `api_key` Anthropic `logins`,
+/// the idempotency key as the run id, on behalf of `client`.
+fn pick_request(route: &Route, key: &str, client: &str, logins: &[String]) -> PickRequest {
+    PickRequest {
+        role: route.role.clone(),
+        difficulty: route.difficulty,
+        pin: route.pin(0),
+        resume_of: None,
+        avoid_vendor: None,
+        need: Vec::new(),
+        expected_minutes: route.expected_minutes,
+        run_id: Some(key.to_owned()),
+        on_behalf_of: Some(client.to_owned()),
+        logins: Some(logins.to_vec()),
+    }
+}
+
 /// Answers `POST /v1/model/batches` of `client` with `body`: creates the batch on a login qbd
 /// picks among the route's `api_key` Anthropic logins and stores it before the answer, or
 /// answers the batch an earlier submit of the same body and key created. On a login with a
@@ -666,18 +683,12 @@ pub(super) fn submit(
         )));
     }
     let pick = gateway
-        .pick_once(&PickRequest {
-            role: route.role.clone(),
-            difficulty: route.difficulty,
-            pin: route.pin(0),
-            resume_of: None,
-            avoid_vendor: None,
-            need: Vec::new(),
-            expected_minutes: route.expected_minutes,
-            run_id: Some(submit.idempotency_key.clone()),
-            on_behalf_of: Some(client.to_owned()),
-            logins: Some(logins.clone()),
-        })
+        .pick_once(&pick_request(
+            route,
+            &submit.idempotency_key,
+            client,
+            &logins,
+        ))
         .map_err(|e| (e.class.http_status(), e))?;
     let (Decision::Run, Some(lease), Some(model), Some(login)) = (
         pick.decision,

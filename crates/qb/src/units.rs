@@ -343,7 +343,7 @@ mod tests {
                     .to_owned()
             ])
         );
-        assert_eq!(collapsed(r#" 'x  \'  y'   z "#), r#"'x  \'  y' z"#);
+        assert_eq!(collapsed(r" 'x  \'  y'   z "), r"'x  \'  y' z");
         assert_eq!(collapsed("qbd's  daemon   'a  b'"), "qbd's daemon 'a  b'");
     }
 
