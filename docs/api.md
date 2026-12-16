@@ -61,6 +61,8 @@ candidate declares capabilities, so it filters nothing and the pick is the one w
 `on_behalf_of` names the end client a
 relaying caller such as `qb gateway` picks for: 1 to 128 bytes, else 400 `bad_request`. It is
 kept on the lease and in the journal; no decision, rate limit or report check reads it.
+`run_id` is at most 128 bytes, else 400 `bad_request`; it is kept on the lease and in the
+journal as well.
 
 `logins` is an allow-list of 1 to 32 distinct declared login names, else 400 `bad_request`.
 With it a candidate runs only on the logins of its vendor that are on the list, on the requested
@@ -592,8 +594,11 @@ turn the tag's logins among them, so no attempt runs on another login, and
 `avoid_vendor` after a vendor failure on a ladder or pin route. A `wait` caused by `resume_of` is asked again once
 without it. `qbd` accepts `resume_of` but does not use it yet, so `session_key` only names the
 run: turns of one session are not kept on one login for the prompt cache. The picked login's credential entry gives the credential kind, which selects the
-vendor adapter. After the attempt the gateway reports to `qbd` with the lease,
-`release: true`, the windows the vendor showed, and the outcome:
+vendor adapter. A pick or a lease report that `qbd` answers 429 (its `[limits]` bucket of the
+gateway's client is empty) is sent again after 250, 500 and 1000 ms; a pick refused every time
+ends the turn `overloaded` with `retry_after: 1` and a message naming `qbd`'s rate limit. After the
+attempt the gateway reports to `qbd` with the lease, `release: true`, the windows the vendor
+showed, and the outcome:
 
 | Attempt ended with | `qbd` outcome | before any event reached the client |
 |---|---|---|
@@ -1070,7 +1075,7 @@ and no other backup.
 Changes one `[[routes]]` item of the config file in place, keeping every comment: the reasoning
 effort of a pin route or the steps of a chain route. Only the gateway's own uid may call it: any
 other caller gets 403 `auth` and an audit line; the loopback listener answers 404. Another
-method is 405 `bad_request`.
+method is 405 `bad_request` to any caller, checked first and not recorded.
 
 The body is a `ConfigRoutePatch` with `effort`, `chain` or both, unknown fields refused, a body
 with neither 400 `bad_request`:
@@ -1089,7 +1094,7 @@ their lines; new steps follow the last one in the chain's own form, inline table
 `[[routes.chain]]` tables. Only the text of a value that changes is rewritten, and text is
 added or removed only for added or removed keys and steps; a value equal to the file's changes
 no byte, and comments inside and between items, key order, blank lines and every other route stay
-byte for byte. A field that does not fit the route's kind is 400 `bad_request` naming it and
+byte for byte. Added lines end in `\r\n` when the file's first line does. A field that does not fit the route's kind is 400 `bad_request` naming it and
 the kind, for example `` `chain` does not fit route `fast`, a pin route ``; an alias the file
 has no item for is 404 `bad_request`; an empty `chain` is 400 `bad_request`. A route's kind,
 alias, role, difficulty, `logins`, `client_effort` and `expected_minutes`, and adding or removing
@@ -1340,11 +1345,12 @@ status and the cancel leave the store as it is.
 
 Each vendor request of the create, the status and the cancel is bounded by 10 s for its connect
 and 600 s in all. A results body has no bound on its total time: the results request and the
-head of its answer are bounded by 600 s each, and a read of the answer that gets no byte for
-120 s breaks it, so a body that keeps flowing is copied whole and one that stalls ends as a cut
-transfer. While it reads the results the gateway watches the caller's connection: a caller who
-hangs up shuts the vendor connection down when the gateway's main thread sees the hang-up,
-without waiting for the 120 s.
+head of its answer are bounded by 600 s each, and any read of the answer, of its head as of its
+body, that gets no byte for 120 s breaks it. So a head that does not arrive within 120 s is no
+answer (502), a body that keeps flowing is copied whole and one that stalls ends as a cut
+transfer. From the status read that precedes the results request to the body's end the gateway
+watches the caller's connection: a caller who hangs up shuts the vendor connection down when the
+gateway's main thread sees the hang-up, without waiting for the 120 s.
 
 The CLI sends these four requests to the gateway on `--socket`. `qb batch submit --route <alias>
 --key <idempotency_key> <file>` reads `file` (`-` for stdin) as JSONL, one `BatchRequest`

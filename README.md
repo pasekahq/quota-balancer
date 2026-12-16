@@ -166,7 +166,9 @@ next to a Hermes agent and switches that agent's Anthropic provider to it.
    credential owner, `qb units check ~/.config/systemd/user/qb-agent.service
    ~/.config/systemd/user/qb-gateway.service`. Each missing, extra or changed directive is one
    line naming the unit, section and directive with the shipped and installed values; exit 1
-   when any unit drifts, 0 with `<unit>: no drift` for each.
+   when any unit drifts, 0 with `<unit>: no drift` for each. Values are compared as systemd
+   reads them: the last assignment of a single-valued directive such as `UMask` wins, a list
+   such as `Environment` collects every assignment, and whitespace counts only inside quotes.
 3. Apply the reported changes you want by hand in the unit file, or in a drop-in
    (`<unit>.d/*.conf`). A drift that is your own edit (user, socket mode, paths) stays.
 4. `systemctl daemon-reload` (`systemctl --user daemon-reload` for user units), then restart

@@ -45,7 +45,8 @@ pub(super) fn attempt_within(attempt: Duration) -> ureq::config::Config {
 }
 
 /// The config of a request whose body may flow for any time: [`attempt_config`] whose request
-/// and answer head are bounded by `attempt` each and whose body by `idle` of silence per read.
+/// and answer head are bounded by `attempt` each, and whose every read, of the head as of the
+/// body, by `idle` of silence.
 pub(super) fn streaming_config(attempt: Duration, idle: Duration) -> ureq::config::Config {
     builder()
         .timeout_send_request(Some(attempt))

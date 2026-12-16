@@ -5,6 +5,7 @@
 //!
 //! An item spans from its `[[routes]]` header to the end of the line of its last value, so
 //! comments and blank lines after that line stay, and comments inside an item go with it.
+//! Lines an edit adds end in `\r\n` when the file's first line does, else in `\n`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -128,17 +129,18 @@ fn table_step(step: &ConfigStep) -> String {
 /// `text` is not TOML, or its `routes` are not `[[routes]]` tables.
 pub fn splice(file: &Path, text: &str, items: &str) -> Result<String, Error> {
     let ranges = item_ranges(file, text)?;
+    let crlf = uses_crlf(text);
     let mut out = String::with_capacity(text.len() + items.len());
     let Some(first) = ranges.first() else {
         out.push_str(text);
         if !text.is_empty() && !text.ends_with('\n') {
-            out.push('\n');
+            push_lines(&mut out, "\n", crlf);
         }
-        out.push_str(items);
+        push_lines(&mut out, items, crlf);
         return Ok(out);
     };
     out.push_str(&text[..first.start]);
-    out.push_str(items);
+    push_lines(&mut out, items, crlf);
     let mut at = first.end;
     for r in &ranges[1..] {
         out.push_str(&text[at..r.start]);
@@ -146,6 +148,20 @@ pub fn splice(file: &Path, text: &str, items: &str) -> Result<String, Error> {
     }
     out.push_str(&text[at..]);
     Ok(out)
+}
+
+/// Whether the first line of `text` ends in `\r\n`.
+fn uses_crlf(text: &str) -> bool {
+    text.find('\n').is_some_and(|n| text[..n].ends_with('\r'))
+}
+
+/// Appends `added`, whose lines end in `\n`, to `out`, each `\n` as `\r\n` when `crlf`.
+fn push_lines(out: &mut String, added: &str, crlf: bool) {
+    if crlf {
+        out.push_str(&added.replace('\n', "\r\n"));
+    } else {
+        out.push_str(added);
+    }
 }
 
 /// The byte ranges of the `[[routes]]` items of `text`, in file order.
@@ -315,15 +331,16 @@ pub fn set_spend_caps(
     Ok(apply(text, edits))
 }
 
-/// `text` with each range of `edits` replaced by its text; the ranges do not overlap, and
-/// insertions at one place keep the order of `edits`.
+/// `text` with each range of `edits` replaced by its text, whose line breaks follow `text`'s;
+/// the ranges do not overlap, and insertions at one place keep the order of `edits`.
 fn apply(text: &str, mut edits: Vec<Edit>) -> String {
     sort_by(&mut edits, |(a, _), (b, _)| a.start.cmp(&b.start));
+    let crlf = uses_crlf(text);
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for (range, with) in edits {
         out.push_str(&text[at..range.start]);
-        out.push_str(&with);
+        push_lines(&mut out, &with, crlf);
         at = range.end;
     }
     out.push_str(&text[at..]);
@@ -947,6 +964,43 @@ mod tests {
         assert_eq!(
             spliced("socket = \"/s\"", &[route("a")]),
             "socket = \"/s\"\n[[routes]]\nalias = \"a\"\nrole = \"gateway\"\ndifficulty = 1\n"
+        );
+    }
+
+    #[test]
+    fn lines_added_to_a_crlf_file_end_in_crlf() {
+        let crlf = |text: &str| text.replace('\n', "\r\n");
+        let routes = crlf(ROUTES);
+        for (alias, patch) in [
+            ("bare", effort("high")),
+            (
+                "tables",
+                steps(&[("v1", "m1", Some("low")), ("v2", "m2", None)]),
+            ),
+            (
+                "tables",
+                steps(&[("v1", "m1", None), ("v2", "m2", None), ("v3", "m3", None)]),
+            ),
+            ("tables", steps(&[("v1", "m1", None)])),
+            (
+                "inline",
+                steps(&[("v1", "m1", None), ("v2", "m2", None), ("v3", "m3", None)]),
+            ),
+            ("inline", steps(&[("v1", "m1", None)])),
+        ] {
+            let want = crlf(&patched(ROUTES, alias, &patch).unwrap());
+            assert_eq!(patched(&routes, alias, &patch).unwrap(), want, "{alias}");
+        }
+        let caps = [("key-1", None), ("key-2", Some(1.5))];
+        let want = crlf(&capped(LOGINS, &caps).unwrap());
+        assert_eq!(capped(&crlf(LOGINS), &caps).unwrap(), want);
+        let text = "socket = \"/s\"\n[[routes]]\nalias = \"a\"\nrole = \"r\"\ndifficulty = 1\n";
+        let want = crlf(&spliced(text, &[route("b"), route("c")]));
+        assert_eq!(spliced(&crlf(text), &[route("b"), route("c")]), want);
+        assert_eq!(
+            spliced("socket = \"/s\"\r\nlisten = \"x\"", &[route("a")]),
+            "socket = \"/s\"\r\nlisten = \"x\"\r\n[[routes]]\r\nalias = \"a\"\r\n\
+             role = \"gateway\"\r\ndifficulty = 1\r\n"
         );
     }
 }

@@ -176,8 +176,9 @@ enum Call {
     BatchCancel(String, Duration),
 }
 
-const BATCH_USAGE: &str = "expected `batch submit --route ALIAS --key KEY <FILE>` or \
-                           `batch status|results|cancel <BATCH_ID>`";
+const BATCH_USAGE: &str = "expected `batch submit --route ALIAS --key KEY [--timeout S] <FILE>`, \
+                           `batch status|cancel [--timeout S] <BATCH_ID>` or \
+                           `batch results <BATCH_ID>`";
 
 /// How long `qb batch submit|status|cancel` waits for the answer: above the gateway's bound of
 /// the one vendor request each makes, the margin covering its calls to qbd.

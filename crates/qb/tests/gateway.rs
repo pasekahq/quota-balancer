@@ -1959,6 +1959,35 @@ chain = [
     }
 }
 
+#[test]
+fn a_pick_and_a_lease_report_qbd_rate_limits_are_sent_again_and_the_lease_is_released() {
+    // One token, refilled every 500 ms: the gateway's announcements at start take it, then the
+    // pick and the report right after it each find the bucket empty and go through only on a
+    // later try.
+    let qbd_text = QBD_THREE_VENDORS.replacen(
+        "rate_per_s = 1000.0\nburst = 1000",
+        "rate_per_s = 2.0\nburst = 1",
+        1,
+    );
+    let r = chain_rig_with(&qbd_text, None, "");
+    let (status, _, events) = turn(&r.gw, &turn_body("turn-1"));
+    assert_eq!(status, 200);
+    let got = kinds(&events);
+    assert_eq!(got.last().unwrap(), "stop End", "{got:?}");
+    // The test shares the gateway's bucket: its own 429 waits for the next token.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let state = loop {
+        let (status, body) = qb::client::call(&r.qbd, "GET", paths::STATE, None, None).unwrap();
+        if status == 200 {
+            break serde_json::from_slice::<StateResponse>(&body).unwrap();
+        }
+        assert_eq!(status, 429, "{}", String::from_utf8_lossy(&body));
+        assert!(Instant::now() < deadline, "qbd keeps refusing the state");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(state.leases.len(), 0, "the report released the lease");
+}
+
 fn usage_limit(resets: u64) -> Script {
     Script::Fail(
         Vec::new(),
@@ -9436,6 +9465,15 @@ fn only_the_gateway_s_own_uid_patches_a_route() {
     );
     assert_eq!((status, e.class), (403, ErrorClass::Auth), "{e:?}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    for method in ["GET", "POST", "PUT"] {
+        let (status, answer) = call(&r.gw, method, &route_path("spare"), "{}");
+        assert_eq!(
+            status,
+            405,
+            "{method}: {}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
     let entries: Vec<AuditEntry> = std::fs::read_to_string(&audit)
         .unwrap()
         .lines()
@@ -12948,7 +12986,15 @@ fn a_results_body_that_keeps_flowing_outlasts_the_attempt_bound_and_a_silent_one
 #[test]
 fn a_caller_who_hangs_up_mid_body_ends_the_vendor_read_and_the_batch_stays_unsettled() {
     let idle = Duration::from_secs(30);
-    let b = bounded_batch_rig(Duration::from_secs(60), idle);
+    let usage = temp_dir("gwu").join("usage.jsonl");
+    let b = batch_rig_with(
+        &key_files(),
+        two_keys,
+        &usage_table(&usage, 1 << 20),
+        own_uid(),
+        &[],
+        |g| g.batch_bounds(Duration::from_secs(60), idle),
+    );
     b.vendor.answer(message_batch("msgbatch_01", false));
     batch_status(submit_batch(&b.gw, &batch_body("key-1", &["item-1"])));
     let prefix = canceled("item-1");
@@ -12974,12 +13020,59 @@ fn a_caller_who_hangs_up_mid_body_ends_the_vendor_read_and_the_batch_stays_unset
         after < Duration::from_secs(2),
         "the vendor connection closed {after:?} after the hang-up, idle bound {idle:?}"
     );
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(settled_of(&b, "msgbatch_01"), Value::Null, "unsettled");
-    read_results(&b, &b.gw, "msgbatch_01", &prefix);
+    // Until the hung-up read lets go of the batch, a complete read copies the body but settles
+    // nothing; the first complete read after it settles the batch and appends its usage line,
+    // which a batch the hung-up read had settled would not get.
+    let tokens = json!({"input_tokens": 10, "output_tokens": 20});
+    let body = results_body(&[succeeded("item-1", "end_turn", &tokens)]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while settled_of(&b, "msgbatch_01").is_null() {
+        assert!(
+            Instant::now() < deadline,
+            "no complete read settles the batch"
+        );
+        read_results(&b, &b.gw, "msgbatch_01", &body);
+    }
+    let lines = usage_lines(&usage);
+    let ids: Vec<_> = lines.iter().map(|l| l.custom_id.as_deref()).collect();
+    assert_eq!(ids, [Some("item-1")], "a complete read settled it");
+}
+
+#[test]
+fn a_caller_who_hangs_up_during_the_status_read_ends_the_vendor_read() {
+    let attempt = Duration::from_secs(60);
+    let b = bounded_batch_rig(attempt, Duration::from_secs(30));
+    b.vendor.answer(message_batch("msgbatch_01", false));
+    batch_status(submit_batch(&b.gw, &batch_body("key-1", &["item-1"])));
+    b.vendor
+        .answer(Answer::Hold(b"{\"id\": \"msgbatch_01\"".to_vec()));
+    let before = b.vendor.received().len();
+    let s = results_of(&b.gw, "msgbatch_01");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while b.vendor.received().len() == before {
+        assert!(
+            Instant::now() < deadline,
+            "the status read reaches the vendor"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let hung_up = Instant::now();
+    drop(s);
+    let closed = b
+        .vendor
+        .closed
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let after = closed.duration_since(hung_up);
     assert!(
-        settled_of(&b, "msgbatch_01").is_object(),
-        "the next complete read settles it"
+        after < Duration::from_secs(2),
+        "the status read closed {after:?} after the hang-up, attempt bound {attempt:?}"
+    );
+    let paths: Vec<_> = b.vendor.received().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(
+        paths.last().map(String::as_str),
+        Some("/v1/messages/batches/msgbatch_01"),
+        "no results request follows: {paths:?}"
     );
 }
 
@@ -12996,8 +13089,16 @@ fn settle_rig(records: &[Value]) -> BatchRig {
 
 /// A [`settle_rig`] whose gateway's spend clock is `clock_offset` seconds ahead.
 fn settle_rig_at(records: &[Value], clock_offset: i64) -> BatchRig {
+    settle_rig_from(records, clock_offset, None)
+}
+
+/// A [`settle_rig_at`] whose spend file holds `spend` when the gateway starts.
+fn settle_rig_from(records: &[Value], clock_offset: i64, spend: Option<&Value>) -> BatchRig {
     let vendor = Vendor::start();
     let dir = temp_dir("gws");
+    if let Some(spend) = spend {
+        std::fs::write(dir.join("spend.json"), spend.to_string()).unwrap();
+    }
     let five_hour = "windows = [{ name = \"five_hour\", length_s = 18000, t_burn_s = 1800 }]";
     let with_spend = "windows = [\n  { name = \"five_hour\", length_s = 18000, t_burn_s = 1800 },\n  \
                       { name = \"spend\", length_s = 2678400, t_burn_s = 0 },\n]";
@@ -13506,6 +13607,13 @@ fn mid_month() -> i64 {
     i64::try_from(mid).unwrap() - i64::try_from(now).unwrap()
 }
 
+/// The spend clock offset that puts a gateway on the 15th of the next UTC month.
+fn next_mid_month() -> i64 {
+    let now = unix_now();
+    let mid = qb::gateway::spend::month(now).1 + 14 * 86_400;
+    i64::try_from(mid).unwrap() - i64::try_from(now).unwrap()
+}
+
 /// Unix time on a spend clock `offset` seconds ahead.
 fn clock_at(offset: i64) -> u64 {
     unix_now().saturating_add_signed(offset)
@@ -13522,7 +13630,17 @@ fn lost_record(key: &str, created_at: u64, usd: f64) -> Value {
 /// Waits up to 5 s for the `spend` window of `login` in the qbd on `qbd` to be reported and
 /// `used` to hold of it; its utilization.
 fn until_spend(qbd: &Path, login: &str, used: impl Fn(f64) -> bool) -> f64 {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    until_spend_within(qbd, login, Duration::from_secs(5), used)
+}
+
+/// [`until_spend`] waiting up to `within`.
+fn until_spend_within(
+    qbd: &Path,
+    login: &str,
+    within: Duration,
+    used: impl Fn(f64) -> bool,
+) -> f64 {
+    let deadline = Instant::now() + within;
     loop {
         let (now, resets_at) = spend_window(qbd, login);
         if resets_at.is_some() && used(now) {
@@ -13574,13 +13692,26 @@ fn a_lost_create_holds_its_reserve_for_a_day_after_its_submit() {
 #[test]
 fn qbd_learns_of_a_lost_create_s_expired_reserve_without_a_request() {
     let offset = mid_month();
-    let lost = lost_record("key-lost", clock_at(offset) - 86_398, 10.0);
+    // The reserve expires 10 s after the record is seeded, so the rig has that long to start
+    // and report it held, even on a loaded host.
+    let lost = lost_record("key-lost", clock_at(offset) - 86_390, 10.0);
     let b = settle_rig_at(&[lost], offset);
     let held = until_spend(&b.qbd, "login-1", |used| used >= 1.0);
     assert_eq!(held, 1.0, "the start report counts the reserve");
-    let after = until_spend(&b.qbd, "login-1", |used| used < 1.0);
+    let after = until_spend_within(&b.qbd, "login-1", Duration::from_secs(20), |used| {
+        used < 1.0
+    });
     assert_eq!(after, 0.0);
     assert_eq!(batch_calls(&b.vendor), []);
+}
+
+#[test]
+fn a_gateway_on_a_clock_in_another_month_counts_that_month_s_spend_file() {
+    let offset = next_mid_month();
+    let start = qb::gateway::spend::month(clock_at(offset)).0;
+    let spend = json!({"period_start": start, "spent_usd": {"login-1": 3.0}});
+    let b = settle_rig_from(&[], offset, Some(&spend));
+    assert_eq!(spend_and_reserve(&b.gw, "login-1"), (3.0, 0.0));
 }
 
 #[test]

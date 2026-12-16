@@ -11,6 +11,33 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+### Security
+
+- `POST /v1/pick` refuses a `run_id` longer than 128 bytes with 400 `bad_request`, as it does an
+  over-long `on_behalf_of`. `qbd` keeps the `run_id` on the lease and in the journal, so a local
+  client sending long ones could grow the daemon past its memory limit.
+
+### Fixed
+
+- `qb gateway` answers a method other than `PATCH` on `/v1/model/config/routes/{alias}` with 405
+  to every caller and records no audit line; another uid's `GET` or `POST` got a 403 with a
+  `config_routes` refusal in the audit file.
+- The lines a `PUT` or `PATCH` of `/v1/model/config/routes` adds to a gateway config file whose
+  lines end in `\r\n` end in `\r\n` too, not in a bare `\n`.
+- `qb units check` takes the last assignment of a single-valued directive, as systemd does, so an
+  installed unit that sets `RuntimeDirectoryPreserve=no` and then `=yes` no longer drifts from a
+  shipped `=yes`; and it keeps the whitespace inside a quoted value, so `Environment="A=b  c"`
+  drifts from `Environment="A=b c"`.
+- A caller who hangs up on `GET /v1/model/batches/{batch_id}/results` while the gateway still
+  reads the batch's status now shuts that vendor request down at once, as it does the results
+  request; it ran up to the 600 s attempt bound. `docs/api.md` states that the 120 s idle bound
+  also covers the results answer's head, and `qb batch`'s usage error names `--timeout`.
+- `qb gateway` sends a pick or a lease report that `qbd` answers 429 `too_many_requests` (its
+  `[limits]` bucket of the gateway's client is empty) again after 250, 500 and 1000 ms. A lease
+  report refused once was dropped and left the lease held until it expired, and parallel turns
+  then failed. A pick refused every time now names `qbd`'s rate limit in its `overloaded` error;
+  `docs/config.md` says how to size `[limits]` for a gateway.
+
 ## [0.5.1] - 2026-12-16
 
 ### Security

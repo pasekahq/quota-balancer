@@ -179,6 +179,13 @@ Optional. A token bucket per client; see [api.md](api.md#callers).
 | `rate_per_s` | float > 0 | Refill rate in requests per second, default 5.0. |
 | `burst` | integer > 0 | Bucket size, default 20. |
 
+Every request counts, a `qb gateway`'s too: about two per turn (its pick and the report that
+releases the lease), plus one per login when it starts or reloads and one per spend change of a
+capped login. Give the gateway's client a `rate_per_s` above twice the turns it runs per second
+and a `burst` above twice its `max_turns`. The gateway sends a pick or a lease report that `qbd`
+answers 429 again after 250, 500 and 1000 ms; a pick still refused ends the turn `overloaded`
+naming `qbd`'s rate limit, and a report still refused leaves the lease held until it expires.
+
 ## `[hooks]`
 
 Optional. Commands run when a login becomes `auth_dead` and when it leaves it; when and how
@@ -388,7 +395,8 @@ path that is a symlink becomes a regular 0600 file, and the symlink's target kee
 bytes. `routes` given as an inline array, or an item whose `[[routes.chain]]` follows another
 table, cannot be edited this way. `PATCH /v1/model/config/routes/{alias}` sets a pin's `effort` or a
 chain's steps in place and keeps the comments inside the items
-([api.md](api.md#patch-v1modelconfigroutesalias)).
+([api.md](api.md#patch-v1modelconfigroutesalias)). Lines either edit adds, `spend_cap` lines
+included, end in `\r\n` when the file's first line does, else in `\n`.
 
 `qbd` needs a `[[clients]]` entry for the gateway (by bearer with `qbd_bearer_file`, or by uid
 when `qbd` runs without `PrivateUsers=`) whose `role` is one the routes name, with `admin = true` when the gateway's
