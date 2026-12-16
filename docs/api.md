@@ -594,8 +594,11 @@ turn the tag's logins among them, so no attempt runs on another login, and
 `avoid_vendor` after a vendor failure on a ladder or pin route. A `wait` caused by `resume_of` is asked again once
 without it. `qbd` accepts `resume_of` but does not use it yet, so `session_key` only names the
 run: turns of one session are not kept on one login for the prompt cache. The picked login's credential entry gives the credential kind, which selects the
-vendor adapter. After the attempt the gateway reports to `qbd` with the lease,
-`release: true`, the windows the vendor showed, and the outcome:
+vendor adapter. A pick or a lease report that `qbd` answers 429 (its `[limits]` bucket of the
+gateway's client is empty) is sent again after 250, 500 and 1000 ms; a pick refused every time
+ends the turn `overloaded` with `retry_after: 1` and a message naming `qbd`'s rate limit. After the
+attempt the gateway reports to `qbd` with the lease, `release: true`, the windows the vendor
+showed, and the outcome:
 
 | Attempt ended with | `qbd` outcome | before any event reached the client |
 |---|---|---|

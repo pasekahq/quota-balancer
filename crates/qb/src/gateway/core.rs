@@ -5,7 +5,7 @@
 //! left, the turn ends with `error`.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -59,6 +59,14 @@ pub const QUEUE_WAIT: Duration = Duration::from_secs(300);
 
 /// Start of the message of [`gateway_busy`]: the gateway's own queue, not the vendor, refused.
 pub const GATEWAY_BUSY: &str = "qb gateway busy, not the vendor";
+
+/// The pauses before each new try of a pick or a lease release that `qbd` answered 429: its
+/// token bucket of the gateway's client refills at `[limits] rate_per_s`, 5 a second by default.
+pub const QBD_429_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
 
 /// The answer to a request that waited [`QUEUE_WAIT`] in the gateway's own queue, or found it
 /// full: class `overloaded` (retryable, the C4 contract has no other class for it), and the
@@ -2295,17 +2303,17 @@ impl Gateway {
     pub(super) fn pick_once(&self, req: &PickRequest) -> Result<PickResponse, GatewayError> {
         let unavailable = |m: String| GatewayError::new(ErrorClass::Unavailable, true, m);
         let body = serde_json::to_vec(req).map_err(|e| unavailable(e.to_string()))?;
-        let socket = &self.startup.qbd_socket;
-        let (status, resp) = client::call(socket, "POST", paths::PICK, Some(&body), self.bearer())
-            .map_err(|e| {
-                log::warn(&format!("gateway: qbd pick: {e}"));
-                unavailable("qbd is unreachable".into())
-            })?;
+        let (status, resp) = self.post_qbd(paths::PICK, &body, true).map_err(|e| {
+            log::warn(&format!("gateway: qbd pick: {e}"));
+            unavailable("qbd is unreachable".into())
+        })?;
         match status {
             200 => serde_json::from_slice(&resp)
                 .map_err(|e| unavailable(format!("qbd answered an invalid pick: {e}"))),
             429 => {
-                let message = "qbd rate-limits the gateway";
+                log::warn("gateway: qbd answered the pick HTTP 429 after every retry");
+                let message = "qbd's rate limit of the gateway's client (`[limits]` of qbd's \
+                               config) refused the pick, not the vendor";
                 let mut e = GatewayError::new(ErrorClass::Overloaded, true, message);
                 e.retry_after = Some(1);
                 Err(e)
@@ -2455,15 +2463,34 @@ impl Gateway {
         }
     }
 
-    /// Sends `req` to qbd: whether qbd took it; a refusal or failure is logged.
+    /// `POST` of `body` to qbd's `path`: qbd's answer, when `retry` after each pause of
+    /// [`QBD_429_BACKOFF`] sent again while qbd answers 429.
+    ///
+    /// # Errors
+    /// qbd cannot be reached or its answer read.
+    fn post_qbd(&self, path: &str, body: &[u8], retry: bool) -> io::Result<(u16, Vec<u8>)> {
+        let socket = &self.startup.qbd_socket;
+        let pauses: &[Duration] = if retry { &QBD_429_BACKOFF } else { &[] };
+        let mut pauses = pauses.iter();
+        loop {
+            let answer = client::call(socket, "POST", path, Some(body), self.bearer())?;
+            match (answer.0, pauses.next()) {
+                (429, Some(pause)) => std::thread::sleep(*pause),
+                _ => return Ok(answer),
+            }
+        }
+    }
+
+    /// Sends `req` to qbd: whether qbd took it; a refusal or failure is logged. A report that
+    /// releases a lease is sent again while qbd answers 429 ([`QBD_429_BACKOFF`]), so the lease
+    /// is not left held until it expires.
     fn send_report(&self, req: &ReportRequest) -> bool {
         let Ok(body) = serde_json::to_vec(req) else {
             return false;
         };
         let of = req.lease_id.as_ref().or(req.login.as_ref());
         let of = of.map_or("", String::as_str);
-        let socket = &self.startup.qbd_socket;
-        match client::call(socket, "POST", paths::REPORT, Some(&body), self.bearer()) {
+        match self.post_qbd(paths::REPORT, &body, req.release) {
             Ok((200, _)) => return true,
             // A qbd older than `credential` refuses it: the mark matters more than its
             // fingerprint.

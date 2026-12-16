@@ -1959,6 +1959,35 @@ chain = [
     }
 }
 
+#[test]
+fn a_pick_and_a_lease_report_qbd_rate_limits_are_sent_again_and_the_lease_is_released() {
+    // One token, refilled every 500 ms: the gateway's announcements at start take it, then the
+    // pick and the report right after it each find the bucket empty and go through only on a
+    // later try.
+    let qbd_text = QBD_THREE_VENDORS.replacen(
+        "rate_per_s = 1000.0\nburst = 1000",
+        "rate_per_s = 2.0\nburst = 1",
+        1,
+    );
+    let r = chain_rig_with(&qbd_text, None, "");
+    let (status, _, events) = turn(&r.gw, &turn_body("turn-1"));
+    assert_eq!(status, 200);
+    let got = kinds(&events);
+    assert_eq!(got.last().unwrap(), "stop End", "{got:?}");
+    // The test shares the gateway's bucket: its own 429 waits for the next token.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let state = loop {
+        let (status, body) = qb::client::call(&r.qbd, "GET", paths::STATE, None, None).unwrap();
+        if status == 200 {
+            break serde_json::from_slice::<StateResponse>(&body).unwrap();
+        }
+        assert_eq!(status, 429, "{}", String::from_utf8_lossy(&body));
+        assert!(Instant::now() < deadline, "qbd keeps refusing the state");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(state.leases.len(), 0, "the report released the lease");
+}
+
 fn usage_limit(resets: u64) -> Script {
     Script::Fail(
         Vec::new(),
