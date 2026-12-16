@@ -49,10 +49,13 @@ build() {
   export SOURCE_DATE_EPOCH
   export CARGO_INCREMENTAL=0
   export RUSTFLAGS="-D warnings --remap-path-prefix=$PWD=/qb --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup"
-  # aws-lc-sys compiles C for the musl target; the host gcc does, as in CI's budgets job.
+  # aws-lc-sys compiles C for the musl target against musl's headers: musl-gcc (musl-tools), as
+  # in CI's budgets job. The host gcc would compile against glibc's headers and leave glibc-only
+  # symbols (__fprintf_chk, __isoc23_sscanf) that a static musl link cannot resolve.
   env_cc="CC_${target//-/_}"
   if [ -z "${!env_cc:-}" ] && ! command -v "${target%%-*}-linux-musl-gcc" >/dev/null; then
-    export "$env_cc=gcc"
+    command -v musl-gcc >/dev/null || die "no C compiler for $target: install musl-tools (musl-gcc)"
+    export "$env_cc=musl-gcc"
   fi
   cargo build --release --locked --target "$target"
   bin="${CARGO_TARGET_DIR:-target}/$target/release/qb"

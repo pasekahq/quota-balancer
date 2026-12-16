@@ -60,7 +60,7 @@ Placeholders:
 On a build machine, from this repository:
 
 ```sh
-CC_x86_64_unknown_linux_musl=gcc cargo build --release --locked --target x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target x86_64-unknown-linux-musl
 ```
 
 Copy `target/x86_64-unknown-linux-musl/release/qb` to `<host>` and install it where the units

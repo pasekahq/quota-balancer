@@ -122,9 +122,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }} # PRs restore main's cache
+      - name: musl-gcc for aws-lc's C (musl-tools)
+        run: sudo apt-get install -y --no-install-recommends musl-tools || { sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools; }
       - run: cargo build --release --locked --target x86_64-unknown-linux-musl
         env:
-          CC_x86_64_unknown_linux_musl: gcc
+          CC_x86_64_unknown_linux_musl: musl-gcc
       - name: Binary size and static linking
         run: ci/budgets.sh target/x86_64-unknown-linux-musl/release/qb
       - name: Let the gateway cases bind the scripted vendor to loopback port 443

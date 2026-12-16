@@ -36,11 +36,12 @@ If `cargo` is not on `PATH`, use `$HOME/.cargo/bin/cargo`.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-CC_x86_64_unknown_linux_musl=gcc cargo build --release --locked --target x86_64-unknown-linux-musl && ci/budgets.sh
+CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target x86_64-unknown-linux-musl && ci/budgets.sh
 ```
 
-aws-lc-sys' build script compiles aws-lc's C for the musl target; `CC_x86_64_unknown_linux_musl` names the
-compiler when `x86_64-linux-musl-gcc` is not installed.
+aws-lc-sys' build script compiles aws-lc's C for the musl target; `CC_x86_64_unknown_linux_musl`
+names the compiler when `x86_64-linux-musl-gcc` is not installed: `musl-gcc` from `musl-tools`.
+The host `gcc` compiles against glibc's headers and the static link fails on `__fprintf_chk`.
 
 Optional locally, always in CI: `cargo deny check`, `gitleaks git .`, and the `systemd-units`
 job: the exposure of every service unit within its own threshold (a new unit needs a case there)
