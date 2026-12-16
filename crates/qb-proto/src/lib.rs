@@ -15,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod gateway;
+pub mod sort;
 
 pub use gateway::{
     ApiFamily, Attempt, AuditAction, AuditAnswer, AuditEntry, AuditResult, BatchCounts,

@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use qb_anthropic::request::AuthMode;
 use qb_anthropic::wire::WireUsage;
 use qb_anthropic::{limits, stream};
+use qb_proto::sort::sort;
 use qb_proto::{
     BatchCounts, BatchProcessing, BatchRequest, BatchStatus, BatchSubmit, Decision, ErrorClass,
     GatewayError, Object, Outcome, PickRequest, StopReason, Usage, UsageLine, UsdSource,
@@ -265,7 +266,7 @@ impl Store {
             .filter(|&(at, _)| at <= until)
             .map(|(_, login)| login.to_owned())
             .collect();
-        logins.sort();
+        sort(&mut logins);
         logins.dedup();
         logins
     }

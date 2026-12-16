@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
 
+use qb_proto::sort::sort_by;
 use qb_proto::{ConfigRoute, ConfigRoutePatch, ConfigStep};
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -317,7 +318,7 @@ pub fn set_spend_caps(
 /// `text` with each range of `edits` replaced by its text; the ranges do not overlap, and
 /// insertions at one place keep the order of `edits`.
 fn apply(text: &str, mut edits: Vec<Edit>) -> String {
-    edits.sort_by_key(|(r, _)| r.start);
+    sort_by(&mut edits, |(a, _), (b, _)| a.start.cmp(&b.start));
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for (range, with) in edits {
@@ -551,7 +552,9 @@ fn set_key(
     edits: &mut Vec<Edit>,
 ) {
     let mut keys: Vec<_> = table.iter().collect();
-    keys.sort_by_key(|(k, _)| k.span().start);
+    sort_by(&mut keys, |(a, _), (b, _)| {
+        a.span().start.cmp(&b.span().start)
+    });
     let at = keys.iter().position(|(k, _)| &**k.get_ref() == name);
     let edit = match (at, value) {
         (Some(i), Some(value)) if keys[i].1.get_ref().as_str() == Some(value) => return,

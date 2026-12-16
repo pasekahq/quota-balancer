@@ -350,7 +350,7 @@ fn canonical_block(b: ContentBlock, native_vendor: &str, at: &str) -> Result<Blo
             }
         }
         ContentBlock::RedactedThinking { data } if data.starts_with(FOREIGN_THINKING) => {
-            let f: Foreign = serde_json::from_str(&data[FOREIGN_THINKING.len()..])
+            let f: Foreign = serde_json::from_slice(&data.as_bytes()[FOREIGN_THINKING.len()..])
                 .map_err(|_| bad(format!("`{at}` is a damaged thinking block")))?;
             Block::Thinking {
                 vendor: f.vendor,

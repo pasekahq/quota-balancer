@@ -351,7 +351,8 @@ impl Translator {
                 let input = if json.trim().is_empty() {
                     Object::new()
                 } else {
-                    let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&json) else {
+                    let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(json.as_bytes())
+                    else {
                         // `max_tokens` cuts the input mid-JSON; the `message_delta` after this
                         // block brings the stop reason that decides.
                         self.cut_tool = true;
@@ -474,7 +475,7 @@ const KNOWN: &[&str] = &[
 /// # Errors
 /// [`FailureKind::Unavailable`] for a known event type whose payload does not decode.
 pub fn decode(frame: &Frame) -> Result<Option<Event>, Failure> {
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&frame.data) else {
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(frame.data.as_bytes()) else {
         return if KNOWN.contains(&frame.event.as_str()) && frame.event != "ping" {
             Err(malformed("event data is not a JSON object"))
         } else {

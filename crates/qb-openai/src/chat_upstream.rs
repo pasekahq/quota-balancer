@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use qb_proto::sort::sort_by;
 use qb_proto::{Block, Elsewhere, Role, StopReason, StreamEvent, ToolCall, TurnRequest, Usage};
 use serde_json::Value;
 
@@ -279,8 +280,8 @@ struct Turn {
 
 impl Turn {
     fn chunk(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> Result<(), Failure> {
-        let v: Value =
-            serde_json::from_str(data).map_err(|_| malformed("chunk data is not JSON"))?;
+        let v: Value = serde_json::from_slice(data.as_bytes())
+            .map_err(|_| malformed("chunk data is not JSON"))?;
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
             return Err(classify_chat_stream_error(e));
         }
@@ -382,7 +383,8 @@ impl Turn {
                 "vendor stream ended with finish_reason `error`",
             ));
         };
-        self.calls.sort_by_key(|p| p.index.unwrap_or(u32::MAX));
+        let place = |p: &Pending| p.index.unwrap_or(u32::MAX);
+        sort_by(&mut self.calls, |a, b| place(a).cmp(&place(b)));
         let mut made = false;
         for p in self.calls.drain(..) {
             if p.id.is_empty() || p.name.is_empty() {

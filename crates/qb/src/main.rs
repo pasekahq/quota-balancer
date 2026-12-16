@@ -337,7 +337,7 @@ fn parse(as_qbd: bool) -> Result<Args, lexopt::Error> {
             Long("at") if sub == Some("simulate") => at = Some(p.value()?.parse()?),
             Long("pick") if sub == Some("simulate") => {
                 let raw = string(p.value()?)?;
-                let req: PickRequest = serde_json::from_str(&raw)
+                let req: PickRequest = serde_json::from_slice(raw.as_bytes())
                     .map_err(|e| lexopt::Error::from(format!("--pick: {e}")))?;
                 sim_pick = Some(req);
             }
@@ -721,7 +721,7 @@ fn batch_submit(route: String, key: String, file: &Path) -> Result<BatchSubmit, 
         if line.trim().is_empty() {
             continue;
         }
-        let request: BatchRequest = serde_json::from_str(&line).map_err(|e| at(&e))?;
+        let request: BatchRequest = serde_json::from_slice(line.as_bytes()).map_err(|e| at(&e))?;
         request.validate().map_err(|e| at(&e))?;
         requests.push(request);
     }

@@ -22,6 +22,8 @@ made and verified is in [docs/release.md](docs/release.md).
 - `qb gateway` builds a vendor request from borrowed texts, images, tool results and schemas instead
   of a second copy of the turn, and `/v1/messages` frees the client's body once it is parsed. A turn
   takes about twice its body at the peak, not three times.
+- A smaller binary: its sorts share one copy of the standard sort (`qb_proto::sort`), and JSON is read
+  from bytes everywhere, through one copy of the reader instead of two.
 
 ## [0.5.1] - 2026-12-16
 

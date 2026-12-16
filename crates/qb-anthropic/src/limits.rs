@@ -1,6 +1,7 @@
 //! Upstream direction, failure side: the vendor's rate-limit headers become quota windows for
 //! qbd, and an HTTP status, error body and headers become a vendor-neutral [`Failure`].
 
+use qb_proto::sort::sort_by;
 use qb_proto::{ErrorClass, Outcome, WindowReport};
 
 use crate::wire::{ErrorBody, ErrorDetail};
@@ -152,7 +153,7 @@ pub fn rate_limits(headers: &[(&str, &str)]) -> RateLimits {
             length_s: Some(length_s),
         });
     }
-    windows.sort_by(|a, b| a.name.cmp(&b.name));
+    sort_by(&mut windows, |a, b| a.name.cmp(&b.name));
     RateLimits {
         status: unified("status").map(str::to_owned),
         resets_at: unified("reset").and_then(unix_time),

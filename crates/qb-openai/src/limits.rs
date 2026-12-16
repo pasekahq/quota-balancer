@@ -6,6 +6,7 @@
 //! writes into its rollouts; an API key answers with `x-ratelimit-*` (requests and tokens per
 //! period).
 
+use qb_proto::sort::sort_by;
 use qb_proto::{ErrorClass, Outcome, WindowReport};
 use serde_json::Value;
 
@@ -235,7 +236,7 @@ pub fn rate_limits(headers: &[(&str, &str)], now: u64) -> RateLimits {
             length_s: None,
         });
     }
-    windows.sort_by(|a, b| a.name.cmp(&b.name));
+    sort_by(&mut windows, |a, b| a.name.cmp(&b.name));
     RateLimits {
         windows,
         retry_after: retry_after(headers),
