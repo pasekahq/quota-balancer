@@ -653,10 +653,22 @@ impl Gateway {
     }
 
     /// The gateway with the clock of its spend counts and batch records `seconds` ahead of the
-    /// system's, behind it when negative.
+    /// system's, behind it when negative, its spend file read again for the month on that clock.
+    /// A knob for tests: a served gateway keeps the system's clock.
+    #[doc(hidden)]
     #[must_use]
     pub fn clock_offset(mut self, seconds: i64) -> Self {
         self.clock_offset = seconds;
+        let now = self.now();
+        if let Some(spend) = &self.spend {
+            let mut ledger = lock(spend);
+            match ledger.reopened(now) {
+                Ok(again) => *ledger = again,
+                Err(e) => log::warn(&format!(
+                    "gateway: spend counts stay on the system clock's month: {e}"
+                )),
+            }
+        }
         self
     }
 

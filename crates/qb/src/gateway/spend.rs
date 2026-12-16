@@ -71,6 +71,14 @@ impl Ledger {
         })
     }
 
+    /// The counts in the same file for the month of `now`, as [`Ledger::open`] reads them.
+    ///
+    /// # Errors
+    /// As [`Ledger::open`].
+    pub fn reopened(&self, now: u64) -> Result<Self, String> {
+        Self::open(&self.file, now)
+    }
+
     /// Moves to the month of `now` once the counted one is over.
     fn roll(&mut self, now: u64) {
         if now >= self.period.1 {

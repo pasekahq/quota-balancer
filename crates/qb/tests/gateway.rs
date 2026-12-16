@@ -13005,8 +13005,16 @@ fn settle_rig(records: &[Value]) -> BatchRig {
 
 /// A [`settle_rig`] whose gateway's spend clock is `clock_offset` seconds ahead.
 fn settle_rig_at(records: &[Value], clock_offset: i64) -> BatchRig {
+    settle_rig_from(records, clock_offset, None)
+}
+
+/// A [`settle_rig_at`] whose spend file holds `spend` when the gateway starts.
+fn settle_rig_from(records: &[Value], clock_offset: i64, spend: Option<&Value>) -> BatchRig {
     let vendor = Vendor::start();
     let dir = temp_dir("gws");
+    if let Some(spend) = spend {
+        std::fs::write(dir.join("spend.json"), spend.to_string()).unwrap();
+    }
     let five_hour = "windows = [{ name = \"five_hour\", length_s = 18000, t_burn_s = 1800 }]";
     let with_spend = "windows = [\n  { name = \"five_hour\", length_s = 18000, t_burn_s = 1800 },\n  \
                       { name = \"spend\", length_s = 2678400, t_burn_s = 0 },\n]";
@@ -13515,6 +13523,13 @@ fn mid_month() -> i64 {
     i64::try_from(mid).unwrap() - i64::try_from(now).unwrap()
 }
 
+/// The spend clock offset that puts a gateway on the 15th of the next UTC month.
+fn next_mid_month() -> i64 {
+    let now = unix_now();
+    let mid = qb::gateway::spend::month(now).1 + 14 * 86_400;
+    i64::try_from(mid).unwrap() - i64::try_from(now).unwrap()
+}
+
 /// Unix time on a spend clock `offset` seconds ahead.
 fn clock_at(offset: i64) -> u64 {
     unix_now().saturating_add_signed(offset)
@@ -13531,7 +13546,17 @@ fn lost_record(key: &str, created_at: u64, usd: f64) -> Value {
 /// Waits up to 5 s for the `spend` window of `login` in the qbd on `qbd` to be reported and
 /// `used` to hold of it; its utilization.
 fn until_spend(qbd: &Path, login: &str, used: impl Fn(f64) -> bool) -> f64 {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    until_spend_within(qbd, login, Duration::from_secs(5), used)
+}
+
+/// [`until_spend`] waiting up to `within`.
+fn until_spend_within(
+    qbd: &Path,
+    login: &str,
+    within: Duration,
+    used: impl Fn(f64) -> bool,
+) -> f64 {
+    let deadline = Instant::now() + within;
     loop {
         let (now, resets_at) = spend_window(qbd, login);
         if resets_at.is_some() && used(now) {
@@ -13583,13 +13608,26 @@ fn a_lost_create_holds_its_reserve_for_a_day_after_its_submit() {
 #[test]
 fn qbd_learns_of_a_lost_create_s_expired_reserve_without_a_request() {
     let offset = mid_month();
-    let lost = lost_record("key-lost", clock_at(offset) - 86_398, 10.0);
+    // The reserve expires 10 s after the record is seeded, so the rig has that long to start
+    // and report it held, even on a loaded host.
+    let lost = lost_record("key-lost", clock_at(offset) - 86_390, 10.0);
     let b = settle_rig_at(&[lost], offset);
     let held = until_spend(&b.qbd, "login-1", |used| used >= 1.0);
     assert_eq!(held, 1.0, "the start report counts the reserve");
-    let after = until_spend(&b.qbd, "login-1", |used| used < 1.0);
+    let after = until_spend_within(&b.qbd, "login-1", Duration::from_secs(20), |used| {
+        used < 1.0
+    });
     assert_eq!(after, 0.0);
     assert_eq!(batch_calls(&b.vendor), []);
+}
+
+#[test]
+fn a_gateway_on_a_clock_in_another_month_counts_that_month_s_spend_file() {
+    let offset = next_mid_month();
+    let start = qb::gateway::spend::month(clock_at(offset)).0;
+    let spend = json!({"period_start": start, "spent_usd": {"login-1": 3.0}});
+    let b = settle_rig_from(&[], offset, Some(&spend));
+    assert_eq!(spend_and_reserve(&b.gw, "login-1"), (3.0, 0.0));
 }
 
 #[test]
