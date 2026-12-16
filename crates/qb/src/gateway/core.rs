@@ -1106,7 +1106,6 @@ impl Gateway {
             let message = format!("login `{name}` is `{}`, not `api_key`", login.kind.as_str());
             return Err(Refusal::new(409, ErrorClass::BadRequest, message));
         }
-        let invalid = |message: String| Refusal::new(400, ErrorClass::BadRequest, message);
         let key = secret_body::decode(body, "key").map_err(|e| invalid(body_error(&e, "key")))?;
         validate_login_key(&key).map_err(|e| invalid(e.to_owned()))?;
         let file = login.credentials.as_path();
@@ -1238,7 +1237,6 @@ impl Gateway {
         entry: &mut AuditEntry,
     ) -> Result<LoginOauthSigned, Refusal> {
         self.oauth_login(name)?;
-        let invalid = |message: String| Refusal::new(400, ErrorClass::BadRequest, message);
         let pasted =
             secret_body::decode(body, "pasted").map_err(|e| invalid(body_error(&e, "pasted")))?;
         let now = unix_now();
