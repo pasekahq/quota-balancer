@@ -54,7 +54,8 @@ How each vendor's stream and usage-endpoint data becomes window reports is in
   outbound connection even if compromised. Alerts go out through a configured hook, not from
   the daemon.
 - **`qb agent`** touches credentials only to probe: it reads the vendor CLI's own credential
-  file right before one GET, keeps the token for at most a second, then zeroizes it (the
+  file right before one GET, keeps the token until the vendor answers or the request
+  fails (within 10 s of the name lookup), then zeroizes it (the
   copies the HTTP client makes are listed in `SECURITY.md`). It never
   writes or refreshes credentials. Before its first connection to `qbd` it makes itself
   non-dumpable and restricts itself with landlock to reading the credential directories,
@@ -62,7 +63,8 @@ How each vendor's stream and usage-endpoint data becomes window reports is in
   enforce part of this gets one warning in the log. DNS over TCP (port 53) is not allowed, so a
   truncated UDP answer fails the probe as `error`. Host names resolve on the probe's own thread,
   bounded by the system resolver's timeouts rather than the probe's, since `TasksMax=4` leaves
-  no room for a resolver thread per probe. On 401 it reports `auth_stale`; the vendor
+  no room for a resolver thread per probe. On 401 it reports `http_401`, which marks
+  the login `auth_stale`; the vendor
   CLI refreshes its own token on next use.
 - `qb gateway` (optional) carries model traffic for its own credential owner and is the only
   long-running component that writes credentials. It serves its own unix socket, identifies peers by
@@ -75,8 +77,9 @@ How each vendor's stream and usage-endpoint data becomes window reports is in
   login and the tokens of an OAuth login it signs in again with PKCE atomically with a 0600
   backup, on its own uid's request.
   Before serving it makes itself non-dumpable and restricts itself with landlock to its config's
-  and credential directories and the directories of its spend, audit, usage, client token and
-  grace files (read-write), the resolver files, TCP connections to port 443 and a
+  and credential directories and the directories of its spend, audit, usage, batch store,
+  model families, client token and grace files (read-write), the resolver files, TCP
+  connections to port 443 and a
   bind on the optional loopback port; gaps on older kernels are logged as for the agent, and a
   fully applied sandbox gets one info line at startup (`sandbox: non-dumpable; landlock V4: …`).
   A landlock rule on a resolver file holds that file's inode, so a resolver file replaced by
@@ -141,7 +144,7 @@ State, all in one thread, no locks, no allocation on the hot path:
   the number of live deadlines. `pick` and `report` apply due deadlines first, so correctness
   does not depend on wake-ups; the loop sleeps in `poll()` until the earliest deadline, so an
   idle daemon wakes up zero times per second;
-- learned cost per (model, effort) as an EWMA of "% of window per minute".
+- the configured cost rate per candidate, a fraction of the vendor's shortest window per minute.
 
 `pick` for k ≤ 8 candidates and W ≤ 4 windows:
 
@@ -216,8 +219,8 @@ refreshes the login for later picks.
 | binary | static musl, ≤ 4.5 MiB with TLS (aws-lc-rs), the gateway and both of its fronts (owner decision; 4 MiB before #142) |
 | dependencies | ≤ 12 direct, ≲ 50 total |
 | CPU | 0 wake-ups/s idle (daemon, agent and gateway); pick ≤ 50 µs server-side, p99 ≤ 1 ms over UDS from connect to response; gateway p99 ≤ 5 ms from a request to its upstream request |
-| disk | ≤ ~150 B per pick, or 0 with `journal = off`; `qbd` writes its `roles_file` with a 0600 backup only on an admin's `PUT /v1/admin/roles` that changes it; the gateway writes credential files on a refresh without a backup and on a key replacement or a sign-in with 0600 backups of the replaced ones, `spend_file`, `audit_file`, the usage ledger, named clients' token files, `grace_file`, and its config file with a 0600 backup on a `PUT /v1/model/config/routes` or `PATCH /v1/model/config/routes/{alias}` that changes it |
-| network | 0 idle; agent ≤ 1 small HTTPS GET per login per TTL, only on demand; gateway one HTTPS request per attempt, one per token refresh and one per sign-in code its own uid sends |
+| disk | ≤ ~150 B per pick, or 0 with `journal = off`; `qbd` writes its `roles_file` with a 0600 backup only on an admin's `PUT /v1/admin/roles` that changes it; the gateway writes credential files on a refresh without a backup and on a key replacement or a sign-in with 0600 backups of the replaced ones, `spend_file`, `audit_file`, the usage ledger, the batch store, the model families file, named clients' token files, `grace_file`, and its config file with a 0600 backup on a `PUT /v1/model/config/routes` or `PATCH /v1/model/config/routes/{alias}` that changes it |
+| network | 0 idle; agent ≤ 1 small HTTPS GET per login per TTL, only on demand; gateway one HTTPS request per attempt, one per token refresh, one per sign-in code its own uid sends, one per message batch call (two for its results), and for a login whose model family is due (`families.refresh_s`) one read of the models list and at most 3 trial requests per family |
 
 CI enforces the binary budget, the daemon's RSS, latency, wake-up and `journal = off` budgets and
 the gateway's RSS, latency and wake-up budgets in the `budgets` job. `ci/budgets.sh` checks the

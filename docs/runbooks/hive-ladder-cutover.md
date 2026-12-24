@@ -61,8 +61,8 @@ reading and the model ids.
 
 1. `qbd` and the gateway run a `qb` built from a revision of this repository whose
    `docs/config.md` lists `roles_file`, `admin` of `[[clients]]`, and `client_effort` and
-   `logins` among the `[[routes]]` keys. `qb --version` does not tell revisions apart; note the
-   revision the binary was built from. Install a newer binary as in the Hermes cutover runbook's
+   `logins` among the `[[routes]]` keys. `qb --version` prints the revision the binary was built
+   from. Install a newer binary as in the Hermes cutover runbook's
    [Binary](hermes-secretary-cutover.md#binary) step; `qbd` takes it at the restart of step 2,
    the gateway at its next restart, which needs the owner's permission. A running binary with
    these features answers 200 to the first two reads and 400 to the third, a ladder read

@@ -90,11 +90,11 @@ lifetime, so the vendor's rule that a longer lifetime comes before a shorter one
 
 In `oauth` mode every client tool name also goes on the wire with the prefix `mcp__`
 (`identity::OAUTH_TOOL_PREFIX`), in `tools` and in the `tool_use` blocks of the history, unless it
-already starts with it or the prefixed name is another client tool; tool calls of the answer get
-the client's name back (`request::wire_tool_names`). The subscription endpoint bills a request
-whose tools carry bare names as a third-party app: with extra usage off it answers 400 "You're out
-of extra usage" even with the plan windows free (seen 19.11.2026 with Hermes' tool set), while the
-same request with `mcp__` names goes against the plan.
+already starts with it or the prefixed name is another client tool or longer than 64 characters;
+tool calls of the answer get the client's name back (`request::wire_tool_names`). The subscription
+endpoint bills a request whose tools carry bare names as a third-party app: with extra usage off it
+answers 400 "You're out of extra usage" even with the plan windows free (seen 19.11.2026 with
+Hermes' tool set), while the same request with `mcp__` names goes against the plan.
 
 All identity values (version, betas, user agent, `x-app`, identity line, tool prefix) are constants in
 `request::identity`, the one place to change them. Clients of the gateway never see or send them.
@@ -252,7 +252,8 @@ its `token_file` and the previous one within its grace) before the body is read.
 A missing or wrong token is 401 `authentication_error`, any other method or path 404
 `not_found_error`, a route outside the named client's `routes` 403 `permission_error`
 ([api.md](api.md#model-gateway-v1model)), all in the Messages error format, except on the paths of the OpenAI fronts, which answer in theirs
-([openai.md](openai.md#serving-the-fronts)). `model` is a client model name of `fronts.models`
+([openai.md](openai.md#serving-the-fronts)), and on `/v1/model/ladder`, which answers a C4 error
+([api.md](api.md#get-v1modelladder)). `model` is a client model name of `fronts.models`
 or a route alias; `native_vendor` is `fronts.messages.vendor`. Other request headers are
 ignored: `anthropic-version`, `anthropic-beta`, `x-api-key` on the unix socket and the SDK's own
 leave the turn as it is. The decoded turn runs through the same core as a C4 turn, with the same
@@ -299,7 +300,7 @@ A client closing its connection cancels the turn and shuts the upstream connecti
   on its own) becomes the text ``Tool `<name>` is loaded.``, and a `tool_addition` or
   `tool_removal` of a system message that names a tool by `tool_reference` is dropped (a system
   message left without blocks with it);
-- documents, URL or file images, images inside tool results, roles other than `user`,
+- documents and URL or file images outside a `tool_result`, roles other than `user`,
   `assistant` and `system`, a system message with another block than text and tool changes by
   reference (an inline `tool_definition` needs a beta the upstream does not send), a system
   message with `clear_at` other than `never` (turn-scoped messages need a beta too), and a turn

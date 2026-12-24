@@ -34,8 +34,8 @@ Every command runs as `<user>` on the gateway's host.
 
 1. The gateway runs a `qb` built from a revision of this repository with named clients:
    `[[fronts.clients]]` with `token_file`, `fronts.grace_file`, `rotate_grace_s` and
-   `POST /v1/model/clients/{name}/rotate`. `qb --version` does not tell revisions apart; note the
-   revision the binary was built from. Install a newer binary as in the Hermes cutover runbook's
+   `POST /v1/model/clients/{name}/rotate`. `qb --version` prints the revision the binary was built
+   from. Install a newer binary as in the Hermes cutover runbook's
    [Binary](hermes-secretary-cutover.md#binary) step; it takes effect at the restart of
    prerequisite 3.
 2. Admin access to the gateway as its own uid: `qb --socket <gateway-socket> reload`,
