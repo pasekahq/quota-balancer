@@ -147,11 +147,12 @@ pub struct Step {
 
 /// A vendor/model/effort combination a ladder step may run on.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "CandidateFields")]
 pub struct Candidate {
     /// Declared vendor.
     pub vendor: String,
-    /// Model name passed to the vendor CLI.
+    /// Model name passed to the vendor CLI: the `model` of the file, or the name of its `family`,
+    /// which the CLI and the gateway run as the newest version of it.
     pub model: String,
     /// Reasoning effort, if the vendor has one.
     pub effort: Option<String>,
@@ -160,6 +161,60 @@ pub struct Candidate {
     /// Fraction of the vendor's shortest window one minute of work uses; defaults to
     /// [`Leases::cost_per_minute`].
     pub cost_per_minute: Option<Fraction>,
+}
+
+/// A [`Candidate`] as the file writes it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateFields {
+    vendor: String,
+    model: Option<String>,
+    family: Option<Family>,
+    version: Option<Version>,
+    effort: Option<String>,
+    tier: u8,
+    cost_per_minute: Option<Fraction>,
+}
+
+/// A model family of a candidate.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Family {
+    Opus,
+    Sonnet,
+    Haiku,
+}
+
+/// The version of a candidate's family; one of its own is pinned as `model`.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Version {
+    Latest,
+}
+
+impl TryFrom<CandidateFields> for Candidate {
+    type Error = &'static str;
+
+    fn try_from(c: CandidateFields) -> Result<Self, Self::Error> {
+        let model = match (c.model, c.family, c.version) {
+            (Some(model), None, None) => model,
+            (None, Some(family), None | Some(Version::Latest)) => match family {
+                Family::Opus => "opus",
+                Family::Sonnet => "sonnet",
+                Family::Haiku => "haiku",
+            }
+            .to_owned(),
+            (_, None, Some(_)) => return Err("`version` needs a `family`"),
+            _ => return Err("needs exactly one of `model` and `family`"),
+        };
+        Ok(Self {
+            vendor: c.vendor,
+            model,
+            effort: c.effort,
+            tier: c.tier,
+            cost_per_minute: c.cost_per_minute,
+        })
+    }
 }
 
 /// Fraction of a window a role keeps free at a difficulty.

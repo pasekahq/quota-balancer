@@ -1021,6 +1021,7 @@ fn models_without_mid_conversation_system_messages_get_them_in_the_system_prompt
     for model in [
         "claude-opus-5-5",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-haiku-5-5",
         "claude-fable-5-1",
     ] {

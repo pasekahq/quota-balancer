@@ -1011,3 +1011,36 @@ fn agent_config_rejections_name_the_field() {
         assert!(err.reason.contains(reason), "{what}: {err}");
     }
 }
+
+#[test]
+fn a_candidate_names_a_model_or_the_latest_of_a_family() {
+    let model_of = |keys: &str| {
+        let text = BASE.replace("model = \"m\"", keys);
+        config::parse(Path::new(FILE), &text)
+            .map(|c| c.core_spec().roles[0].ladder[0].candidates[0].model.clone())
+            .map_err(|e| e.to_string())
+    };
+    for (keys, model) in [
+        ("model = \"claude-opus-5-5\"", "claude-opus-5-5"),
+        ("family = \"opus\", version = \"latest\"", "opus"),
+        ("family = \"sonnet\"", "sonnet"),
+        ("version = \"latest\", family = \"haiku\"", "haiku"),
+    ] {
+        assert_eq!(model_of(keys).unwrap(), model, "{keys}");
+    }
+    let both = "needs exactly one of `model` and `family`";
+    for (keys, says) in [
+        ("model = \"m\", family = \"opus\"", both),
+        ("effort = \"high\"", both),
+        (
+            "model = \"m\", version = \"latest\"",
+            "`version` needs a `family`",
+        ),
+        ("family = \"gpt\"", "unknown variant"),
+        ("family = \"opus\", version = \"5.6\"", "unknown variant"),
+        ("family = \"opus\", id = \"m\"", "unknown field `id`"),
+    ] {
+        let err = model_of(keys).unwrap_err();
+        assert!(err.contains(says), "{keys}: {err}");
+    }
+}

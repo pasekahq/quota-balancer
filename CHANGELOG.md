@@ -11,6 +11,18 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+### Added
+
+- A ladder candidate may name a model family instead of a model: `family = "opus"`, `"sonnet"` or
+  `"haiku"` with `version = "latest"`. `qb gateway` runs it as the newest version the login
+  serves: it reads the vendor's models list after a turn (at most every `families.refresh_s`,
+  6 hours by default), takes a newer version once a trial request on the login answered, and goes
+  back to the version before when the new one refuses turns. A start without network runs a
+  version `qb` knows (`claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`). A `model` stays
+  a pin. `[families]` in the gateway config keeps the versions across restarts
+  ([ADR 0003](docs/adr/0003-model-families.md)).
+- `claude-sonnet-5-6` takes mid-conversation system messages in place, as the vendor lists it.
+
 ### Security
 
 - `POST /v1/pick` refuses a `run_id` longer than 128 bytes with 400 `bad_request`, as it does an

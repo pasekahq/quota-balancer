@@ -123,14 +123,14 @@ Each entry of `windows` overwrites that window of the login's snapshot (`source 
 
 | `outcome` | Effect |
 |---|---|
-| `ok` | With at least one declared window, `unknown`, `auth_stale` and `auth_dead` become `ok`. |
+| `ok` | With at least one declared window, `unknown`, `auth_stale` and `auth_dead` become `ok`. A report by `login` that names a `model` also clears that model's `model_unavailable` mark. |
 | `usage_limit`, `rejected` | `exhausted` until the earliest reset of a window at ≥ 0.99 used, else the reset of the vendor's longest window, else one longest-window length from now. |
 | `http_401` | `auth_stale`; a 401 on an `auth_stale` login makes it `auth_dead`, which only an `ok` with a declared window, a report of another `credential` (below) or [`POST /v1/admin/logins/reset`](#post-v1adminloginsreset) clears. An `auth_stale` login stays pickable. |
 | `http_429` | `rate_limited` for `outcomes.rate_limit_backoff_s`. |
 | `model_unavailable` | The model is dead on the login for `outcomes.model_unavailable_s`; other models and logins are unaffected. |
 | `error` | Nothing. |
 
-Marks end by time only: an `ok` report does not lift `exhausted` or `rate_limited`; an admin's
+These marks end by time: an `ok` report does not lift `exhausted` or `rate_limited`; an admin's
 [`POST /v1/admin/logins/reset`](#post-v1adminloginsreset) with `quota` lifts them early. Nothing is
 applied when the report answers an error: 400 for a `utilization` outside `0.0..=1.0`, a
 `model_unavailable` login report without `model` or a `credential` that is not 8 to 64
@@ -606,11 +606,11 @@ showed, and the outcome:
 | usage limit | `usage_limit` | next pick; the login is not tried again in this turn |
 | 429 without usage limit | `http_429` | as above |
 | 401 | `http_401` | an OAuth login first refreshes its token and retries once on the same lease; then as above, and the login is dead (below) |
-| model unavailable to the login | `model_unavailable` | as above |
+| model unavailable to the login | `model_unavailable` | a model family's version first gives way to the version before it on the same lease ([config.md](config.md#gateway-config)); then as above |
 | unreadable or invalid credential file, or a refresh token the vendor refused | `http_401` | as above, and the login is dead (below) |
 | a token refresh that failed in transport, with a 5xx or 429 | `error` | next pick without the login, which stays unmarked; with no other login the turn ends `unavailable`, retryable |
 | overload, 5xx, transport failure | `error` | one more pick with `avoid_vendor`; if it finds nothing, this failure ends the turn. On a chain route: the next step |
-| invalid request, context too long | `error` | the turn ends |
+| invalid request, context too long | `error` | an invalid request on a new version of a model family runs once on the version before it, as above; else the turn ends |
 | no call: the login's spend and open batch reserves reached its `spend_cap` | `error`, with the `spend` window at 1.0 | as after a usage limit |
 
 Once an event has reached the client the gateway never retries: a failure ends the stream

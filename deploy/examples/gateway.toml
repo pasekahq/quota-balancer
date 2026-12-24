@@ -172,6 +172,11 @@ keep_days = 90
 [batches]
 file = "/var/lib/qb-gateway/batches.json"
 
+# The version each login runs for a ladder candidate with `family` instead of `model`, so a
+# restart keeps it.
+[families]
+file = "/var/lib/qb-gateway/families.json"
+
 # The HTTP fronts for SDK clients: the model names clients send mapped to route aliases (a model
 # equal to an alias needs no entry), the same on every front.
 [fronts]

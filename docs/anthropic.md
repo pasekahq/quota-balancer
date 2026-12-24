@@ -48,7 +48,8 @@ A canonical `system` message is the vendor's mid-conversation system message
 (`{role: system, content: [text blocks]}`, stable in the Messages API, no beta header). The vendor
 accepts a run of them only right after a `user` message and followed by an `assistant` message
 or the end of `messages`, and only on the models it lists (ids starting with `claude-fable-5`,
-`claude-mythos-5`, `claude-opus-5`, `claude-opus-4-8`, `claude-sonnet-5-5`, `claude-haiku-5-5`;
+`claude-mythos-5`, `claude-opus-5`, `claude-opus-4-8`, `claude-sonnet-5-5`,
+`claude-sonnet-5-6`, `claude-haiku-5-5`;
 not `claude-sonnet-5` or older models). Such a run stays in place, so the cached prefix before
 it holds. On any other model every run, and on a listed model any other run (first in the conversation, after an assistant message, before another user message)
 leaves `messages` and its text joins the system prompt as further text blocks, after the

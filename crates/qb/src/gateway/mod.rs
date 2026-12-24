@@ -24,6 +24,7 @@
 //! - [`spend`]: the monthly spend count of capped logins;
 //! - [`batches`]: Anthropic Message Batches on `api_key` logins, submitted and read back, and the
 //!   store that binds each to its login;
+//! - [`families`]: the model version each login runs for a family such as `opus`;
 //! - [`audit`]: the admin audit file, appended to and read back;
 //! - [`admin`]: `qbd`'s `/v1/admin/*` forwarded for the gateway's own uid;
 //! - [`usage`]: the usage ledger, one line per adapter attempt, rotated and pruned;
@@ -47,6 +48,7 @@ pub mod config;
 pub mod config_edit;
 pub mod core;
 pub mod creds;
+mod families;
 pub mod front;
 pub mod import;
 pub mod messages;

@@ -45,6 +45,10 @@ pub const MIN_USAGE_ROTATE_BYTES: u64 = 1 << 10;
 pub const MAX_USAGE_ROTATE_BYTES: u64 = 1 << 30;
 /// Largest `usage.keep_days`.
 pub const MAX_USAGE_KEEP_DAYS: u32 = 3660;
+/// Shortest `families.refresh_s`.
+pub const MIN_REFRESH_S: u64 = 300;
+/// Longest `families.refresh_s`, a week.
+pub const MAX_REFRESH_S: u64 = 7 * 24 * 3600;
 /// Default of `fronts.rotate_grace_s`.
 pub const ROTATE_GRACE_S: u32 = 3600;
 /// Largest `fronts.rotate_grace_s`.
@@ -94,6 +98,8 @@ pub struct GatewayConfig {
     pub usage: Option<UsageLedger>,
     /// The batch store; without it the batch endpoints answer 404.
     pub batches: Option<Batches>,
+    /// Where the versions of the model families are kept; without it only in memory.
+    pub families: Option<Families>,
     /// The HTTP fronts; without it their endpoints answer 404.
     pub fronts: Option<Fronts>,
 }
@@ -138,6 +144,17 @@ pub struct UsageLedger {
 pub struct Batches {
     /// Absolute path of the batch store, mode 0600, replaced by rename on each change.
     pub file: PathBuf,
+}
+
+/// Where the gateway keeps the version each login runs for a model family, and how often it looks
+/// for a newer one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Families {
+    /// Absolute path of the state file, mode 0600, replaced by rename on each change.
+    pub file: PathBuf,
+    /// Seconds between two reads of a login's models list, [`MIN_REFRESH_S`] to
+    /// [`MAX_REFRESH_S`].
+    pub refresh_s: u64,
 }
 
 /// The settings the HTTP fronts share and the fronts this gateway serves; at least one is set.
@@ -533,6 +550,7 @@ fn walk_config(doc: &DeTable<'_>) -> Result<GatewayConfig, WalkError> {
         prices: Vec::new(),
         usage: None,
         batches: None,
+        families: None,
         fronts: None,
     };
     let known = [
@@ -553,6 +571,7 @@ fn walk_config(doc: &DeTable<'_>) -> Result<GatewayConfig, WalkError> {
         "prices",
         "usage",
         "batches",
+        "families",
         "fronts",
     ];
     let required = ["socket", "logins", "routes"];
@@ -587,6 +606,7 @@ fn walk_config(doc: &DeTable<'_>) -> Result<GatewayConfig, WalkError> {
             "prices" => c.prices = walk_prices(at, table(at, v)?)?,
             "usage" => c.usage = Some(walk_usage(at, table(at, v)?)?),
             "batches" => c.batches = Some(walk_batches(at, table(at, v)?)?),
+            "families" => c.families = Some(walk_families(at, table(at, v)?)?),
             _ => c.fronts = Some(walk_fronts(at, table(at, v)?)?),
         }
         Ok(())
@@ -694,6 +714,26 @@ fn walk_batches(at: &str, t: &DeTable<'_>) -> Result<Batches, WalkError> {
         Ok(())
     })?;
     Ok(b)
+}
+
+fn walk_families(at: &str, t: &DeTable<'_>) -> Result<Families, WalkError> {
+    let mut f = Families {
+        file: PathBuf::new(),
+        refresh_s: super::families::REFRESH_S,
+    };
+    fields(at, t, &["file", "refresh_s"], &["file"], |key, at, v| {
+        if key == "file" {
+            f.file = string(at, v)?.into();
+            return Ok(());
+        }
+        f.refresh_s = integer(at, v)?;
+        if !(MIN_REFRESH_S..=MAX_REFRESH_S).contains(&f.refresh_s) {
+            let reason = format!("must be {MIN_REFRESH_S} to {MAX_REFRESH_S}");
+            return Err((at.to_owned(), reason, Some(v.span().start)));
+        }
+        Ok(())
+    })?;
+    Ok(f)
 }
 
 /// A finite amount of USD of at least 0, written as an integer or a float.
@@ -1261,6 +1301,9 @@ impl GatewayConfig {
         }
         if let Some(b) = &self.batches {
             absolute("batches.file", &b.file)?;
+        }
+        if let Some(f) = &self.families {
+            absolute("families.file", &f.file)?;
         }
         self.validate_routes()?;
         for t in &self.tags {
@@ -2562,6 +2605,34 @@ difficulty = 1
         ] {
             let err = check("", bad).unwrap_err();
             assert!(err.contains(says), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_families_table_takes_an_absolute_file_and_a_refresh_period() {
+        let families = |keys: &str| {
+            let table =
+                format!("[families]\nfile = \"/var/lib/qb-gateway/families.json\"\n{keys}\n");
+            check("", &table).map(|c| c.families.map(|f| (f.file, f.refresh_s)))
+        };
+        let file = PathBuf::from("/var/lib/qb-gateway/families.json");
+        assert_eq!(families("").unwrap(), Some((file.clone(), 21_600)));
+        assert_eq!(families("refresh_s = 300").unwrap(), Some((file, 300)));
+        assert_eq!(check("", "").unwrap().families, None);
+        for keys in ["refresh_s = 299", "refresh_s = 604801"] {
+            let err = families(keys).unwrap_err();
+            let says = "families.refresh_s: must be 300 to 604800";
+            assert!(err.contains(says), "{keys}: {err}");
+        }
+        for (table, says) in [
+            ("[families]\nrefresh_s = 300\n", "families.file: is missing"),
+            (
+                "[families]\nfile = \"f.json\"\n",
+                "families.file: must be an absolute path",
+            ),
+        ] {
+            let err = check("", table).unwrap_err();
+            assert!(err.contains(says), "{table}: {err}");
         }
     }
 

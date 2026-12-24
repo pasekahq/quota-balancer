@@ -1395,6 +1395,13 @@ impl Core {
         if input.windows.iter().any(|w| !(0.0..=1.0).contains(&w.used)) {
             return Err(ReportError::InvalidUtilization);
         }
+        // Only a report about the login names a model that works; a lease's model may have been
+        // marked by a later run than the one that ends now.
+        let live_model = if lease_slot.is_none() {
+            model.as_ref().ok().copied()
+        } else {
+            None
+        };
         let dead_model = if input.outcome == OutcomeClass::ModelUnavailable {
             Some(model?)
         } else {
@@ -1413,6 +1420,9 @@ impl Core {
             OutcomeClass::Ok => {
                 if observed {
                     login.auth = Auth::Ok;
+                }
+                if let Some(m) = live_model {
+                    login.model_dead[m] = None;
                 }
             }
             OutcomeClass::UsageLimit | OutcomeClass::Rejected => {

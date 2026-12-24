@@ -171,8 +171,8 @@ pub fn harden_gateway(config: &GatewayConfig) -> Result<Confined, String> {
 }
 
 /// The files `qb gateway` owns and writes: its config file and the config's backups, each
-/// login's credential file, `spend_file`, `audit_file`, `usage.file`, `batches.file`, each named
-/// client's `token_file` and `fronts.grace_file`.
+/// login's credential file, `spend_file`, `audit_file`, `usage.file`, `batches.file`, `families.file`, each
+/// named client's `token_file` and `fronts.grace_file`.
 pub fn gateway_files(config: &GatewayConfig) -> impl Iterator<Item = &Path> {
     let fronts = config.fronts.as_ref();
     let token_files = fronts
@@ -188,6 +188,7 @@ pub fn gateway_files(config: &GatewayConfig) -> impl Iterator<Item = &Path> {
         .chain(config.audit_file.as_deref())
         .chain(config.usage.as_ref().map(|u| u.file.as_path()))
         .chain(config.batches.as_ref().map(|b| b.file.as_path()))
+        .chain(config.families.as_ref().map(|f| f.file.as_path()))
         .chain(token_files)
         .chain(fronts.and_then(|f| f.grace_file.as_deref()))
 }
