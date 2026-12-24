@@ -32,6 +32,7 @@ use super::config::{
 };
 use super::config_edit::{self, Unpatched};
 use super::creds::{self, CredError, CredentialStore, Kind, Refresher, Written};
+use super::families::{self, Families};
 use super::front::Caller;
 use super::signin::SignIn;
 use super::spend::{self, Ledger};
@@ -187,7 +188,7 @@ pub struct Gateway {
     reloading: Mutex<()>,
     /// Shared by every snapshot, so a file's write lock outlives a reload.
     store: CredentialStore,
-    upstreams: Upstreams,
+    pub(super) upstreams: Upstreams,
     qbd_bearer: Option<Zeroizing<String>>,
     running: Arc<Running>,
     /// The counts of the startup `spend_file`; every snapshot with a `spend_cap` has that file.
@@ -203,6 +204,8 @@ pub struct Gateway {
     usage: Option<usage::Ledger>,
     /// The batch store of the startup `[batches]`.
     batches: Option<Store>,
+    /// The versions the logins run for the model families, in the startup `[families]` file.
+    pub(super) families: Families,
     /// At most one per login; its verifier and state never leave this memory.
     sign_ins: Mutex<Vec<Pending>>,
     /// Seconds a started sign-in takes its code.
@@ -582,6 +585,7 @@ impl Gateway {
             Some(b) => Some(Store::open(&b.file, unix_now())?),
             None => None,
         };
+        let families = Families::open(config.families.as_ref());
         let tokens = ClientTokens::load(&config, unix_now())?;
         let startup = Arc::new(sorted(config));
         let mut opened: Vec<PathBuf> = Vec::new();
@@ -608,6 +612,7 @@ impl Gateway {
             resolver: ResolverFiles::default(),
             usage,
             batches,
+            families,
             tokens: Mutex::new(Arc::new(tokens)),
             sign_ins: Mutex::new(Vec::new()),
             sign_in_expiry: SIGN_IN_EXPIRY_S,
@@ -1603,7 +1608,8 @@ impl Gateway {
         })
     }
 
-    /// One pick and, when it runs, the adapter call; twice after a 401 and a token refresh.
+    /// One pick and, when it runs, the adapter call; again after a 401 and a token refresh, and on
+    /// the version before when a model family's version refuses the turn.
     fn attempt(
         &self,
         turn: &Admitted,
@@ -1616,7 +1622,7 @@ impl Gateway {
             pick,
             lease,
             login,
-            attempt,
+            mut attempt,
             entry,
             upstream,
         } = match self.ready(turn, req, progress, emit) {
@@ -1631,16 +1637,22 @@ impl Gateway {
                 "gateway: turn {} on {login}: the login reached its spend cap",
                 turn.request_id
             ));
-            let mut attempt = attempt;
             attempt.class = ErrorClass::QuotaExhausted;
             progress.tried.push(attempt);
             progress.failed.push(login);
             return Next::Retry;
         }
+        let family = families::of(entry, &attempt.model);
+        if let Some(family) = family {
+            attempt.model = self.families.resolve(&turn.config, entry, family);
+        }
+        // The version that refused the turn, and its failure, while the one before it runs.
+        let mut refused: Option<(String, Failure)> = None;
         let mut refreshed = false;
+        let mut force = false;
         let started = Instant::now();
         loop {
-            let loaded = self.store.load(entry, now, refreshed);
+            let loaded = self.store.load(entry, now, std::mem::take(&mut force));
             // After the load, which may have refreshed the file, and before the request, so a 401
             // blames the credential this attempt sends and not a file replaced meanwhile.
             let fingerprint = creds::fingerprint(&entry.credentials);
@@ -1659,7 +1671,6 @@ impl Gateway {
                     // nothing, and the turn moves on to another login, ending `unavailable` and
                     // retryable when there is none.
                     self.report(&lease, Outcome::Error, Vec::new());
-                    let mut attempt = attempt;
                     attempt.class = ErrorClass::Unavailable;
                     progress.tried.push(attempt);
                     progress.unmarked.push(login.clone());
@@ -1701,7 +1712,7 @@ impl Gateway {
                 &mut |e| relay.pass(e, at.vendor, &turn.cancel),
                 &turn.cancel,
             );
-            let result = result.map_err(|f| redact(f, &credential));
+            let mut result = result.map_err(|f| redact(f, &credential));
             drop(credential);
             turn.cancel.clear();
             let refresh = matches!(&result, Err(f) if f.kind == FailureKind::Auth)
@@ -1714,10 +1725,76 @@ impl Gateway {
                 && !turn.cancel.is_cancelled();
             if refresh {
                 refreshed = true;
+                force = true;
                 continue;
+            }
+            if let Some(family) = family {
+                let open = !relay.emitted && !turn.cancel.is_cancelled();
+                match self.versioned(&login, family, &mut attempt, refused.take(), result, open) {
+                    Ok(ended) => result = ended,
+                    Err(failure) => {
+                        refused = Some(failure);
+                        continue;
+                    }
+                }
             }
             return self.settle(turn, &lease, result, relay, attempt, progress);
         }
+    }
+
+    /// Tells the family's standing on `login` how the version of `attempt` ended the turn. `Ok`
+    /// is the turn's end. `Err` runs it again, while it is `open` to that, on the version before,
+    /// which `attempt` now names: it holds the version that `refused` the turn, and why.
+    fn versioned(
+        &self,
+        login: &str,
+        family: &str,
+        attempt: &mut Attempt,
+        refused: Option<(String, Failure)>,
+        result: Result<Finished, Failure>,
+        open: bool,
+    ) -> Result<Result<Finished, Failure>, (String, Failure)> {
+        let failure = match (result, &refused) {
+            (Ok(done), None) => {
+                self.families.served(login, family, &attempt.model);
+                return Ok(Ok(done));
+            }
+            (Ok(done), Some((model, why))) => {
+                let now = self.now();
+                self.families
+                    .rescued(login, family, model, &why.message, now);
+                return Ok(Ok(done));
+            }
+            (Err(f), _) => f,
+        };
+        let refuses = matches!(
+            failure.kind,
+            FailureKind::BadRequest | FailureKind::ModelUnavailable
+        );
+        if !refuses || !open {
+            return Ok(Err(failure));
+        }
+        // Both versions refuse the turn: the first one's answer stands.
+        let failure = match refused {
+            Some((model, first)) => {
+                attempt.model = model;
+                first
+            }
+            None => {
+                let model = &attempt.model;
+                match self.families.rescue(login, family, model, failure.kind) {
+                    Some(previous) => {
+                        let model = std::mem::replace(&mut attempt.model, previous);
+                        return Err((model, failure));
+                    }
+                    None => failure,
+                }
+            }
+        };
+        if failure.kind == FailureKind::ModelUnavailable {
+            self.families.dead(login, family, &attempt.model);
+        }
+        Ok(Err(failure))
     }
 
     /// Reports how an adapter call ended and decides what the turn does next.
@@ -1873,7 +1950,7 @@ impl Gateway {
 
     /// The spend window of `entry` when it has a `spend_cap` that its spend and reserves fill by
     /// `now`.
-    fn over_cap(&self, entry: &GatewayLogin, now: u64) -> Option<WindowReport> {
+    pub(super) fn over_cap(&self, entry: &GatewayLogin, now: u64) -> Option<WindowReport> {
         let cap = entry.spend_cap?;
         let window = self.spend_window(&entry.name, cap, now);
         (window.utilization >= 1.0).then_some(window)
@@ -1906,7 +1983,7 @@ impl Gateway {
 
     /// Adds an attempt's cost on `login` of `config` to its count when the login has a cap: the
     /// vendor's `cost`, else `usage` at the price of `model`. The login's spend window after it.
-    fn count(
+    pub(super) fn count(
         &self,
         config: &GatewayConfig,
         login: &str,
@@ -2095,6 +2172,13 @@ impl Gateway {
     pub fn routes(&self) -> RoutesAnswer {
         let config = self.config();
         let state = self.state();
+        let named = |vendor: Option<&str>, model: &str, listed: Option<&[String]>| {
+            let shown = state.as_ref().zip(vendor).and_then(|(state, vendor)| {
+                let login = login_of(&config, state, vendor, listed)?;
+                self.families.shown(&config, login, model)
+            });
+            shown.unwrap_or_else(|| model.to_owned())
+        };
         let routes = config
             .routes
             .iter()
@@ -2103,7 +2187,10 @@ impl Gateway {
                     alias: r.alias.clone(),
                     state: RouteState::Unavailable,
                     vendor: r.vendor.clone(),
-                    model: r.model.clone(),
+                    model: r
+                        .model
+                        .as_deref()
+                        .map(|m| named(r.vendor.as_deref(), m, r.logins.as_deref())),
                     resets_at: None,
                 };
                 let Some(state) = &state else {
@@ -2119,7 +2206,9 @@ impl Gateway {
                         (RouteState::Ready, _) => {
                             status.state = RouteState::Ready;
                             status.vendor = Some(step.vendor.clone());
-                            status.model = Some(step.model.clone());
+                            let vendor = Some(step.vendor.as_str());
+                            let model = named(vendor, &step.model, r.logins.as_deref());
+                            status.model = Some(model);
                             status.resets_at = None;
                             return status;
                         }
@@ -2240,10 +2329,12 @@ impl Gateway {
                     .map(|c| {
                         let (state, resets_at) =
                             standing(&config, &logins, Some(&c.vendor), listed.as_deref());
+                        let login = login_of(&config, &logins, &c.vendor, listed.as_deref());
+                        let shown = login.and_then(|l| self.families.shown(&config, l, &c.model));
                         LadderCandidateState {
-                            api: family(&config, &logins, &c.vendor, listed.as_deref()),
+                            api: login.map(|l| family(l.api)),
                             vendor: c.vendor,
-                            model: c.model,
+                            model: shown.unwrap_or(c.model),
                             effort: c.effort,
                             tier: c.tier,
                             state,
@@ -2612,26 +2703,29 @@ fn standing(
     standing
 }
 
-/// The API family of the first login of `config` within `listed`, if given, that `state` puts on
-/// `vendor`.
-fn family(
-    config: &GatewayConfig,
+/// The first login of `config` within `listed`, if given, that `state` puts on `vendor`.
+fn login_of<'c>(
+    config: &'c GatewayConfig,
     state: &State,
     vendor: &str,
     listed: Option<&[String]>,
-) -> Option<ApiFamily> {
-    let login = config.logins.iter().find(|g| {
+) -> Option<&'c GatewayLogin> {
+    config.logins.iter().find(|g| {
         ours(config, listed, &g.name)
             && state
                 .logins
                 .iter()
                 .any(|l| l.login == g.name && l.vendor == vendor)
-    })?;
-    Some(match login.api {
+    })
+}
+
+/// The API family of `api` as an answer names it.
+fn family(api: Api) -> ApiFamily {
+    match api {
         Api::Anthropic => ApiFamily::Anthropic,
         Api::Openai => ApiFamily::Openai,
         Api::ChatCompletions => ApiFamily::ChatCompletions,
-    })
+    }
 }
 
 /// `config` with its routes sorted by alias, for `routes`.
@@ -2650,8 +2744,8 @@ fn sorted(mut config: GatewayConfig) -> GatewayConfig {
 
 /// The first restart-only change of `new` against the startup config `old`, naming its file
 /// and field: the listeners, the qbd connection, the spend, audit and grace files, the usage
-/// ledger, the batch store, and a credential or token file outside the directories `opened` the sandbox opened
-/// at startup.
+/// ledger, the batch store, the families file, and a credential or token file outside the
+/// directories `opened` the sandbox opened at startup.
 fn restart_only(old: &GatewayConfig, new: &GatewayConfig, opened: &[PathBuf]) -> Option<String> {
     let fail = |field: String, reason: &str| {
         let e = Error {
@@ -2675,6 +2769,7 @@ fn restart_only(old: &GatewayConfig, new: &GatewayConfig, opened: &[PathBuf]) ->
         ("audit_file", old.audit_file != new.audit_file),
         ("usage", old.usage != new.usage),
         ("batches", old.batches != new.batches),
+        ("families", old.families != new.families),
         ("fronts.listen", listen(old) != listen(new)),
         ("fronts.grace_file", grace(old) != grace(new)),
     ];

@@ -14236,3 +14236,260 @@ fn qb_batch_results_into_a_closed_pipe_fails_naming_stdout() {
         "a write failure is not a cut transfer: {stderr}"
     );
 }
+
+/// A gateway on the Anthropic adapter whose route `chat` runs `candidate` on login-1 alone, with
+/// `[families]` in `families.json` of its directory, holding `kept` at the start when given.
+fn families_rig(candidate: &str, kept: Option<&Value>) -> (Rig, Vendor) {
+    let vendor = Vendor::start();
+    let dir = temp_dir("fam");
+    credentials(&dir, &key_files());
+    let file = dir.join("families.json");
+    if let Some(kept) = kept {
+        std::fs::write(&file, kept.to_string()).unwrap();
+    }
+    let qbd = QBD.replace("model = \"model-large\"", candidate).replace(
+        "name = \"login-2\"\nvendor = \"vendor-a\"",
+        "name = \"login-2\"\nvendor = \"vendor-b\"",
+    );
+    let qbd = start_qbd(&dir, &qbd);
+    let keys = two_keys(&vendor);
+    let families = format!("\n[families]\nfile = \"{}\"\n", file.display());
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let gw = serve_gateway(
+        &gateway_toml(&dir, &qbd, 4, [&keys[0], &keys[1]], &families),
+        vec![(Api::Anthropic, Box::new(Anthropic::new()))],
+        Box::new(Counting(Arc::clone(&refreshes))),
+        own_uid(),
+        None,
+    );
+    let rig = Rig {
+        dir,
+        qbd,
+        gw,
+        fake: Arc::default(),
+        refreshes,
+    };
+    (rig, vendor)
+}
+
+const LATEST_OPUS: &str = "family = \"opus\", version = \"latest\"";
+
+/// The families file of a gateway whose login-1 took `current` over `previous` and has not
+/// served a turn with it.
+fn just_switched(current: &str, previous: &str) -> Value {
+    json!({"qb": env!("CARGO_PKG_VERSION"),
+           "logins": {"login-1": {"opus": {"current": current, "previous": previous}}}})
+}
+
+/// A models list of `ids`, with the fields the gateway does not read.
+fn models_list(ids: &[&str]) -> Answer {
+    let data: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"type": "model", "id": id, "display_name": "M", "created_at": "2026-12-01T00:00:00Z"}))
+        .collect();
+    let body = json!({"data": data, "has_more": false, "first_id": null, "last_id": null});
+    let json = vec![("content-type".to_owned(), "application/json".to_owned())];
+    Answer::Full(200, json, body.to_string().into_bytes())
+}
+
+fn vendor_text() -> Answer {
+    recorded("200_allowed", Some("upstream_text.sse"))
+}
+
+/// The families file of `r` once login-1's opus entry satisfies `done`, within 10 s.
+fn until_family(r: &Rig, done: impl Fn(&Value) -> bool) -> Value {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let opus = std::fs::read(r.dir.join("families.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .map(|v| v["logins"]["login-1"]["opus"].clone());
+        match opus {
+            Some(opus) if done(&opus) => return opus,
+            seen => assert!(Instant::now() < until, "{seen:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The model of the route event of a turn that ends well.
+fn ran(r: &Rig, request_id: &str) -> String {
+    let (_, _, events) = turn(&r.gw, &turn_body(request_id));
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Stop { .. })),
+        "{events:?}"
+    );
+    match &events[0] {
+        StreamEvent::Route { route } => route.model.clone(),
+        other => panic!("not a route: {other:?}"),
+    }
+}
+
+/// Method, path and model of every request the vendor got.
+fn asked(vendor: &Vendor) -> Vec<(String, String, Option<String>)> {
+    vendor
+        .received()
+        .iter()
+        .map(|q| {
+            let model = q.body["model"].as_str().map(str::to_owned);
+            (q.method.clone(), q.path.clone(), model)
+        })
+        .collect()
+}
+
+/// Waits until the vendor got `n` requests, at most 10 s.
+fn until_asked(vendor: &Vendor, n: usize) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while vendor.received().len() < n {
+        assert!(Instant::now() < until, "{:?}", asked(vendor));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn asked_model(model: &str) -> (String, String, Option<String>) {
+    ("POST".into(), "/v1/messages".into(), Some(model.into()))
+}
+
+fn asked_list() -> (String, String, Option<String>) {
+    ("GET".into(), "/v1/models?limit=1000".into(), None)
+}
+
+#[test]
+fn a_family_moves_to_a_newer_version_once_its_trial_answers() {
+    let (r, vendor) = families_rig(LATEST_OPUS, None);
+    vendor.answer(vendor_text());
+    vendor.answer(models_list(&[
+        "claude-sonnet-5-9",
+        "claude-opus-5-7",
+        "claude-opus-5-6",
+        "claude-opus-5-5",
+    ]));
+    vendor.answer(vendor_text());
+    vendor.answer(vendor_text());
+
+    assert_eq!(ran(&r, "turn-1"), "claude-opus-5-6", "a version qb knows");
+    let kept = until_family(&r, |f| f["current"] == "claude-opus-5-7");
+    assert_eq!(kept["previous"], "claude-opus-5-6");
+    assert_eq!(ran(&r, "turn-2"), "claude-opus-5-7");
+    assert_eq!(
+        asked(&vendor),
+        [
+            asked_model("claude-opus-5-6"),
+            asked_list(),
+            asked_model("claude-opus-5-7"),
+            asked_model("claude-opus-5-7"),
+        ],
+        "the list is read once per refresh period"
+    );
+    assert_eq!(
+        vendor.received()[1].header("x-api-key"),
+        Some("test-token-1")
+    );
+    let trial = vendor.received()[2].body.clone();
+    assert_eq!(trial["output_config"]["effort"], "low");
+    assert_eq!(trial["tools"].as_array().unwrap().len(), 1);
+
+    let ladder = ladder_of(&r.gw, "route=chat");
+    assert_eq!(
+        ladder["steps"][0]["candidates"][0]["model"], "claude-opus-5-7",
+        "the ladder names the version that runs"
+    );
+}
+
+#[test]
+fn a_version_that_fails_its_trial_is_not_taken() {
+    let (r, vendor) = families_rig(LATEST_OPUS, None);
+    vendor.answer(vendor_text());
+    vendor.answer(models_list(&["claude-opus-5-7", "claude-opus-5-6"]));
+    vendor.answer(recorded("400_invalid", None));
+    vendor.answer(vendor_text());
+
+    assert_eq!(ran(&r, "turn-1"), "claude-opus-5-6");
+    let kept = until_family(&r, |f| f["rejected"]["claude-opus-5-7"].is_u64());
+    assert_eq!(kept["current"], "claude-opus-5-6");
+    assert_eq!(ran(&r, "turn-2"), "claude-opus-5-6");
+}
+
+#[test]
+fn a_family_runs_the_version_qb_knows_when_the_list_cannot_be_read() {
+    let (r, vendor) = families_rig(LATEST_OPUS, None);
+    vendor.answer(vendor_text());
+    vendor.answer(recorded("500_html", None));
+    vendor.answer(vendor_text());
+
+    assert_eq!(ran(&r, "turn-1"), "claude-opus-5-6");
+    until_asked(&vendor, 2);
+    assert_eq!(ran(&r, "turn-2"), "claude-opus-5-6");
+    let want = [
+        asked_model("claude-opus-5-6"),
+        asked_list(),
+        asked_model("claude-opus-5-6"),
+    ];
+    assert_eq!(asked(&vendor), want);
+}
+
+#[test]
+fn a_new_version_that_refuses_a_turn_is_rolled_back_within_the_turn() {
+    for refusal in ["404_model", "400_invalid"] {
+        let kept = just_switched("claude-opus-5-7", "claude-opus-5-6");
+        let (r, vendor) = families_rig(LATEST_OPUS, Some(&kept));
+        vendor.answer(recorded(refusal, None));
+        vendor.answer(vendor_text());
+        vendor.answer(models_list(&["claude-opus-5-7", "claude-opus-5-6"]));
+        vendor.answer(vendor_text());
+
+        assert_eq!(ran(&r, "turn-1"), "claude-opus-5-6", "{refusal}");
+        let kept = until_family(&r, |f| f["current"] == "claude-opus-5-6");
+        assert!(kept["rejected"]["claude-opus-5-7"].is_u64(), "{kept}");
+        until_asked(&vendor, 3);
+        assert_eq!(ran(&r, "turn-2"), "claude-opus-5-6", "{refusal}");
+        assert_eq!(
+            asked(&vendor)[..2],
+            [
+                asked_model("claude-opus-5-7"),
+                asked_model("claude-opus-5-6")
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_request_both_versions_refuse_rolls_nothing_back() {
+    let kept = just_switched("claude-opus-5-7", "claude-opus-5-6");
+    let (r, vendor) = families_rig(LATEST_OPUS, Some(&kept));
+    vendor.answer(recorded("400_invalid", None));
+    vendor.answer(recorded("400_invalid", None));
+    vendor.answer(models_list(&["claude-opus-5-7", "claude-opus-5-6"]));
+    vendor.answer(vendor_text());
+
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-1"));
+    let error = last_error(&events);
+    assert_eq!(error.class, ErrorClass::BadRequest);
+    assert_eq!(error.tried.len(), 1, "{error:?}");
+    assert_eq!(error.tried[0].model, "claude-opus-5-7");
+    until_asked(&vendor, 3);
+    assert_eq!(ran(&r, "turn-2"), "claude-opus-5-7");
+}
+
+#[test]
+fn a_pinned_model_is_never_moved() {
+    let (r, vendor) = families_rig("model = \"claude-opus-5-5\"", None);
+    vendor.answer(vendor_text());
+    vendor.answer(vendor_text());
+
+    assert_eq!(ran(&r, "turn-1"), "claude-opus-5-5");
+    assert_eq!(ran(&r, "turn-2"), "claude-opus-5-5");
+    let turns = [
+        asked_model("claude-opus-5-5"),
+        asked_model("claude-opus-5-5"),
+    ];
+    assert_eq!(asked(&vendor), turns, "no list, no trial");
+}
+
+#[test]
+fn a_families_file_that_cannot_be_read_does_not_stop_the_gateway() {
+    let (r, vendor) = families_rig(LATEST_OPUS, Some(&json!({"logins": 7})));
+    vendor.answer(vendor_text());
+    vendor.answer(models_list(&["claude-opus-5-6"]));
+    assert_eq!(ran(&r, "turn-1"), "claude-opus-5-6");
+}

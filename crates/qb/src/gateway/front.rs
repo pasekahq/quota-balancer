@@ -609,12 +609,15 @@ fn start(
     let spawned = std::thread::Builder::new()
         .name("qb-gateway".into())
         .stack_size(STACK_BYTES)
-        .spawn(move || match conn {
-            Conn::Unix(_) => {
-                handle(conn, &gateway, &watch, own_uid, started);
-                drop(slot);
+        .spawn(move || {
+            match conn {
+                Conn::Unix(_) => {
+                    handle(conn, &gateway, &watch, own_uid, started);
+                    drop(slot);
+                }
+                Conn::Tcp(_) => serve_loopback(conn, &gateway, &watch, slot, &live, &first),
             }
-            Conn::Tcp(_) => serve_loopback(conn, &gateway, &watch, slot, &live, &first),
+            gateway.refresh_families();
         });
     if let Err(e) = spawned {
         log::warn(&format!("gateway: cannot start a connection thread: {e}"));

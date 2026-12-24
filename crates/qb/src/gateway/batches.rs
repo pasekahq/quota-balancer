@@ -31,6 +31,7 @@ use super::anthropic::{self, DEFAULT_BASE_URL};
 use super::config::{Api, CredentialKind, GatewayConfig, GatewayLogin, Price, Route};
 use super::core::{Gateway, redact, refusal, unpickable};
 use super::creds::{self, CredError};
+use super::families;
 use super::front::RESULTS_CHUNK;
 use super::spend;
 use super::upstream::{CancelToken, Failure};
@@ -704,6 +705,9 @@ pub(super) fn submit(
         let message = format!("qbd picked login `{login}`, which cannot run batches");
         return Err(refused(502, ErrorClass::Unavailable, message));
     };
+    let resolved =
+        families::of(entry, model).map(|family| gateway.families.resolve(&config, entry, family));
+    let model = resolved.as_deref().unwrap_or(model);
     let record = Record {
         batch_id: None,
         client: client.to_owned(),

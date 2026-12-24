@@ -83,7 +83,9 @@ Each candidate:
 | Key | Type | Meaning |
 |---|---|---|
 | `vendor` | string | Declared vendor. |
-| `model` | string | Model name passed to the vendor CLI. |
+| `model` | string | Model name passed to the vendor CLI: a pin, which nothing moves. |
+| `family` | `"opus"`, `"sonnet"` or `"haiku"` | Instead of `model`: the newest version of this Anthropic model family. `qbd` hands it out as the model `opus`, `sonnet` or `haiku`, which the vendor's CLI takes as an alias and the gateway turns into the newest version the login serves ([`[families]`](#gateway-config)). `model = "opus"` means the same, and is what `PUT /v1/admin/roles` writes. |
+| `version` | `"latest"` | Optional, with `family` only. |
 | `effort` | string | Optional reasoning effort. |
 | `tier` | integer 0..=255 | Lower tiers are preferred. |
 | `cost_per_minute` | float `0.0..=1.0` | Optional fraction of the vendor's shortest window one minute of work uses; default `leases.cost_per_minute`. |
@@ -280,7 +282,7 @@ Example: [`deploy/examples/gateway.toml`](../deploy/examples/gateway.toml), with
 and route shapes out of them one at a time.
 
 Top-level keys come before the tables (`[[clients]]`, `[[logins]]`, `[[routes]]`, `[tags]`,
-`[openai_models]`, `[prices]`, `[usage]`, `[batches]`, `[fronts]`):
+`[openai_models]`, `[prices]`, `[usage]`, `[batches]`, `[families]`, `[fronts]`):
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -366,7 +368,7 @@ turn moves to the next login. A field of another type (`key` in an OAuth file, `
 an `oauth_anthropic` or `api_key` file, an OAuth field in an `api_key` file) or any other field
 is refused, and the error names the field, never a value. The gateway may create, write and
 remove files in its config file's directory, the credential files' directories, the
-directories of `spend_file`, `audit_file`, `usage.file` and `batches.file`, the directories of
+directories of `spend_file`, `audit_file`, `usage.file`, `batches.file` and `families.file`, the directories of
 the named clients' `token_file`s and the directory of `fronts.grace_file`, and nowhere else.
 
 `[[routes]]`, 1 to 64: aliases clients name in `route`, each mapped to a `qbd` pick target: a
@@ -486,6 +488,36 @@ A batch runs only on an `api_key` login of the `anthropic` API family: the vendo
 subscription OAuth tokens for batches. The store holds no credential and no prompt text; the
 gateway drops a record once it is past the store's retention
 ([Message batches](api.md#message-batches)).
+
+`[families]`, optional: where the gateway keeps the version each login runs for a model family.
+The families work without the table, but a restart then starts them over on the versions this `qb`
+knows. The rules are in [ADR 0003](adr/0003-model-families.md).
+
+```toml
+[families]
+file = "/var/lib/qb-gateway/families.json"
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `file` | string | Required. Absolute path of the state file, created with mode 0600 in an existing directory and replaced by rename on each change. A file that cannot be read is logged and started anew; removing it makes the gateway forget rejected versions. |
+| `refresh_s` | integer 300..=604800 | Default 21600. Seconds between two reads of a login's models list. |
+
+When the model of a pick on a login of the `anthropic` API family is `opus`, `sonnet` or `haiku`,
+from a ladder candidate, a pin or a chain step, the turn runs the newest version of that family the
+login serves. After such a turn, once `refresh_s` passed, the gateway reads the vendor's models
+list with the login's credential, sends a newer version one small trial request and runs it from
+then on when that answers. A version that fails the trial is left alone for a day, and one that
+refuses turns the version before it serves is rolled back. Each of these logs one line:
+
+```text
+gateway: family opus on login-1: claude-opus-5-7 replaces claude-opus-5-6
+gateway: family opus on login-1: claude-opus-5-7 failed its trial, claude-opus-5-6 stays: vendor answered HTTP 400: ...
+gateway: family opus on login-1: rolled back from claude-opus-5-7 to claude-opus-5-6: vendor answered HTTP 404: ...
+```
+
+On a login with a `spend_cap` a version without a `[prices]` entry is not taken. To stay on one
+version, give its id as `model`.
 
 ### Spend caps
 
@@ -977,10 +1009,10 @@ included; its stream is not cut. Refresh locks of the credential files carry ove
 
 These keys need a restart: `socket`, `socket_mode`, `fronts.listen` (the listeners exist before
 the sandbox), `qbd_socket` and `qbd_bearer_file` (the token is read once at startup),
-`spend_file`, `audit_file`, `[usage]`, `[batches]` and `fronts.grace_file` (the sandbox opens
+`spend_file`, `audit_file`, `[usage]`, `[batches]`, `[families]` and `fronts.grace_file` (the sandbox opens
 their directories once), and a login whose `credentials` or a named client whose `token_file` lies in
 a directory the sandbox did not open at startup (it opens the directories of the config file, the startup
-config's credential files, `spend_file`, `audit_file`, `usage.file`, `batches.file`, token files and
+config's credential files, `spend_file`, `audit_file`, `usage.file`, `batches.file`, `families.file`, token files and
 `grace_file` once; one missing then stays closed until a restart). A file that cannot be read,
 does not validate, changes one of them or names a token file that cannot be read is refused: the running config stays, the gateway logs one line
 `gateway: reload refused: <file>: <field>: <reason>` with the line where the file has one, and
