@@ -24,7 +24,7 @@ use crate::log;
 use crate::rewrite::write_atomic;
 
 /// Seconds between two reads of a login's models list without `families.refresh_s`.
-pub const REFRESH_S: u64 = 6 * 3600;
+pub(super) const REFRESH_S: u64 = 6 * 3600;
 
 /// Seconds after a models list that could not be read, or a trial that told nothing, before the
 /// next; doubled by each further one up to the refresh period.
@@ -198,12 +198,7 @@ impl Families {
     }
 
     /// The model id a turn on `login` runs for `family`; the login's next refresh covers it.
-    pub(super) fn resolve(
-        &self,
-        config: &GatewayConfig,
-        login: &GatewayLogin,
-        family: &str,
-    ) -> String {
+    fn resolve(&self, config: &GatewayConfig, login: &GatewayLogin, family: &str) -> String {
         let mut logins = lock(&self.logins);
         let standing = logins
             .entry(login.name.clone())
@@ -212,6 +207,14 @@ impl Families {
             .or_insert_with(|| Standing::first(family, |id| usable(config, login, id)));
         standing.wanted = true;
         standing.current.clone()
+    }
+
+    /// The model id `model` runs as on `login`: a family's version, else `model` itself.
+    pub(super) fn runs(&self, config: &GatewayConfig, login: &GatewayLogin, model: &str) -> String {
+        match of(login, model) {
+            Some(family) => self.resolve(config, login, family),
+            None => model.to_owned(),
+        }
     }
 
     /// `model` as an answer about `login` names it: the id a turn would run now.
@@ -762,10 +765,8 @@ mod tests {
     fn a_dead_version_gives_way_to_an_older_one() {
         let f = standings("claude-opus-5-6");
         let offered = ids(&["claude-opus-5-6", "claude-opus-4-8"]);
-        assert!(
-            f.candidates(("l", "opus"), &offered, 0, |_| true)
-                .is_empty()
-        );
+        let found = f.candidates(("l", "opus"), &offered, 0, |_| true);
+        assert_eq!(found, Vec::<String>::new());
         f.dead("l", "opus", "claude-opus-5-6");
         assert_eq!(
             f.candidates(("l", "opus"), &offered, 0, |_| true),
@@ -789,7 +790,8 @@ mod tests {
         strike(&f);
         assert_eq!(f.current("l", "opus").unwrap(), "claude-opus-5-6");
         let offered = ids(&["claude-opus-5-7"]);
-        assert!(f.candidates(at, &offered, 1, |_| true).is_empty());
+        let found = f.candidates(at, &offered, 1, |_| true);
+        assert_eq!(found, Vec::<String>::new());
     }
 
     #[test]

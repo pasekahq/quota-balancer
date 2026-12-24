@@ -1643,9 +1643,7 @@ impl Gateway {
             return Next::Retry;
         }
         let family = families::of(entry, &attempt.model);
-        if let Some(family) = family {
-            attempt.model = self.families.resolve(&turn.config, entry, family);
-        }
+        attempt.model = self.families.runs(&turn.config, entry, &attempt.model);
         // The version that refused the turn, and its failure, while the one before it runs.
         let mut refused: Option<(String, Failure)> = None;
         let mut refreshed = false;
@@ -1658,25 +1656,7 @@ impl Gateway {
             let fingerprint = creds::fingerprint(&entry.credentials);
             let credential = match loaded {
                 Ok(c) => c,
-                Err(e) => {
-                    log::warn(&format!("gateway: {e}"));
-                    progress.unloaded = Some(e.message);
-                    if e.unusable {
-                        progress.tried.push(attempt);
-                        self.report_unusable(Some(&lease), &login, &fingerprint);
-                        progress.failed.push(login);
-                        return Next::Retry;
-                    }
-                    // A token endpoint that timed out or failed passes by itself: `error` marks
-                    // nothing, and the turn moves on to another login, ending `unavailable` and
-                    // retryable when there is none.
-                    self.report(&lease, Outcome::Error, Vec::new());
-                    attempt.class = ErrorClass::Unavailable;
-                    progress.tried.push(attempt);
-                    progress.unmarked.push(login.clone());
-                    progress.failed.push(login);
-                    return Next::Retry;
-                }
+                Err(e) => return self.no_credential(e, attempt, &lease, &fingerprint, progress),
             };
             let at = Picked {
                 vendor: &attempt.vendor,
@@ -1742,6 +1722,33 @@ impl Gateway {
         }
     }
 
+    /// Reports the credential of `attempt` that could not be loaded for `e`, and picks again.
+    fn no_credential(
+        &self,
+        e: CredError,
+        mut attempt: Attempt,
+        lease: &str,
+        fingerprint: &str,
+        progress: &mut Progress,
+    ) -> Next {
+        let login = attempt.login_label.clone().unwrap_or_default();
+        log::warn(&format!("gateway: {e}"));
+        progress.unloaded = Some(e.message);
+        if e.unusable {
+            self.report_unusable(Some(lease), &login, fingerprint);
+        } else {
+            // A token endpoint that timed out or failed passes by itself: `error` marks
+            // nothing, and the turn moves on to another login, ending `unavailable` and
+            // retryable when there is none.
+            self.report(lease, Outcome::Error, Vec::new());
+            attempt.class = ErrorClass::Unavailable;
+            progress.unmarked.push(login.clone());
+        }
+        progress.tried.push(attempt);
+        progress.failed.push(login);
+        Next::Retry
+    }
+
     /// Tells the family's standing on `login` how the version of `attempt` ended the turn. `Ok`
     /// is the turn's end. `Err` runs it again, while it is `open` to that, on the version before,
     /// which `attempt` now names: it holds the version that `refused` the turn, and why.
@@ -1775,21 +1782,16 @@ impl Gateway {
             return Ok(Err(failure));
         }
         // Both versions refuse the turn: the first one's answer stands.
-        let failure = match refused {
-            Some((model, first)) => {
-                attempt.model = model;
-                first
+        let failure = if let Some((model, first)) = refused {
+            attempt.model = model;
+            first
+        } else {
+            let model = &attempt.model;
+            if let Some(previous) = self.families.rescue(login, family, model, failure.kind) {
+                let model = std::mem::replace(&mut attempt.model, previous);
+                return Err((model, failure));
             }
-            None => {
-                let model = &attempt.model;
-                match self.families.rescue(login, family, model, failure.kind) {
-                    Some(previous) => {
-                        let model = std::mem::replace(&mut attempt.model, previous);
-                        return Err((model, failure));
-                    }
-                    None => failure,
-                }
-            }
+            failure
         };
         if failure.kind == FailureKind::ModelUnavailable {
             self.families.dead(login, family, &attempt.model);
