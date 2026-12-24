@@ -36,8 +36,12 @@ is not there for their login or refuses their requests.
    404, or with a 400 in its first 20 turns, runs once more on the version before. If that serves
    it, the version is rolled back: at once when it has served no turn yet, else after three such
    turns in a row. It is not tried again for a week, or until another `qb` runs. If both refuse,
-   the client gets the first refusal and nothing changes.
-6. `qb` knows a newest version of each family and the one before it. They serve until the list was
+   the client gets the first refusal. After a 404 the login's version is then dead: `qbd` marks the
+   family `model_unavailable` there, so its ladder moves on, and the gateway tries every version of
+   the list, older ones too, at once and then from every 15 minutes up to `refresh_s`. When one
+   answers, the gateway takes it and reports `ok` for the family, which clears the mark.
+6. `qb` knows a newest version of each family and, for Opus and Sonnet, the one before it. (Haiku
+   4.5 refuses the adaptive thinking the adapter sends.) They serve until the list was
    read and whenever it cannot be read, so a start needs no network, and an upgrade of `qb` brings
    a new version to a login whose list is closed.
 7. Each switch, rejected version and rollback is one log line. The standings are kept in
@@ -50,7 +54,11 @@ is not there for their login or refuses their requests.
 - A trial costs a few hundred tokens per new version, login and family. It counts toward a
   `spend_cap` and has no line in the usage ledger, which records turns.
 - On a login with a `spend_cap` a version without a `[prices]` entry is not taken: its spend could
-  not be counted.
+  not be counted. A version that loses its price, or a login that gets a cap, moves to one with a
+  price at the next turn.
+- The standings go by the login's name. A login whose account or `base_url` changes keeps its
+  versions until a turn or a refresh tells otherwise.
+- The routes and ladder answers name one version: that of the first login they list for the step.
 - A message batch runs the resolved id but has no second try on the version before.
 - A new version may cost more or behave differently. An owner who does not want that pins an id.
 

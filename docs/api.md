@@ -123,14 +123,14 @@ Each entry of `windows` overwrites that window of the login's snapshot (`source 
 
 | `outcome` | Effect |
 |---|---|
-| `ok` | With at least one declared window, `unknown`, `auth_stale` and `auth_dead` become `ok`. |
+| `ok` | With at least one declared window, `unknown`, `auth_stale` and `auth_dead` become `ok`. A report by `login` that names a `model` also clears that model's `model_unavailable` mark. |
 | `usage_limit`, `rejected` | `exhausted` until the earliest reset of a window at ≥ 0.99 used, else the reset of the vendor's longest window, else one longest-window length from now. |
 | `http_401` | `auth_stale`; a 401 on an `auth_stale` login makes it `auth_dead`, which only an `ok` with a declared window, a report of another `credential` (below) or [`POST /v1/admin/logins/reset`](#post-v1adminloginsreset) clears. An `auth_stale` login stays pickable. |
 | `http_429` | `rate_limited` for `outcomes.rate_limit_backoff_s`. |
 | `model_unavailable` | The model is dead on the login for `outcomes.model_unavailable_s`; other models and logins are unaffected. |
 | `error` | Nothing. |
 
-Marks end by time only: an `ok` report does not lift `exhausted` or `rate_limited`; an admin's
+These marks end by time: an `ok` report does not lift `exhausted` or `rate_limited`; an admin's
 [`POST /v1/admin/logins/reset`](#post-v1adminloginsreset) with `quota` lifts them early. Nothing is
 applied when the report answers an error: 400 for a `utilization` outside `0.0..=1.0`, a
 `model_unavailable` login report without `model` or a `credential` that is not 8 to 64

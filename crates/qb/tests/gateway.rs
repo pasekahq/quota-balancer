@@ -14472,6 +14472,34 @@ fn a_request_both_versions_refuse_rolls_nothing_back() {
 }
 
 #[test]
+fn a_login_that_lost_both_versions_serves_again_once_a_third_answers() {
+    let kept = just_switched("claude-opus-5-7", "claude-opus-5-6");
+    let (r, vendor) = families_rig(LATEST_OPUS, Some(&kept));
+    vendor.answer(recorded("404_model", None));
+    vendor.answer(recorded("404_model", None));
+    vendor.answer(models_list(&["claude-opus-5-5"]));
+    vendor.answer(vendor_text());
+    vendor.answer(vendor_text());
+
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-1"));
+    assert_eq!(last_error(&events).tried[0].model, "claude-opus-5-7");
+    let kept = until_family(&r, |f| f["current"] == "claude-opus-5-5");
+    assert_eq!(kept["previous"], Value::Null, "a dead version is no rescue");
+    // qbd marked `opus` dead on the login; the gateway's report clears that right after the
+    // switch.
+    let until = Instant::now() + Duration::from_secs(10);
+    let model = loop {
+        let (_, _, events) = turn(&r.gw, &turn_body("turn-2"));
+        if let Some(StreamEvent::Route { route }) = events.first() {
+            break route.model.clone();
+        }
+        assert!(Instant::now() < until, "{events:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(model, "claude-opus-5-5");
+}
+
+#[test]
 fn a_pinned_model_is_never_moved() {
     let (r, vendor) = families_rig("model = \"claude-opus-5-5\"", None);
     vendor.answer(vendor_text());

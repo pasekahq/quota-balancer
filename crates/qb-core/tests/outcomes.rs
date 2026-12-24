@@ -325,6 +325,21 @@ fn a_dead_model_leaves_the_logins_other_models_pickable() {
 }
 
 #[test]
+fn an_ok_report_about_a_login_revives_the_model_it_names() {
+    let mut c = two_vendors();
+    let mut runs_after = |class, model| {
+        outcome(&mut c, on("login-1"), class, model, NOW).expect("known");
+        let pinned = input("worker", pin("vendor-a", "a", Some("login-1")), None);
+        matches!(c.pick(&pinned, NOW), Verdict::Run(..))
+    };
+    assert!(!runs_after(OutcomeClass::ModelUnavailable, Some("a")));
+    for other in [None, Some("c"), Some("no-such-model")] {
+        assert!(!runs_after(OutcomeClass::Ok, other), "{other:?}");
+    }
+    assert!(runs_after(OutcomeClass::Ok, Some("a")));
+}
+
+#[test]
 fn lease_reports_act_on_the_leases_login_and_model() {
     let mut c = two_vendors();
     let Verdict::Run(g, _) = pick(&mut c, "worker", 1, None) else {

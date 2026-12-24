@@ -335,7 +335,8 @@ pub struct ReportRequest {
     pub login: Option<String>,
     /// Outcome class.
     pub outcome: Outcome,
-    /// Model the outcome applies to (for `model_unavailable`).
+    /// Model the outcome applies to: the one `model_unavailable` marks, or the one whose mark an
+    /// `ok` without a lease clears.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Fresh windows seen in the stream.

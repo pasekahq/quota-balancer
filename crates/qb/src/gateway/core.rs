@@ -1642,6 +1642,7 @@ impl Gateway {
             progress.failed.push(login);
             return Next::Retry;
         }
+        let served = (&*turn.config, entry);
         let family = families::of(entry, &attempt.model);
         attempt.model = self.families.runs(&turn.config, entry, &attempt.model);
         // The version that refused the turn, and its failure, while the one before it runs.
@@ -1710,7 +1711,7 @@ impl Gateway {
             }
             if let Some(family) = family {
                 let open = !relay.emitted && !turn.cancel.is_cancelled();
-                match self.versioned(&login, family, &mut attempt, refused.take(), result, open) {
+                match self.versioned(served, family, &mut attempt, refused.take(), result, open) {
                     Ok(ended) => result = ended,
                     Err(failure) => {
                         refused = Some(failure);
@@ -1754,13 +1755,14 @@ impl Gateway {
     /// which `attempt` now names: it holds the version that `refused` the turn, and why.
     fn versioned(
         &self,
-        login: &str,
+        (config, entry): (&GatewayConfig, &GatewayLogin),
         family: &str,
         attempt: &mut Attempt,
         refused: Option<(String, Failure)>,
         result: Result<Finished, Failure>,
         open: bool,
     ) -> Result<Result<Finished, Failure>, (String, Failure)> {
+        let login = entry.name.as_str();
         let failure = match (result, &refused) {
             (Ok(done), None) => {
                 self.families.served(login, family, &attempt.model);
@@ -1774,10 +1776,11 @@ impl Gateway {
             }
             (Err(f), _) => f,
         };
-        let unserved = matches!(
-            failure.kind,
-            FailureKind::BadRequest | FailureKind::ModelUnavailable
-        );
+        let unserved = match failure.kind {
+            FailureKind::BadRequest | FailureKind::ModelUnavailable => true,
+            FailureKind::ContextTooLong => refused.is_some(),
+            _ => false,
+        };
         if !unserved || !open {
             return Ok(Err(failure));
         }
@@ -1787,8 +1790,11 @@ impl Gateway {
             first
         } else {
             let model = &attempt.model;
-            if let Some(previous) = self.families.rescue(login, family, model, failure.kind) {
-                let model = std::mem::replace(&mut attempt.model, previous);
+            let other = self
+                .families
+                .rescue(config, entry, family, model, failure.kind);
+            if let Some(other) = other {
+                let model = std::mem::replace(&mut attempt.model, other);
                 return Err((model, failure));
             }
             failure
@@ -2502,6 +2508,20 @@ impl Gateway {
             None => self.report_dead(login, fp),
         }
         self.report_dead(login, fp);
+    }
+
+    /// Tells qbd that `login` serves `model` again, which clears the mark a `model_unavailable`
+    /// left on it. A report by login, so it changes nothing else.
+    pub(super) fn report_model_works(&self, login: &str, model: &str) {
+        self.send_report(&ReportRequest {
+            lease_id: None,
+            login: Some(login.to_owned()),
+            outcome: Outcome::Ok,
+            model: Some(model.to_owned()),
+            windows: Vec::new(),
+            release: false,
+            credential: None,
+        });
     }
 
     /// Tells qbd that the credential of `login` has the fingerprint `fp`, with an `error` report

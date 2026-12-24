@@ -56,10 +56,11 @@ const MODELS_PATH: &str = "/v1/models?limit=1000";
 
 /// The families and the versions this build knows, newest first: what a login runs until its
 /// models list was read, and when it cannot be read.
-const KNOWN: [(&str, [&str; 2]); 3] = [
-    ("opus", ["claude-opus-5-6", "claude-opus-5-5"]),
-    ("sonnet", ["claude-sonnet-5-6", "claude-sonnet-5-5"]),
-    ("haiku", ["claude-haiku-5-5", "claude-haiku-4-5"]),
+const KNOWN: [(&str, &[&str]); 3] = [
+    ("opus", &["claude-opus-5-6", "claude-opus-5-5"]),
+    ("sonnet", &["claude-sonnet-5-6", "claude-sonnet-5-5"]),
+    // Not claude-haiku-4-5 before it: the adapter's adaptive thinking is a 400 there.
+    ("haiku", &["claude-haiku-5-5"]),
 ];
 
 /// The family `model` names on `login`, if it names one.
@@ -121,7 +122,7 @@ struct Standing {
     #[serde(skip)]
     strikes: u32,
     /// `current` answered that the login has no such model, and nothing else served the turn.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     dead: bool,
     /// A turn ran on it since the last refresh.
     #[serde(skip)]
@@ -205,8 +206,28 @@ impl Families {
             .or_default()
             .entry(family.to_owned())
             .or_insert_with(|| Standing::first(family, |id| usable(config, login, id)));
+        // The login got a cap, or the version lost its price, since it was taken.
+        let mut moved = false;
+        if !usable(config, login, &standing.current) {
+            let known = known(family).iter().map(|id| (*id).to_owned());
+            let mut others = standing.previous.take().into_iter().chain(known);
+            if let Some(other) = others.find(|id| usable(config, login, id)) {
+                log::warn(&format!(
+                    "gateway: family {family} on {}: {} has no price for the login's spend_cap, \
+                     {other} runs",
+                    login.name, standing.current
+                ));
+                standing.switch(other);
+                standing.previous = None;
+                moved = true;
+            }
+        }
         standing.wanted = true;
-        standing.current.clone()
+        let current = standing.current.clone();
+        if moved {
+            self.save(&logins);
+        }
+        current
     }
 
     /// The model id `model` runs as on `login`: a family's version, else `model` itself.
@@ -234,22 +255,32 @@ impl Families {
     }
 
     /// The version to run a turn on that `model` refused as `kind`: the one before it, for a
-    /// model the login does not have, and for a `bad_request` during the probation.
+    /// model the login does not have, and for a `bad_request` during the probation; the running
+    /// one when another turn or a refresh left `model` meanwhile.
     pub(super) fn rescue(
         &self,
-        login: &str,
+        config: &GatewayConfig,
+        login: &GatewayLogin,
         family: &str,
         model: &str,
         kind: FailureKind,
     ) -> Option<String> {
-        let mut logins = lock(&self.logins);
-        let standing = running(&mut logins, login, family, model)?;
-        let rescues = match kind {
-            FailureKind::ModelUnavailable => true,
-            FailureKind::BadRequest => standing.served < PROBATION,
-            _ => false,
+        if !matches!(
+            kind,
+            FailureKind::ModelUnavailable | FailureKind::BadRequest
+        ) {
+            return None;
+        }
+        let logins = lock(&self.logins);
+        let standing = logins.get(&login.name)?.get(family)?;
+        let other = if standing.current != model {
+            Some(&standing.current)
+        } else if kind == FailureKind::ModelUnavailable || standing.served < PROBATION {
+            standing.previous.as_ref()
+        } else {
+            None
         };
-        standing.previous.clone().filter(|_| rescues)
+        other.filter(|id| usable(config, login, id)).cloned()
     }
 
     /// `model` served a turn.
@@ -259,13 +290,15 @@ impl Families {
             return;
         };
         standing.strikes = 0;
-        standing.dead = false;
+        let revived = std::mem::take(&mut standing.dead);
         if standing.served < PROBATION {
             standing.served += 1;
             // The first tells a restart that the version works, the last that it is settled.
-            if matches!(standing.served, 1 | PROBATION) {
+            if revived || matches!(standing.served, 1 | PROBATION) {
                 self.save(&logins);
             }
+        } else if revived {
+            self.save(&logins);
         }
     }
 
@@ -276,6 +309,7 @@ impl Families {
             if !standing.dead {
                 standing.dead = true;
                 standing.next = 0;
+                self.save(&logins);
             }
         }
     }
@@ -307,13 +341,13 @@ impl Families {
         self.save(&logins);
     }
 
-    /// Takes the logins and families that ran a turn since their last refresh and are due at
-    /// `now`.
+    /// Takes the logins and families that are due at `now`: those that ran a turn since their
+    /// last refresh, and those whose version is dead, which `qbd` gives no turn.
     fn due(&self, now: u64) -> Vec<(String, String)> {
         let mut due = Vec::new();
         for (login, families) in lock(&self.logins).iter_mut() {
             for (family, standing) in families {
-                if standing.wanted && standing.next <= now {
+                if (standing.wanted || standing.dead) && standing.next <= now {
                     standing.wanted = false;
                     due.push((login.clone(), family.clone()));
                 }
@@ -323,13 +357,13 @@ impl Families {
     }
 
     /// Sets when `family` on `login` is refreshed next; true for the first of a row of refreshes
-    /// that told nothing.
+    /// that told nothing. A dead version is looked at again soon, whatever the refresh told.
     fn schedule(&self, login: &str, family: &str, told: bool, now: u64) -> bool {
         let mut logins = lock(&self.logins);
         let Some(standing) = logins.get_mut(login).and_then(|f| f.get_mut(family)) else {
             return false;
         };
-        let wait = if told {
+        let wait = if told && !standing.dead {
             standing.failures = 0;
             self.refresh_s
         } else {
@@ -364,7 +398,11 @@ impl Families {
             } else {
                 v > running
             };
-            let rejected = standing.rejected.get(id).is_some_and(|until| *until > now);
+            // The version, not the id: a dated id names the same model as the one without.
+            let rejected = standing
+                .rejected
+                .iter()
+                .any(|(id, until)| *until > now && version(family, id).is_some_and(|r| r.0 == v));
             if !newer || rejected || !usable(id) {
                 continue;
             }
@@ -378,18 +416,20 @@ impl Families {
     }
 
     /// Runs `model`, whose trial on `login` succeeded, for `family`, unless `from` no longer
-    /// runs.
-    fn take(&self, (login, family): (&str, &str), from: &str, model: &str) {
+    /// runs. True when it replaces a dead version.
+    fn take(&self, (login, family): (&str, &str), from: &str, model: &str) -> bool {
         let mut logins = lock(&self.logins);
         let Some(standing) = running(&mut logins, login, family, from) else {
-            return;
+            return false;
         };
+        let revived = standing.dead;
         standing.switch(model.to_owned());
         standing.rejected.remove(model);
         log::info(&format!(
             "gateway: family {family} on {login}: {model} replaces {from}"
         ));
         self.save(&logins);
+        revived
     }
 
     /// Does not try `model` again for a while: its trial on `login` failed with `message`.
@@ -600,7 +640,9 @@ impl Gateway {
                 };
                 match self.try_model(&config, entry, &credential, upstream.as_ref(), &id) {
                     Ok(()) => {
-                        self.families.take(at, &from, &id);
+                        if self.families.take(at, &from, &id) {
+                            self.report_model_works(&login, &family);
+                        }
                         break;
                     }
                     Err(f) if refuses_model(f.kind) => {
@@ -752,7 +794,8 @@ mod tests {
         f.reject(at, "claude-opus-5-10", "no", 0);
         assert_eq!(
             f.candidates(at, &offered, 1, |_| true),
-            ["claude-opus-5-10-20270301", "claude-opus-5-9"]
+            ["claude-opus-5-9"],
+            "a dated id of a rejected version is that version"
         );
         let later = REJECTED_S;
         assert_eq!(
@@ -794,17 +837,87 @@ mod tests {
         assert_eq!(found, Vec::<String>::new());
     }
 
+    /// A config whose login `l` has a `spend_cap` when `capped`, with prices for `priced`.
+    fn config(capped: bool, priced: &[&str]) -> GatewayConfig {
+        let cap = if capped { "spend_cap = 5\n" } else { "" };
+        let prices: String = priced
+            .iter()
+            .map(|id| {
+                format!(
+                    "[prices.\"{id}\"]\ninput = 1\noutput = 1\ncache_read = 1\ncache_write = 1\n"
+                )
+            })
+            .collect();
+        let text = format!(
+            "socket = \"/run/gw/gateway.sock\"\nspend_file = \"/var/lib/gw/spend.json\"\n\
+             [[logins]]\nname = \"l\"\nkind = \"api_key\"\napi = \"anthropic\"\n\
+             credentials = \"/var/lib/gw/l.json\"\n{cap}\
+             [[routes]]\nalias = \"chat\"\nrole = \"gateway\"\ndifficulty = 1\n{prices}"
+        );
+        super::super::config::parse(Path::new("gw.toml"), &text).unwrap()
+    }
+
     #[test]
     fn a_bad_request_is_rescued_during_the_probation_only() {
         let f = standings("claude-opus-5-6");
+        let c = config(false, &[]);
+        let l = c.login("l").unwrap();
         let kinds = [FailureKind::BadRequest, FailureKind::ModelUnavailable];
         let rescues =
-            |f: &Families| kinds.map(|k| f.rescue("l", "opus", "claude-opus-5-6", k).is_some());
+            |f: &Families| kinds.map(|k| f.rescue(&c, l, "opus", "claude-opus-5-6", k).is_some());
         assert_eq!(rescues(&f), [true, true]);
         for _ in 0..PROBATION {
             f.served("l", "opus", "claude-opus-5-6");
         }
         assert_eq!(rescues(&f), [false, true]);
+    }
+
+    #[test]
+    fn a_turn_on_a_version_another_turn_rolled_back_runs_on_the_running_one() {
+        let f = standings("claude-opus-5-6");
+        let c = config(false, &[]);
+        let l = c.login("l").unwrap();
+        f.take(("l", "opus"), "claude-opus-5-6", "claude-opus-5-7");
+        f.rescued("l", "opus", "claude-opus-5-7", "no", 0);
+        let rescue = |kind| f.rescue(&c, l, "opus", "claude-opus-5-7", kind);
+        for kind in [FailureKind::BadRequest, FailureKind::ModelUnavailable] {
+            assert_eq!(rescue(kind).as_deref(), Some("claude-opus-5-6"));
+        }
+        assert_eq!(rescue(FailureKind::Unavailable), None);
+    }
+
+    #[test]
+    fn a_capped_login_leaves_a_version_without_a_price() {
+        let c = config(true, &["claude-opus-5-5"]);
+        let l = c.login("l").unwrap();
+        let f = standings("claude-opus-5-6");
+        f.take(("l", "opus"), "claude-opus-5-6", "claude-opus-5-7");
+        let gone = f.rescue(
+            &c,
+            l,
+            "opus",
+            "claude-opus-5-7",
+            FailureKind::ModelUnavailable,
+        );
+        assert_eq!(gone, None, "the version before has no price either");
+        assert_eq!(f.resolve(&c, l, "opus"), "claude-opus-5-5");
+        assert_eq!(f.current("l", "opus").unwrap(), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn a_dead_version_is_due_without_a_turn_and_soon_again() {
+        let f = standings("claude-opus-5-6");
+        let at = ("l", "opus");
+        let none: Vec<(String, String)> = Vec::new();
+        assert_eq!(f.due(0), none);
+        f.dead("l", "opus", "claude-opus-5-6");
+        assert_eq!(f.due(0), [("l".to_owned(), "opus".to_owned())]);
+        f.schedule("l", "opus", true, 0);
+        assert_eq!(f.due(RETRY_S - 1), none);
+        assert_eq!(f.due(RETRY_S).len(), 1);
+        assert!(f.take(at, "claude-opus-5-6", "claude-opus-5-5"));
+        assert!(!f.take(at, "claude-opus-5-5", "claude-opus-5-7"));
+        assert_eq!(f.due(RETRY_S), none);
     }
 
     #[test]
