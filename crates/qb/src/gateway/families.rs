@@ -837,22 +837,16 @@ mod tests {
         assert_eq!(found, Vec::<String>::new());
     }
 
-    /// A config whose login `l` has a `spend_cap` when `capped`, with prices for `priced`.
-    fn config(capped: bool, priced: &[&str]) -> GatewayConfig {
+    /// A config whose login `l` has a `spend_cap` when `capped`, with a price for Opus 5.5 only.
+    fn config(capped: bool) -> GatewayConfig {
         let cap = if capped { "spend_cap = 5\n" } else { "" };
-        let prices: String = priced
-            .iter()
-            .map(|id| {
-                format!(
-                    "[prices.\"{id}\"]\ninput = 1\noutput = 1\ncache_read = 1\ncache_write = 1\n"
-                )
-            })
-            .collect();
         let text = format!(
             "socket = \"/run/gw/gateway.sock\"\nspend_file = \"/var/lib/gw/spend.json\"\n\
              [[logins]]\nname = \"l\"\nkind = \"api_key\"\napi = \"anthropic\"\n\
              credentials = \"/var/lib/gw/l.json\"\n{cap}\
-             [[routes]]\nalias = \"chat\"\nrole = \"gateway\"\ndifficulty = 1\n{prices}"
+             [[routes]]\nalias = \"chat\"\nrole = \"gateway\"\ndifficulty = 1\n\
+             [prices.\"claude-opus-5-5\"]\n\
+             input = 1\noutput = 1\ncache_read = 1\ncache_write = 1\n"
         );
         super::super::config::parse(Path::new("gw.toml"), &text).unwrap()
     }
@@ -860,7 +854,7 @@ mod tests {
     #[test]
     fn a_bad_request_is_rescued_during_the_probation_only() {
         let f = standings("claude-opus-5-6");
-        let c = config(false, &[]);
+        let c = config(false);
         let l = c.login("l").unwrap();
         let kinds = [FailureKind::BadRequest, FailureKind::ModelUnavailable];
         let rescues =
@@ -875,7 +869,7 @@ mod tests {
     #[test]
     fn a_turn_on_a_version_another_turn_rolled_back_runs_on_the_running_one() {
         let f = standings("claude-opus-5-6");
-        let c = config(false, &[]);
+        let c = config(false);
         let l = c.login("l").unwrap();
         f.take(("l", "opus"), "claude-opus-5-6", "claude-opus-5-7");
         f.rescued("l", "opus", "claude-opus-5-7", "no", 0);
@@ -888,7 +882,7 @@ mod tests {
 
     #[test]
     fn a_capped_login_leaves_a_version_without_a_price() {
-        let c = config(true, &["claude-opus-5-5"]);
+        let c = config(true);
         let l = c.login("l").unwrap();
         let f = standings("claude-opus-5-6");
         f.take(("l", "opus"), "claude-opus-5-6", "claude-opus-5-7");
