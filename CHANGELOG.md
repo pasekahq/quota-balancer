@@ -11,6 +11,8 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-24
+
 ### Added
 
 - A ladder candidate may name a model family instead of a model: `family = "opus"`, `"sonnet"` or
@@ -311,7 +313,8 @@ provenance attestations.
   attests their build provenance. `qb --version` prints the git revision it was built from,
   e.g. `qb 0.1.0 (0123456789ab)`.
 
-[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/pasekahq/quota-balancer/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/pasekahq/quota-balancer/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/pasekahq/quota-balancer/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/pasekahq/quota-balancer/compare/v0.4.0...v0.4.1
