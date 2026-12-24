@@ -209,7 +209,7 @@ vendor = "<gateway-vendor>"
 `max_turns` keeps its default 16, which the shipped unit's `TasksMax=32` and `MemoryMax=368M` fit:
 the gateway runs its main thread and up to `max_turns` + 2 connection threads, and resolves the
 vendor's host name on the turn's own thread. Raise `max_turns` only together with `TasksMax` and
-`MemoryMax`. A request beyond the cap gets a 429 with `retry-after: 1`, which Hermes retries.
+`MemoryMax`. A request beyond the cap waits up to 300 s, then gets a 503 with `retry-after: 1`.
 
 Every route pins `<gateway-vendor>`, the vendor of `[fronts.messages]`, so Hermes' history holds
 only Anthropic blocks and stays valid after a rollback to direct Anthropic.
@@ -297,8 +297,9 @@ hold:
   The vendor sends no quota windows to an `api_key` login, so its windows do not change; for it
   the gateway log line naming the login is the signal.
   (`curl --unix-socket /run/qb/qb.sock http://qb/v1/state` answers the same.)
-- No 401 on the loopback port: the gateway logs no refusal, so read Hermes' side, where none of
-  `401`, `authentication_error` or `invalid x-api-key` appears:
+- No 401 on the loopback port: the gateway's journal has no line
+  `gateway: loopback refused POST /v1/messages: token`, and on Hermes' side none of `401`,
+  `authentication_error` or `invalid x-api-key` appears:
 
   ```sh
   HERMES_HOME=<hermes-profile-dir> hermes logs errors --since 15m

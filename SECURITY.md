@@ -9,9 +9,10 @@
   reproduce.
 
 Threat model in short: the daemon holds no vendor secrets and has no network access. Only the
-agent and the optional gateway touch credential files, both under landlock and as the
-credential owner: the agent reads them, read-only and briefly; the gateway reads them per
-request and writes refreshed OAuth tokens back. See `docs/design.md` and
+agent, the optional gateway, `qb login` and `qb login import` touch credential files, all under
+landlock and as the credential owner: the agent reads them, read-only and briefly; the gateway
+reads them per request and writes refreshed OAuth tokens back and, on its own uid's request, a
+new key or sign-in; the two commands write one login's file. See `docs/design.md` and
 `docs/adr/0001-model-gateway.md`.
 
 ## Secret copies outside `zeroize`

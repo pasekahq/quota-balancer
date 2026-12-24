@@ -18,9 +18,10 @@ it runs as the owner of the logins, holds their OAuth tokens and API keys, refre
 picks and rotates logins through `qbd` and streams the answers back. It carries model traffic
 only for its own credential owner. The decision is [ADR 0001](docs/adr/0001-model-gateway.md);
 the gateway serves logins of the Anthropic Messages API, by OAuth token or API key, and of the
-OpenAI Responses API, by ChatGPT subscription login or API key.
+OpenAI Responses API, by ChatGPT subscription login or API key, and of OpenAI-compatible Chat
+Completions APIs, by API key.
 
-> **Status: alpha (0.2.x).** The daemon, CLI, agent probes and the model gateway (Anthropic
+> **Status: alpha (0.6.x).** The daemon, CLI, agent probes and the model gateway (Anthropic
 > Messages, OpenAI Responses, API keys, OpenRouter, fallback chains, Anthropic Message Batches) work and run in the author's
 > own setup; multi-host use is next. Expect breaking changes between minor versions. See
 > [CHANGELOG.md](CHANGELOG.md) and [docs/roadmap.md](docs/roadmap.md).
@@ -58,8 +59,8 @@ keeps a tiny model of every window, and turns them into a decision:
 - **Hardened by default**: the daemon runs with `DynamicUser`, `PrivateNetwork`, a syscall
   filter and a 16 MB memory cap; `systemd-analyze security` rates the template 0.2 ("SAFE").
 - **No telemetry.** `qb` makes no network connections except, optionally, the agent's
-  probe to the vendor endpoints you configure and the gateway's requests to the vendors of its
-  own credentials.
+  probe to the vendor endpoints you configure, the gateway's requests to the vendors of its
+  own credentials and `qb login`'s exchange of the sign-in code you paste.
 
 More in [docs/design.md](docs/design.md); the wire contract is in [docs/api.md](docs/api.md), the
 daemon's config file in [docs/config.md](docs/config.md).
@@ -144,7 +145,8 @@ qb --socket gw.sock batch results msgbatch_01 > results.jsonl   # also: status, 
 
 Templates live in [`deploy/systemd/`](deploy/systemd): `qbd.socket` + `qbd.service` (system
 units, socket activation) and `qb-agent.service` (a user unit for the credential owner). Copy
-the binary to `/usr/local/bin/qb`, write `/etc/qb/qbd.toml` (start from
+the binary to `/usr/local/bin/qb` (the user units run `~/.local/bin/qb`), write
+`/etc/qb/qbd.toml` (start from
 [`deploy/examples/qbd.toml`](deploy/examples/qbd.toml)), create a `qb-clients` group for the
 users allowed to talk to the daemon, then `systemctl enable --now qbd.socket`. The shipped unit's
 `PrivateUsers=yes` hides callers' uids from `qbd`, so declare its clients by `bearer_sha256` and

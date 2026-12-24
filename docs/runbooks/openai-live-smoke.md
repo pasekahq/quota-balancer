@@ -116,8 +116,8 @@ In a terminal of its own:
 qb --socket <smoke-dir>/qbd.sock daemon --config <smoke-dir>/qbd.toml
 ```
 
-Expected: no output and no exit. `qb --socket <smoke-dir>/qbd.sock state` lists the logins with
-status `unknown`.
+Expected: the line `info: qbd: listening on <smoke-dir>/qbd.sock` and no exit. `qb --socket
+<smoke-dir>/qbd.sock state` lists the logins with status `unknown`.
 
 ### Credential files
 
@@ -258,7 +258,7 @@ For each turn, all of these hold:
 
    ```json
    {"type":"usage","usage":{"input":12,"output":40,"cache_read":0,"cache_write":0}}
-   {"type":"stop","reason":"end"}
+   {"type":"stop","reason":"end","model":"<the model id the vendor reports>"}
    ```
 
    `input` and `output` are above 0; `stop.reason` is `end` (`max_tokens` passes too, as long
@@ -267,7 +267,7 @@ For each turn, all of these hold:
 2. `<smoke-dir>/gateway.log` has the turn's line and no `warn` line for it:
 
    ```
-   <6>gateway: turn <id> of uid:<uid>: end on <login>
+   info: gateway: turn <id> of uid:<uid>: end on <login>
    ```
 
 3. `qb --socket <smoke-dir>/qbd.sock state` lists no live lease.
@@ -295,7 +295,8 @@ For each turn, all of these hold:
    ```
 
    The difference is the turn's cost in USD; on a free model it is 0. The gateway reads the
-   stream's `usage.cost` but passes it nowhere, so this is the only cost the run sees.
+   stream's `usage.cost` but, without `[usage]` or a `spend_cap` in this config, records it
+   nowhere, so this is the only cost the run sees.
 
 ## Forced refresh of the ChatGPT login
 
@@ -385,7 +386,7 @@ Only on its own product owner command. A second OpenRouter key whose credit limi
 delete the file.
 
 Expected: an `error` event of class `quota_exhausted`, the log line
-`<6>gateway: turn smoke-openrouter-402 on <openrouter-login>: usage_limit: ...` and
+`warn: gateway: turn smoke-openrouter-402 on <openrouter-login>: usage_limit: ...` and
 `<openrouter-login>` `exhausted` in `state`.
 
 ## Assumptions the run confirms or refutes

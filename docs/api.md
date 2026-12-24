@@ -1,7 +1,7 @@
 # API `/v1`
 
 JSON over HTTP/1.1 on a unix socket (or a forwarded one). One request per connection;
-`Content-Length` is required for `POST`; bodies ≤ 64 KiB, headers ≤ 8 KiB. Times are Unix
+`Content-Length` is required for `POST` and `PUT`; bodies ≤ 64 KiB, headers ≤ 8 KiB. Times are Unix
 seconds, utilisation is `0.0..=1.0`, enums are `snake_case`. Requests reject unknown fields;
 responses may gain optional fields, which clients ignore. Types are defined in `crates/qb-proto`; example payloads are in `crates/qb-proto/tests/fixtures/`.
 
@@ -18,6 +18,7 @@ responses may gain optional fields, which clients ignore. Types are defined in `
 | `GET /v1/admin/roles` | — | 200 `AdminRoles` with an `ETag`, 403 not an admin client, 500 a config file cannot be read or does not validate |
 | `PUT /v1/admin/roles` | `AdminRolesPut`, `If-Match` | 200 `AdminRolesWritten`, 400 body or roles refused, 403 not an admin client, 404 no `roles_file`, 412 stale `If-Match`, 428 no `If-Match`, 500 a file cannot be read or written |
 | `POST /v1/admin/reload` | — | 200 `AdminReloadAnswer`, 400 reload refused, 403 not an admin client |
+| `POST /v1/admin/logins/reset` | `AdminLoginsReset` | 200 `AdminLoginsResetAnswer`, 400 a body that does not validate, 403 not an admin client, 404 unknown login |
 
 Errors: `{"error": <code>, "message": "..."}` with codes `bad_request` (400), `unauthorized`
 (401), `forbidden` (403), `not_found` (404), `method_not_allowed` (405), `length_required`
@@ -81,7 +82,8 @@ are all blocked answers `wait` or `dead`, never a `run` on another login.
 
 `reason`: for `run` `spend_before_reset` (requested step), `neighbour_step` (a neighbouring
 step, nothing being admissible on the requested one) or `pinned`; for `wait` `all_exhausted`
-(every candidate is blocked until a known time) or `leases_full` (a candidate is admissible but
+(no candidate is admissible and at least one is blocked until a known time) or
+`leases_full` (a candidate is admissible but
 256 leases are live); for `dead` `no_candidates` (unknown role, no step for the difficulty, no
 login for any candidate), `no_reset_known` (some candidate is blocked by a window without a
 known reset, none by a known time) or `all_dead` (every candidate's login is `auth_dead` or its
@@ -398,7 +400,7 @@ Types are in `crates/qb-proto/src/gateway.rs`, examples in
 
 | Endpoint | Request | Response |
 |---|---|---|
-| `POST /v1/model/turn` | `TurnRequest` | 200 chunked NDJSON of `StreamEvent`; a rejection is an `Error` with 400, 401, 411, 413, 429 or 503 |
+| `POST /v1/model/turn` | `TurnRequest` | 200 chunked NDJSON of `StreamEvent`; a rejection is an `Error` with 400, 401, 411, 413 or 503 |
 | `GET /v1/model/routes` | — | 200 `RoutesAnswer` |
 | `GET /v1/model/ladder?route=<alias>` or `?role=<role>` | — | 200 `LadderAnswer`, 400 a bad query or a pin or chain route, 401 no client token (loopback), 403 a route or role outside a named client's `routes` or the unnamed client token (loopback), 404 an unknown route or role, a role `qbd` does not run or a step it lacks, 503 `qbd` is unreachable |
 | `POST /v1/model/cancel` | `CancelRequest` | 200 `CancelAnswer`, 403 another caller's turn, 404 no such running turn |
@@ -421,6 +423,7 @@ Types are in `crates/qb-proto/src/gateway.rs`, examples in
 | `GET /v1/admin/roles` | — | 200 `AdminRoles` with an `ETag`, as `qbd` answers it; 403 a caller other than the gateway's own uid; `qbd`'s refusal; 503 `qbd` is unreachable |
 | `PUT /v1/admin/roles` | `AdminRolesPut` with `If-Match` | 200 `AdminRolesWritten`, as `qbd` answers it; 403 a caller other than the gateway's own uid; `qbd`'s refusal; 503 `qbd` is unreachable |
 | `POST /v1/admin/reload` | — | 200 `AdminReloadAnswer`, as `qbd` answers it; 403 a caller other than the gateway's own uid; `qbd`'s refusal; 503 `qbd` is unreachable |
+| `POST /v1/admin/logins/reset` | `AdminLoginsReset` | 200 `AdminLoginsResetAnswer`, as `qbd` answers it; 403 a caller other than the gateway's own uid; `qbd`'s refusal; 503 `qbd` is unreachable |
 | `GET /v1/health` | — | 200 `HealthResponse`, as `qbd` answers it |
 | `POST /v1/messages` | Anthropic Messages request | Messages SSE or one Messages body; errors in the Messages error format ([anthropic.md](anthropic.md#the-v1messages-front)) |
 | `POST /v1/chat/completions` | OpenAI Chat Completions request | Chat Completions SSE or one `chat.completion` body; errors in the OpenAI error format ([openai.md](openai.md#serving-the-fronts)) |
@@ -434,7 +437,8 @@ required, chunked request bodies refused. The body of `POST /v1/model/turn`, of
 without an answer. `/v1/model/*` requests reject unknown fields. Every non-200 answer of the
 gateway has the body `Error` below, whose `class` is authoritative and whose status is
 informative, except the answers of an HTTP front to a caller it serves, which use the error
-format of that front's API.
+format of that front's API, and every error of the loopback listener outside `/v1/model/ladder`,
+which uses the OpenAI format on the OpenAI endpoints and the Messages format on any other path.
 
 **Callers.** The peer's uid from `SO_PEERCRED` must be the gateway's own uid or the `uid` of a
 `[[clients]]` entry of the gateway config; any other peer gets 401 `auth` before its request
@@ -453,11 +457,15 @@ for a model resolving (through `fronts.models` or as an alias) to a route outsid
 ([`GET /v1/model/ladder`](#get-v1modelladder)); every other path of the listener is 404 in the
 Messages or OpenAI error format.
 
-**Connections.** The gateway serves at most `max_turns` + 2 connections at once; one more gets
-429 `overloaded` with `retry_after: 1` before its request is read. A loopback peer counts against
-that cap only once its head showed a client token (429 in its front's format when the cap is
-full then); before that it holds one of 4 slots of its own, also answered 429 when full, and must
-send its head within 2 s or is dropped without an answer. Peers without a token never hold the
+**Connections.** The gateway serves at most `max_turns` + 2 connections at once. One more
+waits up to 300 s for a slot in a queue of at most 512 connections, those of the gateway's own uid
+first; when the queue is full or the wait ends it gets 503 `overloaded` with `retry_after: 1`, the
+header `retry-after: 1` and a `message` that starts with `qb gateway busy, not the vendor`, before
+its request is read. A loopback peer counts against that cap only once its head showed a client
+token, and then waits up to 300 s for a slot too (503 in its front's format after that); before
+that it holds one of 4 slots of its own, waits in the same queue while they are taken (503 in the
+Messages format), and must send its head within 2 s of getting one or is dropped without an
+answer. Peers without a token never hold the
 slots of the unix socket's clients. Each refused loopback request logs one warning line with
 its reason (`token`, `path` or `busy`), method and path, or with the reason `route`, the client
 name and the route alias; never a header value.
@@ -523,9 +531,10 @@ the vendor it picks for an attempt, and passes tool-call ids through unchanged.
 
 Before the turn starts the request is checked; a failure is answered at once: 400
 `bad_request` (invalid JSON, unknown field, broken rule, unknown route alias, an image by
-`path`, a `request_id` already running), 413 over `max_request_bytes`, 429 `overloaded` with
-`retry_after: 1` when `max_turns` turns run already, 503 `no_login_for_tag` for a `tag` that is
-unknown or binds none of the route's logins.
+`path`, a `request_id` already running), 413 over `max_request_bytes`,
+503 `no_login_for_tag` for a `tag` that is unknown or binds none of the route's logins. While
+`max_turns` turns run, a valid turn waits up to 300 s for one to end, those of the gateway's own
+uid first, and then gets the 503 `overloaded` of a connection that waited too long (above).
 
 The framing refusals of every gateway endpoint are an `Error` of class `bad_request`, not
 retryable, with a `message` and without `retry_after`, `resets_at` or `tried`; on an HTTP
@@ -534,7 +543,7 @@ front they come in that front's error format instead:
 | Status | When | `message` |
 |---|---|---|
 | 400 | a head that does not parse, a `Transfer-Encoding` header, or a body shorter than its `Content-Length` | `malformed HTTP request` |
-| 411 | a `POST` or `PUT` without `Content-Length` | `Content-Length required` |
+| 411 | a `POST`, `PUT` or `PATCH` without `Content-Length` | `Content-Length required` |
 | 413 | a head over 8 KiB | `request head too large` |
 | 413 | a body over the endpoint's limit (`max_request_bytes` for a turn); before it answers, the gateway reads and drops up to 1 MiB of the unread body for at most 2 s, so a client still writing can read the answer | `request body over <limit> bytes` |
 
@@ -602,7 +611,7 @@ showed, and the outcome:
 
 | Attempt ended with | `qbd` outcome | before any event reached the client |
 |---|---|---|
-| a stream, finished or not | `ok` | — |
+| a stream that finished, or that failed after its first event where the outcome below is `error` | `ok` | — |
 | usage limit | `usage_limit` | next pick; the login is not tried again in this turn |
 | 429 without usage limit | `http_429` | as above |
 | 401 | `http_401` | an OAuth login first refreshes its token and retries once on the same lease; then as above, and the login is dead (below) |
@@ -726,7 +735,8 @@ status is `ok`, `unknown` or `auth_stale` but a window of it is at `used` ≥ 1.
 `spend` window, [config.md](config.md#spend-caps)). The route is `ready` when one login is
 `ok`, `unknown` or `auth_stale` and does not wait; else `exhausted` when one waits, with
 `resets_at` the earliest end of the waits; else `unavailable` (all `auth_dead`, none, or `qbd`
-unreachable). `vendor` and `model` are a pinned route's. A chain route applies the same rule to
+unreachable). `vendor` and `model` are a pinned route's, a model family
+as the version a turn would run now. A chain route applies the same rule to
 the logins of each step's vendor: it is `ready` with the `vendor` and `model` of its first
 step that is `ready`; else `exhausted` with the earliest `resets_at` over its `exhausted`
 steps when one is, else `unavailable`, without `vendor` and `model`. It takes no lease.
@@ -758,7 +768,8 @@ a role or a route's step `qbd` does not run is 404; the states come from `qbd`'s
 `steps` are sorted by `difficulty`, each with `routes`, the sorted ladder route aliases of the
 caller that name it, and its `candidates` in ladder order. A candidate's `api` is the API family
 (`anthropic`, `openai`, `chat_completions`) of the gateway's first login, in config order, that
-`qbd` puts on its vendor among the logins below, absent when there is none; `effort` is absent
+`qbd` puts on its vendor among the logins below, absent when there is none; a `model`
+that is a model family is the version that login would run now; `effort` is absent
 when the ladder has none. `state` and `resets_at` follow the rule of `GET /v1/model/routes` over
 the gateway's logins of the candidate's vendor within the `logins` of the queried route, or for
 `role=` within the union of the `logins` of the step's `routes`, a route without `logins` adding
@@ -852,8 +863,9 @@ Every reload, by `POST /v1/model/reload` or SIGHUP, and every `POST /v1/model/sp
 not parse, a config that does not validate, an unknown client. Every request to
 `/v1/model/logins/{name}/key`, `/v1/model/logins/{name}/oauth/start` and
 `/v1/model/logins/{name}/oauth/code` of a caller of the gateway is recorded, also one whose body
-was too large or did not arrive and one with another method. Every `PUT /v1/admin/roles` and
-`POST /v1/admin/reload` of a caller of the gateway is recorded, another uid's 403, `qbd`'s
+was too large or did not arrive and one with another method. Every `PUT /v1/admin/roles`,
+`POST /v1/admin/reload` and `POST /v1/admin/logins/reset` of a caller
+of the gateway is recorded, another uid's 403, `qbd`'s
 refusals and an unreachable `qbd` included; `GET /v1/admin/roles` is not. A peer that is not a caller of the gateway gets its 401
 before any handler and leaves no line. No field holds a token, key or credential content. A
 line that cannot be appended is logged at error priority with the path; the action's answer
@@ -1163,8 +1175,8 @@ leaves no line. A line is a `UsageLine`, an attempt's or a batch line:
 | `client` | the turn's or batch submit's caller: `uid:<n>` for the gateway's own uid, a `[[clients]]` name, `client-token` or a `[[fronts.clients]]` name |
 | `route` | the turn's or batch submit's route alias |
 | `step` | index of the chain step the attempt ran on; 0 on a route without a chain and on a batch line |
-| `login`, `model` | the login and model `qbd` picked for the attempt or the batch submit |
-| `outcome` | the outcome reported to `qbd` for the attempt (`ok`, `usage_limit`, `http_401`, `http_429`, `model_unavailable`, `error`); a failure after the stream started reports `ok`; `ok` on a batch line |
+| `login`, `model` | the login and model `qbd` picked for the attempt or the batch submit, a model family as the version that ran |
+| `outcome` | the outcome reported to `qbd` for the attempt (`ok`, `usage_limit`, `http_401`, `http_429`, `model_unavailable`, `error`); a failure after the stream started reports `ok` in place of `error`; `ok` on a batch line |
 | `stop` | the vendor's stop reason, when the attempt finished and was not cancelled, or of the batch request's message; absent when the message has none |
 | `error` | otherwise the failure class, `cancelled` for a cancelled attempt |
 | `input`, `output`, `cache_read`, `cache_write` | the attempt's last `usage`, or the batch request's message `usage`; 0 when the vendor reported none |
@@ -1245,7 +1257,8 @@ gateway's own uid or a `[[clients]]` uid; the loopback listener serves no batch 
 `route` names a pin or ladder route; a chain route is 400 `bad_request`. `idempotency_key` and
 each `custom_id` match `^[A-Za-z0-9_-]{1,64}$`, the `custom_id`s are unique, and there are 1 to
 100 000 requests. `params` is a JSON object of Messages parameters, sent to the vendor as given
-except that the gateway sets `model` to the picked model; a `model` or `stream` key is 400
+except that the gateway sets `model` to the picked model, a model family to the version the login
+runs; a `model` or `stream` key is 400
 `bad_request` naming the request's `custom_id`, and so is a `max_tokens` that is missing or not a
 positive integer. The body may be up to `max_request_bytes`. Every one of these checks runs before
 any pick.

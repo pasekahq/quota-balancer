@@ -384,9 +384,10 @@ Ids: a Chat Completions answer is `chatcmpl-<hex seconds>_<n>`, a Responses answ
 `resp_<hex seconds>_<n>`, unique within the gateway process; the turn's `request_id` is the
 same string. Other request headers (`OpenAI-Organization`, `OpenAI-Project`, the SDK's own) are
 ignored. A client closing its connection cancels the turn and shuts the upstream connection
-down. A loopback connection beyond the gateway's connection cap gets 429 with `retry-after: 1`
-in the Messages error format, as the main thread answers it before the request is read; OpenAI
-SDKs retry it like any 429.
+down. A loopback connection beyond the gateway's connection cap and a turn beyond `max_turns`
+wait up to 300 s, then get 503 `server_error` with code `gateway_busy` and `retry-after: 1`; a
+connection refused before its head was read gets that 503 in the Messages error format. OpenAI
+SDKs retry it like any 503.
 
 ## The `/v1/chat/completions` front
 
