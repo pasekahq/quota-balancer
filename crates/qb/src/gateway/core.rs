@@ -130,7 +130,7 @@ struct Pending {
     expires_at: u64,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -1767,11 +1767,11 @@ impl Gateway {
             }
             (Err(f), _) => f,
         };
-        let refuses = matches!(
+        let unserved = matches!(
             failure.kind,
             FailureKind::BadRequest | FailureKind::ModelUnavailable
         );
-        if !refuses || !open {
+        if !unserved || !open {
             return Ok(Err(failure));
         }
         // Both versions refuse the turn: the first one's answer stands.
