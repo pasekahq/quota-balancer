@@ -86,10 +86,14 @@ x86_64 and arm64 Linux, bare (`qb-x86_64-unknown-linux-musl`, `qb-aarch64-unknow
 and as tarballs with the license, a `SHA256SUMS` file and build provenance attestations:
 
 ```sh
-gh release download v0.2.0 -R pasekahq/quota-balancer
+gh release download --pattern '*' -R pasekahq/quota-balancer   # the latest release
 sha256sum -c SHA256SUMS
-gh attestation verify qb-x86_64-unknown-linux-musl -R pasekahq/quota-balancer
+gh attestation verify qb-x86_64-unknown-linux-musl -R pasekahq/quota-balancer --bundle qb-*.intoto.jsonl
+sudo install -m 0755 qb-x86_64-unknown-linux-musl /usr/local/bin/qb
 ```
+
+`gh attestation` needs `gh` 2.49 or newer; Ubuntu 24.04 packages 2.45. Without `gh`, download the
+files from the releases page.
 
 `qb --version` prints the version and the git revision of the build. Asset names, the checks of
 the release workflow and the maintainer steps are in [docs/release.md](docs/release.md).
@@ -108,6 +112,8 @@ cargo build --release --target x86_64-unknown-linux-musl
 ```
 
 ## Try it
+
+With `qb` on `PATH`, in a checkout of this repository (for its example configs):
 
 ```sh
 qb --socket /tmp/qb.sock daemon --config deploy/examples/minimal.toml &
@@ -150,7 +156,10 @@ the binary to `/usr/local/bin/qb` (the user units run `~/.local/bin/qb`), write
 [`deploy/examples/qbd.toml`](deploy/examples/qbd.toml)), create a `qb-clients` group for the
 users allowed to talk to the daemon, then `systemctl enable --now qbd.socket`. The shipped unit's
 `PrivateUsers=yes` hides callers' uids from `qbd`, so declare its clients by `bearer_sha256` and
-give each caller its token file ([docs/config.md](docs/config.md#clients)). The agent reads
+give each caller its token file ([docs/config.md](docs/config.md#clients)); until then `qb health`
+answers and every other command gets `unauthorized`.
+
+The agent sends the token in `~/.config/qb/qbd-bearer` to `qbd` and reads
 `~/.config/qb/agent.toml` of its user (start from
 [`deploy/examples/agent.toml`](deploy/examples/agent.toml)); probes stay off until
 `[probe] enabled = true` in the daemon's config.

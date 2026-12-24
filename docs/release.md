@@ -25,21 +25,21 @@ The URL of an asset is
 Each asset has a build provenance attestation signed through Sigstore (keyless), stored with
 GitHub and published with the release as `qb-<version>.intoto.jsonl`.
 `qb --version` prints the version and the git revision the binary was built from, e.g.
-`qb 0.2.0 (0123456789ab)`.
+`qb 0.6.0 (0123456789ab)`.
 
 ## Verify a release
 
 ```sh
-gh release download v0.2.0 -R pasekahq/quota-balancer
+gh release download --pattern '*' -R pasekahq/quota-balancer   # the latest; or name a tag
 sha256sum -c SHA256SUMS
-gh attestation verify qb-0.2.0-x86_64-unknown-linux-musl.tar.gz -R pasekahq/quota-balancer \
-  --bundle qb-0.2.0.intoto.jsonl
+gh attestation verify qb-x86_64-unknown-linux-musl -R pasekahq/quota-balancer \
+  --bundle qb-*.intoto.jsonl
 chmod +x qb-x86_64-unknown-linux-musl && ./qb-x86_64-unknown-linux-musl --version
 ```
 
-`gh attestation verify` checks any asset the same way (`qb-x86_64-unknown-linux-musl`,
+`gh attestation verify` (`gh` 2.49 or newer) checks any asset the same way (the archives,
 `SHA256SUMS`); without `--bundle` it fetches the attestation from GitHub instead of reading the
-release's bundle.
+release's bundle, which needs `gh auth login`.
 
 Without `gh`, download the assets with any HTTP client from the URLs above; `sha256sum -c
 --ignore-missing SHA256SUMS` checks only the assets you downloaded.
