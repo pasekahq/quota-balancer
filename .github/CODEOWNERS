@@ -1,3 +1,4 @@
-# Single maintainer today. When a second maintainer joins, create the team
-# @pasekahq/maintainers and replace @vladmesh with it.
-*       @vladmesh
+# Only sensitive paths ask @vladmesh for a review. Other pull requests are checked by paseka-bot,
+# which requests a review when a maintainer has to decide.
+/.github/       @vladmesh
+/ci/release*    @vladmesh
