@@ -844,11 +844,11 @@ fn created(
             gateway.report_attempt(lease, login, outcome, f.windows, fp);
             claim.forget(gateway.now());
             publish_spend(gateway, &gateway.config(), login);
+            // Without the vendor's message, which may quote a request of the batch.
             log::warn(&format!(
-                "gateway: batch `{key}` of {} on {login}: {}: {}",
+                "gateway: batch `{key}` of {} on {login}: {}: the vendor refused it",
                 record.client,
-                f.kind.as_str(),
-                f.message
+                f.kind.as_str()
             ));
             return Err((e.class.http_status(), e));
         }

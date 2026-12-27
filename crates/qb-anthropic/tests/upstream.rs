@@ -216,6 +216,119 @@ fn unparsable_tool_input_without_max_tokens_is_unavailable() {
     );
 }
 
+/// A stream that starts block 0 as `block`, sends `delta` and goes straight to a `message_delta`
+/// with `stop` and `message_stop`, the block never stopped.
+fn unclosed(block: &Value, delta: &Value, stop: &str) -> Vec<u8> {
+    let details = (stop == "refusal").then(|| json!({"type": "refusal", "category": "cyber"}));
+    let events = [
+        json!({"type": "message_start", "message": {
+            "id": "msg_test_1", "type": "message", "role": "assistant", "model": "model-a",
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 25, "output_tokens": 1}
+        }}),
+        json!({"type": "content_block_start", "index": 0, "content_block": block}),
+        json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+        json!({"type": "message_delta", "usage": {"output_tokens": 7}, "delta": {
+            "stop_reason": stop, "stop_sequence": null, "stop_details": details
+        }}),
+        json!({"type": "message_stop"}),
+    ];
+    let frame = |e: &Value| {
+        format!(
+            "event: {}\ndata: {e}\n\n",
+            e["type"].as_str().expect("type")
+        )
+    };
+    events.iter().map(frame).collect::<String>().into_bytes()
+}
+
+/// A block of each type an answer streams, with one delta that leaves it incomplete.
+fn incomplete_blocks() -> [(&'static str, Value, Value); 3] {
+    [
+        (
+            "text",
+            json!({"type": "text", "text": ""}),
+            json!({"type": "text_delta", "text": "Partial"}),
+        ),
+        (
+            "thinking",
+            json!({"type": "thinking", "thinking": "", "signature": ""}),
+            json!({"type": "thinking_delta", "thinking": "Partial"}),
+        ),
+        (
+            "tool_use",
+            json!({"type": "tool_use", "id": "toolu_test_1", "name": "read", "input": {}}),
+            json!({"type": "input_json_delta", "partial_json": "{\"path\": \"no"}),
+        ),
+    ]
+}
+
+#[test]
+fn a_refusal_inside_a_block_stops_with_refusal_and_drops_what_the_block_held() {
+    for (kind, block, delta) in incomplete_blocks() {
+        let stream = unclosed(&block, &delta, "refusal");
+        let got = run(&stream);
+        assert_eq!(got.end, Ok(StopReason::Refusal), "{kind}");
+        let content: Vec<_> = got
+            .events
+            .iter()
+            .filter(|e| !matches!(e, StreamEvent::Usage { .. }))
+            .collect();
+        if kind == "text" {
+            assert_eq!(content, [&text("Partial")]);
+        } else {
+            assert!(content.is_empty(), "{kind}: {content:?}");
+        }
+
+        let mut reader = Reader::new(VENDOR, RateLimits::default());
+        reader.feed(&stream, &mut Vec::new()).expect("a refusal");
+        assert_eq!(reader.vendor_stop(), Some("refusal"));
+        assert_eq!(reader.refusal_category(), Some("cyber"));
+        assert_eq!(reader.open_block(), Some((0, kind)));
+
+        // The connection may also end right after the refusal.
+        let cut = stream.len() - "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".len();
+        assert_eq!(run(&stream[..cut]).end, Ok(StopReason::Refusal), "{kind}");
+    }
+}
+
+#[test]
+fn message_stop_inside_a_block_without_a_refusal_is_malformed_and_names_the_block() {
+    for (kind, block, delta) in incomplete_blocks() {
+        for stop in ["end_turn", "tool_use", "max_tokens"] {
+            let mut reader = Reader::new(VENDOR, RateLimits::default());
+            let failure = reader
+                .feed(&unclosed(&block, &delta, stop), &mut Vec::new())
+                .expect_err("malformed");
+            assert_eq!(failure.kind, FailureKind::Unavailable, "{kind} {stop}");
+            assert!(failure.message.contains("message_stop inside a block"));
+            assert_eq!(reader.open_block(), Some((0, kind)));
+            assert_eq!(reader.vendor_stop(), Some(stop));
+            assert_eq!(
+                reader.events().to_string(),
+                "message_start,content_block_start,content_block_delta,message_delta,message_stop"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_open_block_of_an_unknown_type_is_named_too() {
+    let block = json!({"type": "new_block"});
+    let mut reader = Reader::new(VENDOR, RateLimits::default());
+    let stream = unclosed(&block, &json!({"type": "new_delta"}), "end_turn");
+    reader.feed(&stream, &mut Vec::new()).expect_err("open");
+    assert_eq!(reader.open_block(), Some((0, "new_block")));
+}
+
+#[test]
+fn a_tool_call_cut_by_a_refusal_is_dropped_and_the_turn_is_refused() {
+    let got = run(&cut_tool_use("refusal"));
+    assert_eq!(got.end, Ok(StopReason::Refusal));
+    let called = |e: &StreamEvent| matches!(e, StreamEvent::ToolCall { .. });
+    assert!(!got.events.iter().any(called), "{:?}", got.events);
+}
+
 #[test]
 fn error_mid_stream_keeps_delivered_events() {
     let got = run(&fixture("upstream_error_overloaded.sse"));

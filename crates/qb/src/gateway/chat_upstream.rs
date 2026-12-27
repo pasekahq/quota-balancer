@@ -9,7 +9,7 @@ use qb_proto::TurnRequest;
 
 use super::openai_upstream::failure;
 use super::upstream::{
-    CancelToken, Credential, Failure, FailureKind, Finished, Picked, Sink, Upstream,
+    CancelToken, Cause, Credential, Failure, FailureKind, Finished, Picked, Sink, Trace, Upstream,
 };
 use super::vendor::{self, Request};
 use crate::server::unix_now;
@@ -42,6 +42,7 @@ impl Upstream for ChatCompletions {
         req: &TurnRequest,
         sink: &mut Sink<'_>,
         cancel: &CancelToken,
+        trace: &mut Trace,
     ) -> Result<Finished, Failure> {
         let Credential::ApiKey { .. } = credential else {
             let message = format!(
@@ -68,16 +69,16 @@ impl Upstream for ChatCompletions {
             secret_header: chat_upstream::secret_header(),
             body,
         };
-        let mut answer = vendor::send(&self.config, request, credential.secret(), cancel)?;
+        let mut answer = vendor::send(&self.config, request, credential.secret(), cancel, trace)?;
         if answer.status != 200 {
-            let body = answer.short_body(cancel)?;
+            let body = answer.error_body(cancel, trace)?;
             let headers = answer.headers();
             let classified =
                 limits::classify_chat_response(answer.status, &headers, &body, unix_now());
             return Err(failure(classified));
         }
         let mut reader = Reader::new();
-        let ended = answer.stream(cancel, sink, |chunk, events| {
+        let ended = answer.stream(cancel, sink, trace, |chunk, events| {
             let progress = if chunk.is_empty() {
                 reader.finish(events).map(Progress::Finished)
             } else {
@@ -88,6 +89,11 @@ impl Upstream for ChatCompletions {
                 Progress::Continue => Ok(None),
             }
         });
+        trace.events = reader.events().clone();
+        trace.stop_reason = reader.vendor_stop().map(Trace::name);
+        if reader.vendor_failed() {
+            trace.cause = Cause::VendorError;
+        }
         let cost = reader.cost();
         match ended {
             Ok(stop) => Ok(Finished {

@@ -22,7 +22,9 @@ use super::anthropic::{self, DEFAULT_BASE_URL};
 use super::config::{Api, Families as Settings, GatewayConfig, GatewayLogin};
 use super::core::{Gateway, lock, redact};
 use super::openai_upstream;
-use super::upstream::{CancelToken, Credential, Failure, FailureKind, Flow, Picked, Upstream};
+use super::upstream::{
+    CancelToken, Credential, Failure, FailureKind, Flow, Picked, Trace, Upstream,
+};
 use super::vendor::{self, Request};
 use crate::log;
 use crate::rewrite::write_atomic;
@@ -358,9 +360,17 @@ impl Families {
         }
     }
 
-    /// The version before `model` served a turn that `model` refused with `message`: rolls back
-    /// to it once that is more than a request `model` alone does not take.
-    pub(super) fn rescued(&self, login: &str, family: &str, model: &str, message: &str, now: u64) {
+    /// The version before `model` served a turn that `model` refused as `why`: rolls back to it
+    /// once that is more than a request `model` alone does not take. The log gets the kind only:
+    /// the vendor's message may quote the client's request.
+    pub(super) fn rescued(
+        &self,
+        login: &str,
+        family: &str,
+        model: &str,
+        why: FailureKind,
+        now: u64,
+    ) {
         let mut logins = lock(&self.logins);
         let Some(standing) = running(&mut logins, login, family, model) else {
             return;
@@ -376,7 +386,8 @@ impl Families {
             .rejected
             .insert(model.to_owned(), now.saturating_add(ROLLED_BACK_S));
         log::warn(&format!(
-            "gateway: family {family} on {login}: rolled back from {model} to {previous}: {message}"
+            "gateway: family {family} on {login}: rolled back from {model} to {previous}: {}",
+            why.as_str()
         ));
         standing.current = previous;
         standing.served = PROBATION;
@@ -796,7 +807,8 @@ impl Gateway {
             }
             Flow::Continue
         };
-        let ended = upstream.turn(&at, credential, &trial(), &mut sink, &CancelToken::new());
+        let (cancel, mut trace) = (CancelToken::new(), Trace::default());
+        let ended = upstream.turn(&at, credential, &trial(), &mut sink, &cancel, &mut trace);
         let cost = match &ended {
             Ok(done) => done.cost,
             Err(f) => f.cost,
@@ -940,7 +952,8 @@ mod tests {
         let f = standings("claude-opus-5-6");
         let at = ("l", "opus");
         f.take(at, "claude-opus-5-6", "claude-opus-5-7");
-        let strike = |f: &Families| f.rescued("l", "opus", "claude-opus-5-7", "no", 0);
+        let strike =
+            |f: &Families| f.rescued("l", "opus", "claude-opus-5-7", FailureKind::BadRequest, 0);
         f.served("l", "opus", "claude-opus-5-7");
         strike(&f);
         strike(&f);
@@ -990,7 +1003,7 @@ mod tests {
         let c = config(false);
         let l = c.login("l").unwrap();
         f.take(("l", "opus"), "claude-opus-5-6", "claude-opus-5-7");
-        f.rescued("l", "opus", "claude-opus-5-7", "no", 0);
+        f.rescued("l", "opus", "claude-opus-5-7", FailureKind::BadRequest, 0);
         let rescue = |kind| f.rescue(&c, l, "opus", "claude-opus-5-7", kind);
         for kind in [FailureKind::BadRequest, FailureKind::ModelUnavailable] {
             assert_eq!(rescue(kind).as_deref(), Some("claude-opus-5-6"));

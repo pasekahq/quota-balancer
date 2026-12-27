@@ -514,7 +514,7 @@ refuses turns the version before it serves is rolled back. Each of these logs on
 ```text
 gateway: family opus on login-1: claude-opus-5-7 replaces claude-opus-5-6
 gateway: family opus on login-1: claude-opus-5-7 failed its trial, claude-opus-5-6 stays: vendor answered HTTP 400: ...
-gateway: family opus on login-1: rolled back from claude-opus-5-7 to claude-opus-5-6: vendor answered HTTP 404: ...
+gateway: family opus on login-1: rolled back from claude-opus-5-7 to claude-opus-5-6: model_unavailable
 ```
 
 On a login with a `spend_cap` a version without a `[prices]` entry is not taken. To stay on one
@@ -990,6 +990,36 @@ the changed ones after each reload, so a mark of another file clears.
 
 The fingerprints need a `qbd` at least as new as the gateway: an older one refuses a report
 that carries one. Upgrade `qbd` first.
+
+### Why an answer ended early
+
+Each answer of a vendor that fails, is refused or is cancelled leaves one line on stderr (one per
+attempt, so a turn that moves on to another login may leave several). It is one line in the log,
+wrapped here:
+
+```text
+gateway: turn turn-1 on login-1: refusal: the vendor refused to answer; cause=vendor_refusal
+  model=claude-opus-5-6 http=200 vendor_error=none stop_reason=refusal category=cyber
+  open_block=1:text events=60 last=message_start,content_block_start,content_block_delta*56,message_delta,message_stop
+  bytes=9120 vendor_request_id=req_1 elapsed_ms=8120 sent_to_client=yes
+```
+
+| Field | Meaning |
+|---|---|
+| `cause` | `vendor_refusal`: the vendor's safety layer stopped the answer; `vendor_error`: an error status or an error inside the stream; `malformed_stream`: the stream breaks its protocol or a size bound of the gateway; `stream_cut`: the vendor closed the stream before its end; `timeout`: a time bound of the gateway ran out; `network`: the connection could not be made or broke; `client`: the client cancelled or left; `gateway`: the gateway sent no request |
+| `http` | status of the vendor's answer |
+| `vendor_error` | type or code of the vendor's error |
+| `stop_reason`, `category` | the last stop reason and refusal category, as the vendor named them |
+| `open_block` | index and type of the content block that was never stopped |
+| `events`, `last` | how many events came, and the types of the last ones; `*56` is that many in a row |
+| `bytes` | bytes of the stream read |
+| `vendor_request_id` | the vendor's id of the request, for its support |
+| `elapsed_ms` | time since the attempt began |
+| `sent_to_client` | whether any event of the answer reached the client |
+
+A field without a value is `none`. The line never holds text of a prompt or an answer, tool
+arguments, or the vendor's error message, which may quote the request; the client gets that
+message. A name of the vendor that is not a plain identifier is `other`.
 
 ### Reload
 

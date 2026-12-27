@@ -16,7 +16,7 @@ use ureq::unversioned::transport::{
 };
 use zeroize::Zeroizing;
 
-use super::upstream::{CancelToken, Failure, FailureKind, Flow, Sink};
+use super::upstream::{CancelToken, Cause, Failure, FailureKind, Flow, Sink, Trace};
 
 /// Bound of the TCP connect of an attempt.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -128,6 +128,32 @@ fn broken(cancel: &CancelToken, what: &str, e: &dyn std::fmt::Display) -> Failur
     }
 }
 
+/// The cause of a transport failure: a time bound that ran out, or the connection.
+fn transport_cause(timed_out: bool) -> Cause {
+    if timed_out {
+        Cause::Timeout
+    } else {
+        Cause::Network
+    }
+}
+
+/// Whether a read of the body failed for a time bound; ureq hands its own error on inside.
+fn read_timed_out(e: &io::Error) -> bool {
+    let inner = e.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>());
+    e.kind() == io::ErrorKind::TimedOut || matches!(inner, Some(ureq::Error::Timeout(_)))
+}
+
+/// The headers in which vendors name their id of a request.
+const REQUEST_ID_HEADERS: [&str; 2] = ["request-id", "x-request-id"];
+
+/// Type, else code, of the error object in the error body `body`.
+fn error_type(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = v.get("error")?;
+    let name = |key: &str| error.get(key).and_then(serde_json::Value::as_str);
+    name("type").or_else(|| name("code")).map(Trace::name)
+}
+
 /// One upstream request: the URL, every header but the secret, and the body.
 pub(super) struct Request<'a> {
     pub(super) url: &'a str,
@@ -142,6 +168,8 @@ pub(super) struct Request<'a> {
 pub(super) struct Broke {
     pub(super) failure: Failure,
     pub(super) unsent: bool,
+    /// [`Cause::Timeout`] or [`Cause::Network`].
+    cause: Cause,
 }
 
 /// The vendor's answer once its head arrived.
@@ -173,14 +201,25 @@ fn armed(
 }
 
 /// Sends `req` as a `POST` with `secret` on a fresh agent of `config` that `cancel` shuts down.
-/// The secret header value and the body are dropped once the request is sent.
+/// The secret header value and the body are dropped once the request is sent. `trace` gets the
+/// answer's status and request id, or why there is none.
 pub(super) fn send(
     config: &ureq::config::Config,
     req: Request<'_>,
     secret: &str,
     cancel: &CancelToken,
+    trace: &mut Trace,
 ) -> Result<Answer, Failure> {
-    post(config, req, secret, cancel).map_err(|b| b.failure)
+    let answer = post(config, req, secret, cancel).map_err(|b| {
+        trace.cause = b.cause;
+        b.failure
+    })?;
+    trace.status = Some(answer.status);
+    trace.vendor_request_id = REQUEST_ID_HEADERS
+        .iter()
+        .find_map(|id| answer.headers.iter().find(|(n, _)| n == id))
+        .map(|(_, v)| Trace::name(v));
+    Ok(answer)
 }
 
 /// [`send`] that tells whether a request without an answer left the gateway.
@@ -229,6 +268,7 @@ fn answer(
     let response = sent.map_err(|e| Broke {
         failure: broken(cancel, "vendor request failed", &e),
         unsent: !connected.load(Ordering::Relaxed),
+        cause: transport_cause(matches!(e, ureq::Error::Timeout(_))),
     })?;
     let headers = response
         .headers()
@@ -269,6 +309,18 @@ impl Answer {
         Ok(body.unwrap_or_default())
     }
 
+    /// [`Self::short_body`] of an error answer, whose type `trace` gets.
+    pub(super) fn error_body(
+        &mut self,
+        cancel: &CancelToken,
+        trace: &mut Trace,
+    ) -> Result<Vec<u8>, Failure> {
+        trace.cause = Cause::VendorError;
+        let body = self.short_body(cancel)?;
+        trace.vendor_error = error_type(&body);
+        Ok(body)
+    }
+
     /// The body, read as it arrives.
     pub(super) fn into_reader(self) -> impl Read {
         self.response.into_body().into_reader()
@@ -276,7 +328,8 @@ impl Answer {
 
     /// Reads the body into `feed` until it reports the stream's stop reason, handing the events
     /// it makes to `sink` after each read, also when `feed` fails. `feed` gets an empty chunk at
-    /// the end of the body.
+    /// the end of the body. `trace` counts the bytes and gets the cause of a failure; one the
+    /// vendor reported in the stream is for the caller to tell.
     ///
     /// # Errors
     /// A broken read, a `feed` failure, or [`FailureKind::Cancelled`] once the sink says stop.
@@ -284,6 +337,7 @@ impl Answer {
         self,
         cancel: &CancelToken,
         sink: &mut Sink<'_>,
+        trace: &mut Trace,
         mut feed: impl FnMut(&[u8], &mut Vec<StreamEvent>) -> Result<Option<StopReason>, Failure>,
     ) -> Result<StopReason, Failure> {
         let mut stream = self.into_reader();
@@ -293,14 +347,25 @@ impl Answer {
             let n = match stream.read(&mut buf) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(broken(cancel, "vendor stream broke", &e)),
+                Err(e) => {
+                    trace.cause = transport_cause(read_timed_out(&e));
+                    return Err(broken(cancel, "vendor stream broke", &e));
+                }
             };
+            trace.bytes += n as u64;
             let progress = feed(&buf[..n], &mut events);
             for event in events.drain(..) {
                 if sink(event) == Flow::Stop {
                     return Err(cancelled());
                 }
             }
+            let progress = progress.inspect_err(|_| {
+                trace.cause = if n == 0 {
+                    Cause::StreamCut
+                } else {
+                    Cause::MalformedStream
+                };
+            });
             if let Some(stop) = progress? {
                 return Ok(stop);
             }

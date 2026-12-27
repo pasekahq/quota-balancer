@@ -1,13 +1,15 @@
 //! The Anthropic Messages adapter: [`qb_anthropic`] builds the body and headers and reads the
 //! stream, [`super::vendor`] carries the call.
 
+use std::time::Duration;
+
 use qb_anthropic::limits;
 use qb_anthropic::request::{self, AuthMode, Target};
 use qb_anthropic::stream::{Progress, Reader};
-use qb_proto::TurnRequest;
+use qb_proto::{StopReason, TurnRequest};
 
 use super::upstream::{
-    CancelToken, Credential, Failure, FailureKind, Finished, Picked, Sink, Upstream,
+    CancelToken, Cause, Credential, Failure, FailureKind, Finished, Picked, Sink, Trace, Upstream,
 };
 use super::vendor::{self, Request};
 
@@ -25,8 +27,13 @@ pub struct Anthropic {
 impl Anthropic {
     /// An adapter with [`vendor::attempt_config`].
     pub fn new() -> Self {
+        Self::within(vendor::ATTEMPT_TIMEOUT)
+    }
+
+    /// An adapter whose attempts may take `attempt` instead of [`vendor::ATTEMPT_TIMEOUT`].
+    pub fn within(attempt: Duration) -> Self {
         Self {
-            config: vendor::attempt_config(),
+            config: vendor::attempt_within(attempt),
         }
     }
 }
@@ -78,6 +85,7 @@ impl Upstream for Anthropic {
         req: &TurnRequest,
         sink: &mut Sink<'_>,
         cancel: &CancelToken,
+        trace: &mut Trace,
     ) -> Result<Finished, Failure> {
         let auth = match credential {
             Credential::OauthAnthropic { .. } => AuthMode::Oauth,
@@ -108,9 +116,9 @@ impl Upstream for Anthropic {
             secret_header: auth.secret_header(),
             body,
         };
-        let mut answer = vendor::send(&self.config, request, credential.secret(), cancel)?;
+        let mut answer = vendor::send(&self.config, request, credential.secret(), cancel, trace)?;
         if answer.status != 200 {
-            let body = answer.short_body(cancel)?;
+            let body = answer.error_body(cancel, trace)?;
             let headers = answer.headers();
             return Err(failure(limits::classify_response(
                 answer.status,
@@ -124,7 +132,7 @@ impl Upstream for Anthropic {
             .collect();
         let mut reader = Reader::new(at.vendor, limits::rate_limits(&answer.headers()))
             .with_tool_names(wire_to_client);
-        let stop = answer.stream(cancel, sink, |chunk, events| {
+        let ended = answer.stream(cancel, sink, trace, |chunk, events| {
             let progress = if chunk.is_empty() {
                 reader.finish().map(Progress::Finished)
             } else {
@@ -134,7 +142,23 @@ impl Upstream for Anthropic {
                 Progress::Finished(stop) => Ok(Some(stop)),
                 Progress::Continue => Ok(None),
             }
-        })?;
+        });
+        trace.events = reader.events().clone();
+        trace.stop_reason = reader.vendor_stop().map(Trace::name);
+        trace.refusal_category = reader.refusal_category().map(Trace::name);
+        trace.open_block = reader
+            .open_block()
+            .map(|(at, kind)| (at, Trace::name(kind)));
+        if let Some(error) = reader.vendor_error() {
+            trace.cause = Cause::VendorError;
+            trace.vendor_error = Some(Trace::name(error));
+        }
+        let stop = match ended {
+            // The vendor had already refused: what broke after that changes nothing, and another
+            // try would only ask it again.
+            Err(f) if f.kind != FailureKind::Cancelled && reader.refused() => StopReason::Refusal,
+            ended => ended?,
+        };
         Ok(Finished {
             stop,
             windows: reader.windows().to_vec(),
