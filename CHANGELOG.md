@@ -11,6 +11,27 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-28
+
+### Added
+
+- `qb gateway` logs one line for each vendor answer that fails, is refused or is cancelled, with
+  its cause (`vendor_refusal`, `vendor_error`, `malformed_stream`, `stream_cut`, `timeout`,
+  `network`, `client` or `gateway`), the vendor's stop reason and refusal category, the block left
+  open, the types of the last events, event and byte counts, the time and the vendor's request id
+  ([docs/config.md](docs/config.md#why-an-answer-ended-early)).
+
+### Changed
+
+- The gateway's log no longer quotes a vendor's error message for a turn, a batch or a model
+  family that is rolled back, since the message may quote the request. The client still gets it.
+
+### Fixed
+
+- A refusal of the Anthropic API in the middle of a content block, which the vendor leaves open,
+  ends the turn with the stop reason `refusal` instead of the error `malformed vendor stream:
+  message_stop inside a block`, and is not tried again.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added
@@ -329,7 +350,8 @@ provenance attestations.
   attests their build provenance. `qb --version` prints the git revision it was built from,
   e.g. `qb 0.1.0 (0123456789ab)`.
 
-[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/pasekahq/quota-balancer/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/pasekahq/quota-balancer/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/pasekahq/quota-balancer/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/pasekahq/quota-balancer/compare/v0.5.0...v0.5.1
