@@ -416,7 +416,7 @@ that are not `data:` URLs, audio and file parts, the legacy `function` role, and
 `TurnRequest::validate`.
 
 `chat::SseEncoder` writes `data:` events of `chat.completion.chunk` objects with one `id`
-(`chatcmpl-<id>`), `created` and `model` (as the client named it): a first chunk with role
+(`chatcmpl-<id>`), `created` and `model` (the id that runs, from `route`, not the client's name): a first chunk with role
 `assistant` (deferred to the first text or tool call), one chunk per `text_delta`, one chunk per
 tool call with its `index` from 0, its id, name and whole arguments, a last chunk with
 `finish_reason` (`end` → `stop`, `tool_use` → `tool_calls`, `max_tokens` → `length`, `refusal` →

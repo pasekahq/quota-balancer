@@ -549,7 +549,8 @@ pub struct SseEncoder {
 
 impl SseEncoder {
     /// An encoder of response `id` (sent as `resp_<id>`, items as `msg_<id>_<n>`, `rs_…`,
-    /// `fc_…`) answering `model` (as the client named it) at `created`.
+    /// `fc_…`) answering `model`, as the client named it until `route` names the model that
+    /// runs, at `created`.
     pub fn new(id: &str, model: &str, created: u64, native_vendor: &str) -> Self {
         Self {
             id: id.to_owned(),
@@ -606,7 +607,7 @@ impl SseEncoder {
             return out;
         }
         match ev {
-            StreamEvent::Route { .. } => {}
+            StreamEvent::Route { route } => self.model.clone_from(&route.model),
             StreamEvent::Usage { usage } => {
                 self.usage = *usage;
                 self.start(&mut out);

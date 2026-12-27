@@ -44,7 +44,7 @@ pub struct FrontRequest {
     pub turn: TurnRequest,
     /// The client asked for SSE.
     pub stream: bool,
-    /// The `model` the client sent, echoed in the answer.
+    /// The `model` the client sent; the answer names the one `route` ran instead.
     pub model: String,
 }
 
@@ -532,7 +532,8 @@ pub struct SseEncoder {
 }
 
 impl SseEncoder {
-    /// An encoder of message `id` answering `model` (as the client named it).
+    /// An encoder of message `id` answering `model`, as the client named it, until `route` names
+    /// the model that runs.
     pub fn new(id: &str, model: &str, native_vendor: &str) -> Self {
         Self {
             id: id.to_owned(),
@@ -572,7 +573,7 @@ impl SseEncoder {
             return out;
         }
         match event {
-            StreamEvent::Route { .. } => {}
+            StreamEvent::Route { route } => self.model.clone_from(&route.model),
             StreamEvent::Usage { usage } => {
                 self.usage = *usage;
                 self.start(&mut out);
@@ -720,7 +721,8 @@ pub struct Assembler {
 }
 
 impl Assembler {
-    /// An assembler of message `id` answering `model` (as the client named it).
+    /// An assembler of message `id` answering `model`, as the client named it, until `route`
+    /// names the model that runs.
     pub fn new(id: &str, model: &str, native_vendor: &str) -> Self {
         Self {
             message: empty_message(id, model, Usage::default()),
@@ -746,7 +748,7 @@ impl Assembler {
         }
         let content = &mut self.message.content;
         match event {
-            StreamEvent::Route { .. } => {}
+            StreamEvent::Route { route } => self.message.model.clone_from(&route.model),
             StreamEvent::Usage { usage } => self.usage = *usage,
             StreamEvent::TextDelta { text } => match content.last_mut() {
                 Some(ContentBlock::Text { text: t, .. }) => t.to_mut().push_str(text),

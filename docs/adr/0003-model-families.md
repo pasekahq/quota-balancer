@@ -62,6 +62,20 @@ is not there for their login or refuses their requests.
 - A message batch runs the resolved id but has no second try on the version before.
 - A new version may cost more or behave differently. An owner who does not want that pins an id.
 
+## Amendment 2026-12-27: OpenAI families, and answers that name the version
+
+1. The families `astra`, `sol`, `terra` and `luna` (`gpt-<major>[.<minor>]-<family>`, with or
+   without a date) follow the same rules on logins of the `openai` API family. An API key's list is
+   `GET /models` below its base URL. A ChatGPT login's is the one the vendor's CLI reads,
+   `/models?client_version=…`: it holds what the account's plan offers. It leaves out models that
+   need a newer CLI than the version named, so the gateway names one above every real version, and
+   the trial request tells whether it can speak to the model. Entries the list hides are not taken.
+2. A login starts on the versions of point 6, not on the newest one of its list: a version runs
+   only after its trial.
+3. The HTTP fronts answer with the `model` that ran, the `model` of the `route` event, and no longer
+   echo the client's name. A client name is a route's name, so the echo told a client that pinned
+   `claude-opus-5-5` in its config that this version answered while the route ran another.
+
 ## Alternatives
 
 - **Resolve in `qbd` from a list an agent reports.** It adds a wire message and leaves the trial

@@ -235,7 +235,7 @@ fn non_streaming_body() {
             "id": "chatcmpl-test1",
             "object": "chat.completion",
             "created": NOW,
-            "model": "gpt-chat",
+            "model": "model-a",
             "choices": [{
                 "index": 0,
                 "message": {

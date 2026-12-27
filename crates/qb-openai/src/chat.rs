@@ -317,8 +317,9 @@ pub struct SseEncoder {
 }
 
 impl SseEncoder {
-    /// An encoder of completion `id` (sent as `chatcmpl-<id>`) answering `model` (as the client
-    /// named it) at `created`, with a usage chunk when `include_usage`.
+    /// An encoder of completion `id` (sent as `chatcmpl-<id>`) answering `model`, as the client
+    /// named it until `route` names the model that runs, at `created`, with a usage chunk when
+    /// `include_usage`.
     pub fn new(id: &str, model: &str, created: u64, include_usage: bool) -> Self {
         Self {
             id: format!("chatcmpl-{id}"),
@@ -367,7 +368,8 @@ impl SseEncoder {
             return out;
         }
         match event {
-            StreamEvent::Route { .. } | StreamEvent::Thinking { .. } => {}
+            StreamEvent::Route { route } => self.model.clone_from(&route.model),
+            StreamEvent::Thinking { .. } => {}
             StreamEvent::Usage { usage } => self.usage = *usage,
             StreamEvent::TextDelta { text } => {
                 self.start(&mut out);
@@ -463,7 +465,8 @@ impl Assembler {
             return;
         }
         match event {
-            StreamEvent::Route { .. } | StreamEvent::Thinking { .. } => {}
+            StreamEvent::Route { route } => self.model.clone_from(&route.model),
+            StreamEvent::Thinking { .. } => {}
             StreamEvent::Usage { usage } => self.usage = *usage,
             StreamEvent::TextDelta { text } => self.text.push_str(text),
             StreamEvent::ToolCall { tool_call } => self.tool_calls.push(ChatToolCall {

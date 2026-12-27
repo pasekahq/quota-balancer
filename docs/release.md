@@ -25,7 +25,7 @@ The URL of an asset is
 Each asset has a build provenance attestation signed through Sigstore (keyless), stored with
 GitHub and published with the release as `qb-<version>.intoto.jsonl`.
 `qb --version` prints the version and the git revision the binary was built from, e.g.
-`qb 0.6.0 (0123456789ab)`.
+`qb 0.7.0 (0123456789ab)`.
 
 ## Verify a release
 

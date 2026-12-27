@@ -290,7 +290,7 @@ pub struct ChatResponse {
     pub object: String,
     /// Unix seconds.
     pub created: u64,
-    /// Model as the client named it.
+    /// The model that ran.
     pub model: String,
     /// Exactly one choice.
     pub choices: Vec<Choice>,
@@ -658,7 +658,7 @@ pub struct ResponseObject {
     pub created_at: u64,
     /// `in_progress`, `completed`, `incomplete` or `failed`.
     pub status: String,
-    /// Model as the client named it.
+    /// The model that ran.
     pub model: String,
     /// Output items in order.
     pub output: Vec<Item<'static>>,

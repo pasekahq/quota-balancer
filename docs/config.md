@@ -84,7 +84,7 @@ Each candidate:
 |---|---|---|
 | `vendor` | string | Declared vendor. |
 | `model` | string | Model name passed to the vendor CLI: a pin, which nothing moves. |
-| `family` | `"opus"`, `"sonnet"` or `"haiku"` | Instead of `model`: the newest version of this Anthropic model family. `qbd` hands it out as the model `opus`, `sonnet` or `haiku`, which the vendor's CLI takes as an alias and the gateway turns into the newest version the login serves ([`[families]`](#gateway-config)). `model = "opus"` means the same, and is what `PUT /v1/admin/roles` writes. |
+| `family` | `"opus"`, `"sonnet"`, `"haiku"`, `"astra"`, `"sol"`, `"terra"` or `"luna"` | Instead of `model`: the newest version of this Anthropic (the first three) or OpenAI model family. `qbd` hands it out as the model of that name, which the Claude CLI takes as an alias and the gateway turns into the newest version the login serves ([`[families]`](#gateway-config)). `model = "opus"` means the same, and is what `PUT /v1/admin/roles` writes. |
 | `version` | `"latest"` | Optional, with `family` only. |
 | `effort` | string | Optional reasoning effort. |
 | `tier` | integer 0..=255 | Lower tiers are preferred. |
@@ -503,7 +503,8 @@ file = "/var/lib/qb-gateway/families.json"
 | `file` | string | Required. Absolute path of the state file, created with mode 0600 in an existing directory and replaced by rename on each change. A file that cannot be read is logged and started anew; removing it makes the gateway forget rejected versions. |
 | `refresh_s` | integer 300..=604800 | Default 21600. Seconds between two reads of a login's models list. |
 
-When the model of a pick on a login of the `anthropic` API family is `opus`, `sonnet` or `haiku`,
+When the model of a pick on a login of the `anthropic` API family is `opus`, `sonnet` or `haiku`, or
+on one of the `openai` API family (an API key or a ChatGPT login) `astra`, `sol`, `terra` or `luna`,
 from a ladder candidate, a pin or a chain step, the turn runs the newest version of that family the
 login serves. After such a turn, once `refresh_s` passed, the gateway reads the vendor's models
 list with the login's credential, sends a newer version one small trial request and runs it from
@@ -577,7 +578,7 @@ without its sub-table answers 404.
 
 | Key | Type | Meaning |
 |---|---|---|
-| `models` | table of strings | Client `model` names, each mapped to a route alias, at most 256; for example `{ "claude-sonnet-4-5-20250929" = "chat", "gpt-5" = "chat" }`. A `model` equal to an alias needs no entry; a key may not be an alias, and a value must be one. Any other `model` is answered 400 `invalid_request_error`. |
+| `models` | table of strings | Client `model` names, which an answer replaces by the id that ran, each mapped to a route alias, at most 256; for example `{ "claude-sonnet-4-5-20250929" = "chat", "gpt-5" = "chat" }`. A `model` equal to an alias needs no entry; a key may not be an alias, and a value must be one. Any other `model` is answered 400 `invalid_request_error`. |
 | `listen` | string | A loopback TCP address, `127.0.0.1:<port>` or `[::1]:<port>`, that serves the HTTP fronts, and `GET /v1/model/ladder` to named clients, besides the unix socket, for clients that only speak HTTP over TCP; any other address, or port 0, is a config error. Needs `token_sha256`, at least one `[[fronts.clients]]` entry, or both. |
 | `token_sha256` | string | With `listen`, and only with it: SHA-256 of the unnamed client token as 64 hex characters; its turns run as the caller `client-token`. Plaintext tokens are rejected. |
 | `rotate_grace_s` | integer 0..=604800 | Seconds a named client's previous token stays accepted after a rotation of its `token_file`, default 3600; 0 refuses it at once. |
