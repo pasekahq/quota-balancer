@@ -11,6 +11,22 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+### Added
+
+- The model families `astra`, `sol`, `terra` and `luna` of the `openai` API family: a ladder
+  candidate with `family = "sol"`, `version = "latest"` runs the newest version an API key or a
+  ChatGPT login serves, by the rules of the Anthropic families. Versions the account does not have
+  are skipped, and a list that cannot be read leaves the version that runs
+  ([ADR 0003](docs/adr/0003-model-families.md)).
+
+### Changed
+
+- `/v1/messages`, `/v1/chat/completions` and `/v1/responses` answer with the `model` that ran, as
+  the `route` event names it, and no longer with the name the client sent. A client that maps a
+  model name to a route through `fronts.models` now sees which version answered.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added
@@ -313,7 +329,8 @@ provenance attestations.
   attests their build provenance. `qb --version` prints the git revision it was built from,
   e.g. `qb 0.1.0 (0123456789ab)`.
 
-[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/pasekahq/quota-balancer/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/pasekahq/quota-balancer/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/pasekahq/quota-balancer/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/pasekahq/quota-balancer/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/pasekahq/quota-balancer/compare/v0.4.1...v0.5.0
