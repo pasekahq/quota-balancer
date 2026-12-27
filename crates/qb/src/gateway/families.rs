@@ -1,27 +1,32 @@
 //! Model families: `opus`, `sonnet` or `haiku` as the model of a login of the `anthropic` API
-//! family runs the newest version that login serves (ADR 0003). Each login starts on a version
+//! family, or `astra`, `sol`, `terra` or `luna` on one of the `openai` API family, runs the newest
+//! version that login serves (ADR 0003). Each login starts on a version
 //! this build knows. The vendor's models list, read after a turn at most once per `refresh_s`,
 //! names newer ones; a version is taken after a trial request on the login succeeded, and a turn
 //! it refuses runs on the version before it.
 
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Read as _};
+use std::io::{BufReader, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use qb_anthropic::limits;
 use qb_anthropic::request::AuthMode;
+use qb_openai::limits as openai_limits;
+use qb_openai::request::{AuthMode as OpenaiAuth, identity};
 use qb_proto::{Block, Effort, Message, Role, StreamEvent, Tool, TurnRequest, Usage};
 use serde::{Deserialize, Serialize};
 
 use super::anthropic::{self, DEFAULT_BASE_URL};
 use super::config::{Api, Families as Settings, GatewayConfig, GatewayLogin};
 use super::core::{Gateway, lock, redact};
+use super::openai_upstream;
 use super::upstream::{CancelToken, Credential, Failure, FailureKind, Flow, Picked, Upstream};
 use super::vendor::{self, Request};
 use crate::log;
 use crate::rewrite::write_atomic;
+use crate::server::unix_now;
 
 /// Seconds between two reads of a login's models list without `families.refresh_s`.
 pub(super) const REFRESH_S: u64 = 6 * 3600;
@@ -47,40 +52,58 @@ const STRIKES: u32 = 3;
 /// Newer versions tried in one refresh.
 const TRIALS: usize = 3;
 
-/// Bound of a models list request, and of its body in bytes.
+/// Bound of a models list request, and of its body in bytes: the ChatGPT backend's entries carry
+/// each model's instructions. It is parsed as it arrives and only its ids are kept.
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
-const LIST_BYTES: u64 = 1 << 20;
+const LIST_BYTES: u64 = 8 << 20;
 
-/// Path of the models list below the base URL, with the largest page.
+/// Path of the models list below the base URL of the `anthropic` API family, with the largest
+/// page.
 const MODELS_PATH: &str = "/v1/models?limit=1000";
 
-/// The families and the versions this build knows, newest first: what a login runs until its
-/// models list was read, and when it cannot be read.
-const KNOWN: [(&str, &[&str]); 3] = [
-    ("opus", &["claude-opus-5-6", "claude-opus-5-5"]),
-    ("sonnet", &["claude-sonnet-5-6", "claude-sonnet-5-5"]),
+/// The families of each API family and the versions this build knows, newest first: what a login
+/// runs until its models list was read, and when it cannot be read.
+const KNOWN: [(Api, &str, &[&str]); 7] = [
+    (
+        Api::Anthropic,
+        "opus",
+        &["claude-opus-5-6", "claude-opus-5-5"],
+    ),
+    (
+        Api::Anthropic,
+        "sonnet",
+        &["claude-sonnet-5-6", "claude-sonnet-5-5"],
+    ),
     // Not claude-haiku-4-5 before it: the adapter's adaptive thinking is a 400 there.
-    ("haiku", &["claude-haiku-5-5"]),
+    (Api::Anthropic, "haiku", &["claude-haiku-5-5"]),
+    (Api::Openai, "astra", &["gpt-6-astra"]),
+    (Api::Openai, "sol", &["gpt-6-sol", "gpt-5.6-sol"]),
+    (Api::Openai, "terra", &["gpt-6.1-terra", "gpt-5.6-terra"]),
+    (Api::Openai, "luna", &["gpt-6-luna", "gpt-5.6-luna"]),
 ];
 
 /// The family `model` names on `login`, if it names one.
 pub(super) fn of(login: &GatewayLogin, model: &str) -> Option<&'static str> {
-    if login.api != Api::Anthropic {
-        return None;
-    }
-    KNOWN.iter().find(|(f, _)| *f == model).map(|(f, _)| *f)
+    KNOWN
+        .iter()
+        .find(|(api, f, _)| *api == login.api && *f == model)
+        .map(|(_, f, _)| *f)
 }
 
 fn known(family: &str) -> &'static [&'static str] {
     KNOWN
         .iter()
-        .find(|(f, _)| *f == family)
-        .map_or(&[], |(_, ids)| ids)
+        .find(|(_, f, _)| *f == family)
+        .map_or(&[], |(_, _, ids)| ids)
 }
 
-/// The version of `family` that `id` names, `claude-<family>-<major>[-<minor>][-<yyyymmdd>]`,
-/// and its date, the largest number without one; `None` for any other id.
+/// The version of `family` that `id` names, `claude-<family>-<major>[-<minor>][-<yyyymmdd>]` or
+/// `gpt-<major>[.<minor>]-<family>[-<yyyy>-<mm>-<dd>]`, and its date, the largest number without
+/// one; `None` for any other id.
 fn version(family: &str, id: &str) -> Option<((u32, u32), u32)> {
+    if let Some(rest) = id.strip_prefix("gpt-") {
+        return gpt_version(family, rest);
+    }
     let rest = id.strip_prefix("claude-")?.strip_prefix(family)?;
     let mut numbers = Vec::new();
     for part in rest.strip_prefix('-')?.split('-') {
@@ -102,6 +125,27 @@ fn version(family: &str, id: &str) -> Option<((u32, u32), u32)> {
         [(1..=3, major), (1..=3, minor)] => Some(((major, minor), date)),
         _ => None,
     }
+}
+
+/// [`version`] of the id `gpt-<rest>`.
+fn gpt_version(family: &str, rest: &str) -> Option<((u32, u32), u32)> {
+    let number = |s: &str, len: std::ops::RangeInclusive<usize>| {
+        let digits = len.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| s.parse::<u32>().ok()).flatten()
+    };
+    let (numbers, rest) = rest.split_once('-')?;
+    let (major, minor) = numbers.split_once('.').unwrap_or((numbers, "0"));
+    let date = match rest.strip_prefix(family)? {
+        "" => u32::MAX,
+        dated => {
+            let parts: Vec<&str> = dated.strip_prefix('-')?.split('-').collect();
+            let [y, m, d] = parts[..] else {
+                return None;
+            };
+            number(y, 4..=4)? * 10_000 + number(m, 2..=2)? * 100 + number(d, 2..=2)?
+        }
+    };
+    Some(((number(major, 1..=3)?, number(minor, 1..=3)?), date))
 }
 
 /// What one login runs for one family.
@@ -521,25 +565,71 @@ fn usable(config: &GatewayConfig, login: &GatewayLogin, model: &str) -> bool {
     login.spend_cap.is_none() || config.price(model).is_some()
 }
 
+/// A models list: `data` of `id`s, or the ChatGPT backend's `models` of `slug`s.
 #[derive(Deserialize)]
 struct ModelsList {
-    data: Vec<Model>,
+    data: Option<Vec<Model>>,
+    models: Option<Vec<Model>>,
 }
 
 #[derive(Deserialize)]
 struct Model {
-    id: String,
+    id: Option<String>,
+    slug: Option<String>,
+    /// `hide` or `none` of a model the ChatGPT backend serves and does not offer.
+    visibility: Option<String>,
+}
+
+impl Model {
+    fn offered(self) -> Option<String> {
+        let hidden = matches!(self.visibility.as_deref(), Some("hide" | "none"));
+        self.id.or(self.slug).filter(|_| !hidden)
+    }
+}
+
+/// The URL of the models list of `login`, its headers without the secret, and the secret's.
+type ListRequest = (
+    String,
+    Vec<(&'static str, String)>,
+    (&'static str, &'static str),
+);
+
+fn list_request(login: &GatewayLogin, credential: &Credential) -> ListRequest {
+    let base = login.base_url.as_deref();
+    if login.api != Api::Openai {
+        let auth = match credential {
+            Credential::OauthAnthropic { .. } => AuthMode::Oauth,
+            _ => AuthMode::ApiKey,
+        };
+        let url = format!("{}{MODELS_PATH}", base.unwrap_or(DEFAULT_BASE_URL));
+        return (url, auth.headers(), auth.secret_header());
+    }
+    let (auth, base, query) = match credential {
+        Credential::ChatgptOauth { .. } => (
+            OpenaiAuth::ChatgptOauth,
+            base.unwrap_or(identity::CHATGPT_BASE_URL),
+            identity::MODELS_QUERY,
+        ),
+        _ => (
+            OpenaiAuth::ApiKey,
+            base.unwrap_or(identity::API_KEY_BASE_URL),
+            "",
+        ),
+    };
+    let mut headers = auth.headers(None);
+    if let (Some(name), Some(account)) = (auth.account_header(), credential.account_id()) {
+        headers.push((name, account.to_owned()));
+    }
+    (
+        format!("{base}/models{query}"),
+        headers,
+        auth.secret_header(),
+    )
 }
 
 /// The ids of the models list of `login`.
 fn list(login: &GatewayLogin, credential: &Credential) -> Result<Vec<String>, Failure> {
-    let auth = match credential {
-        Credential::OauthAnthropic { .. } => AuthMode::Oauth,
-        _ => AuthMode::ApiKey,
-    };
-    let base = login.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
-    let url = format!("{base}{MODELS_PATH}");
-    let headers = auth.headers();
+    let (url, headers, secret_header) = list_request(login, credential);
     let request = Request {
         url: &url,
         headers: headers
@@ -547,7 +637,7 @@ fn list(login: &GatewayLogin, credential: &Credential) -> Result<Vec<String>, Fa
             .filter(|(n, _)| !matches!(*n, "accept" | "content-type"))
             .map(|(n, v)| (*n, v.as_str()))
             .collect(),
-        secret_header: auth.secret_header(),
+        secret_header,
         body: Vec::new(),
     };
     let cancel = CancelToken::new();
@@ -556,16 +646,23 @@ fn list(login: &GatewayLogin, credential: &Credential) -> Result<Vec<String>, Fa
         vendor::get(&config, &request, credential.secret(), &cancel).map_err(|b| b.failure)?;
     if answer.status != 200 {
         let body = answer.short_body(&cancel)?;
-        let failure = limits::classify_response(answer.status, &answer.headers(), &body);
-        return Err(anthropic::failure(failure));
+        let (status, headers) = (answer.status, answer.headers());
+        return Err(if login.api == Api::Openai {
+            let failure = openai_limits::classify_response(status, &headers, &body, unix_now());
+            openai_upstream::failure(failure)
+        } else {
+            anthropic::failure(limits::classify_response(status, &headers, &body))
+        });
     }
-    let mut body = Vec::new();
-    let read = answer.into_reader().take(LIST_BYTES).read_to_end(&mut body);
-    let list = read
-        .map_err(|e| e.to_string())
-        .and_then(|_| serde_json::from_slice::<ModelsList>(&body).map_err(|e| e.to_string()))
-        .map_err(|e| Failure::new(FailureKind::Unavailable, format!("not a models list: {e}")))?;
-    Ok(list.data.into_iter().map(|m| m.id).collect())
+    let no_list = |e: &str| {
+        let message = format!("not a models list: {e}");
+        Failure::new(FailureKind::Unavailable, message)
+    };
+    let body = BufReader::new(answer.into_reader().take(LIST_BYTES));
+    let list: ModelsList = serde_json::from_reader(body).map_err(|e| no_list(&e.to_string()))?;
+    let models = list.data.or(list.models);
+    let models = models.ok_or_else(|| no_list("it has neither `data` nor `models`"))?;
+    Ok(models.into_iter().filter_map(Model::offered).collect())
 }
 
 /// A turn as agents send them, in small: a system prompt, a tool and an effort.
@@ -751,8 +848,29 @@ mod tests {
     }
 
     #[test]
+    fn a_gpt_id_is_a_version_of_its_family_only() {
+        let undated = u32::MAX;
+        for (id, want) in [
+            ("gpt-6-sol", Some(((6, 0), undated))),
+            ("gpt-6.2-sol", Some(((6, 2), undated))),
+            ("gpt-6.10-sol", Some(((6, 10), undated))),
+            ("gpt-6.2-sol-2026-12-20", Some(((6, 2), 20_261_220))),
+            ("gpt-6.2-sol-preview", None),
+            ("gpt-6.2-sol-2026-12", None),
+            ("gpt-6.2-solar", None),
+            ("gpt-6.2-terra", None),
+            ("gpt-6.2", None),
+            ("gpt-sol", None),
+            ("gpt-6.-sol", None),
+            ("sol", None),
+        ] {
+            assert_eq!(version("sol", id), want, "{id}");
+        }
+    }
+
+    #[test]
     fn every_known_id_is_a_version_newest_first() {
-        for (family, ids) in KNOWN {
+        for (_, family, ids) in KNOWN {
             let versions: Vec<_> = ids.iter().map(|id| version(family, id).unwrap()).collect();
             assert!(versions.is_sorted_by(|a, b| a > b), "{family}");
         }

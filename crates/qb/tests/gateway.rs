@@ -4678,7 +4678,7 @@ fn messages_streams_the_vendor_content_to_an_sdk_client() {
         ]
     );
     let start: Value = serde_json::from_str(&got[0].data).unwrap();
-    assert_eq!(start["message"]["model"], "model-2025-01-01");
+    assert_eq!(start["message"]["model"], "model-large");
     assert_eq!(
         content_of(&with_beta),
         content_of(&vendor_fixture("upstream_thinking.sse"))
@@ -4724,7 +4724,7 @@ fn messages_answers_stream_false_with_one_assembled_body() {
             "id": null,
             "type": "message",
             "role": "assistant",
-            "model": "model-2025-01-01",
+            "model": "model-large",
             "content": [
                 {"type": "thinking", "thinking": "The user wants a greeting.",
                  "signature": "c2lnbmF0dXJlLXRlc3QtMQ=="},
@@ -5171,7 +5171,7 @@ fn a_recorded_sdk_request_streams_over_the_loopback_listener() {
         ]
     );
     let start: Value = serde_json::from_str(&got[0].data).unwrap();
-    assert_eq!(start["message"]["model"], "model-2025-01-01");
+    assert_eq!(start["message"]["model"], "model-large");
     assert_eq!(
         content_of(&sse),
         content_of(&vendor_fixture("upstream_text.sse"))
@@ -5456,7 +5456,7 @@ fn chat_completions_carries_a_tool_round_trip_without_and_with_streaming() {
     assert!(answer["id"].as_str().unwrap().starts_with("chatcmpl-"));
     assert_eq!(
         (&answer["object"], &answer["model"]),
-        (&json!("chat.completion"), &json!("model-2025-01-01"))
+        (&json!("chat.completion"), &json!("model-large"))
     );
     let choice = &answer["choices"][0];
     assert_eq!(choice["finish_reason"], "tool_calls");
@@ -5504,7 +5504,7 @@ fn chat_completions_carries_a_tool_round_trip_without_and_with_streaming() {
     assert!(
         chunks
             .iter()
-            .all(|c| &c["id"] == id && c["model"] == "model-2025-01-01")
+            .all(|c| &c["id"] == id && c["model"] == "model-large")
     );
     let finish = &chunks[chunks.len() - 2];
     assert_eq!(finish["choices"][0]["finish_reason"], "stop");
@@ -5546,7 +5546,7 @@ fn responses_carries_a_function_call_round_trip_without_and_with_streaming() {
         (
             &json!("response"),
             &json!("completed"),
-            &json!("model-2025-01-01")
+            &json!("model-large")
         )
     );
     let output = answer["output"].as_array().unwrap().clone();
@@ -7254,11 +7254,7 @@ fn well_formed_chat_stream(sse: &[u8]) -> Vec<Value> {
     for c in &chunks {
         assert_eq!(
             (&c["id"], &c["object"], &c["model"]),
-            (
-                id,
-                &json!("chat.completion.chunk"),
-                &json!("model-2025-01-01")
-            ),
+            (id, &json!("chat.completion.chunk"), &json!("model-o")),
             "{c}"
         );
     }
@@ -7298,7 +7294,7 @@ fn blocks_of_answer(name: &str, answer: &[u8]) -> Vec<Block> {
             let answer: Value = serde_json::from_slice(answer).unwrap();
             assert_eq!(
                 (&answer["object"], &answer["model"]),
-                (&json!("chat.completion"), &json!("model-2025-01-01"))
+                (&json!("chat.completion"), &json!("model-o"))
             );
             let choice = &answer["choices"][0];
             assert_eq!(choice["finish_reason"], "tool_calls");
@@ -7314,11 +7310,7 @@ fn blocks_of_answer(name: &str, answer: &[u8]) -> Vec<Block> {
             let answer: Value = serde_json::from_slice(answer).unwrap();
             assert_eq!(
                 (&answer["object"], &answer["status"], &answer["model"]),
-                (
-                    &json!("response"),
-                    &json!("completed"),
-                    &json!("model-2025-01-01")
-                )
+                (&json!("response"), &json!("completed"), &json!("model-o"))
             );
             blocks_of_output(&answer["output"])
         }
@@ -14253,7 +14245,11 @@ fn families_rig(candidate: &str, kept: Option<&Value>) -> (Rig, Vendor) {
     );
     let qbd = start_qbd(&dir, &qbd);
     let keys = two_keys(&vendor);
-    let families = format!("\n[families]\nfile = \"{}\"\n", file.display());
+    let families = format!(
+        "\n[families]\nfile = \"{}\"\n\n[fronts]\nmodels = {{ \"client-name\" = \"chat\" }}\n\n\
+         [fronts.messages]\nvendor = \"vendor-a\"\n",
+        file.display()
+    );
     let refreshes = Arc::new(AtomicUsize::new(0));
     let gw = serve_gateway(
         &gateway_toml(&dir, &qbd, 4, [&keys[0], &keys[1]], &families),
@@ -14298,14 +14294,19 @@ fn vendor_text() -> Answer {
 
 /// The families file of `r` once login-1's opus entry satisfies `done`, within 10 s.
 fn until_family(r: &Rig, done: impl Fn(&Value) -> bool) -> Value {
+    until_standing(r, "opus", done)
+}
+
+/// [`until_family`] of `family`.
+fn until_standing(r: &Rig, family: &str, done: impl Fn(&Value) -> bool) -> Value {
     let until = Instant::now() + Duration::from_secs(10);
     loop {
-        let opus = std::fs::read(r.dir.join("families.json"))
+        let standing = std::fs::read(r.dir.join("families.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .map(|v| v["logins"]["login-1"]["opus"].clone());
-        match opus {
-            Some(opus) if done(&opus) => return opus,
+            .map(|v| v["logins"]["login-1"][family].clone());
+        match standing {
+            Some(standing) if done(&standing) => return standing,
             seen => assert!(Instant::now() < until, "{seen:?}"),
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -14497,6 +14498,151 @@ fn a_login_that_lost_both_versions_serves_again_once_a_third_answers() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(model, "claude-opus-5-5");
+}
+
+/// [`families_rig`] on the OpenAI adapter: route `chat` runs the family `sol` on login-1 alone, a
+/// login with the config keys `login` and the credential file `credential`.
+fn openai_families_rig(login: &str, credential: String) -> (Rig, Vendor) {
+    let vendor = Vendor::start();
+    let dir = temp_dir("fam");
+    credentials(
+        &dir,
+        &[
+            ("login-1", credential.clone(), 0o600),
+            ("login-2", credential, 0o600),
+        ],
+    );
+    let qbd = openai_qbd("vendor-o")
+        .replace(
+            "model = \"model-o\"",
+            "family = \"sol\", version = \"latest\"",
+        )
+        .replace(
+            "name = \"login-2\"\nvendor = \"vendor-o\"",
+            "name = \"login-2\"\nvendor = \"vendor-a\"",
+        );
+    let qbd = start_qbd(&dir, &qbd);
+    let keys = [vendor.login(login), vendor.login(login)];
+    let families = format!(
+        "\n[families]\nfile = \"{}\"\n",
+        dir.join("families.json").display()
+    );
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let gw = serve_gateway(
+        &gateway_toml(&dir, &qbd, 4, [&keys[0], &keys[1]], &families),
+        vec![(Api::Openai, Box::new(Openai::new()))],
+        Box::new(Counting(Arc::clone(&refreshes))),
+        own_uid(),
+        None,
+    );
+    let rig = Rig {
+        dir,
+        qbd,
+        gw,
+        fake: Arc::default(),
+        refreshes,
+    };
+    (rig, vendor)
+}
+
+fn json_body(body: &Value) -> Answer {
+    let json = vec![("content-type".to_owned(), "application/json".to_owned())];
+    Answer::Full(200, json, body.to_string().into_bytes())
+}
+
+/// Path and model of every request the vendor got.
+fn paths_asked(vendor: &Vendor) -> Vec<(String, Option<String>)> {
+    asked(vendor).into_iter().map(|(_, p, m)| (p, m)).collect()
+}
+
+#[test]
+fn an_openai_family_on_a_chatgpt_login_skips_what_the_account_cannot_use() {
+    let (r, vendor) = openai_families_rig(CHATGPT, chatgpt("test-access-1", "test-account-1"));
+    vendor.answer(openai_recorded("200_chatgpt", Some("upstream_text.sse")));
+    let entry = |slug: &str, visibility: &str| {
+        json!({"slug": slug, "visibility": visibility, "base_instructions": "Be brief.",
+               "minimal_client_version": "0.166.0", "supported_in_api": true})
+    };
+    vendor.answer(json_body(&json!({"models": [
+        entry("gpt-7-astra", "list"),
+        entry("gpt-6.4-sol", "hide"),
+        entry("gpt-6.3-sol", "list"),
+        entry("gpt-6.2-sol", "list"),
+        entry("gpt-6-sol", "list"),
+    ]})));
+    vendor.answer(openai_recorded("400_model_unsupported", None));
+    vendor.answer(openai_recorded("200_chatgpt", Some("upstream_text.sse")));
+    vendor.answer(openai_recorded("200_chatgpt", Some("upstream_text.sse")));
+
+    assert_eq!(ran(&r, "turn-1"), "gpt-6-sol", "a version qb knows");
+    let kept = until_standing(&r, "sol", |f| f["current"] == "gpt-6.2-sol");
+    assert_eq!(kept["previous"], "gpt-6-sol");
+    assert!(kept["rejected"]["gpt-6.3-sol"].is_u64(), "{kept}");
+    assert_eq!(ran(&r, "turn-2"), "gpt-6.2-sol");
+
+    let turn = |model: &str| ("/responses".to_owned(), Some(model.to_owned()));
+    let list = format!("/models{}", openai_identity::MODELS_QUERY);
+    assert_eq!(
+        paths_asked(&vendor),
+        [
+            turn("gpt-6-sol"),
+            (list, None),
+            turn("gpt-6.3-sol"),
+            turn("gpt-6.2-sol"),
+            turn("gpt-6.2-sol"),
+        ]
+    );
+    let read = &vendor.received()[1];
+    assert_eq!(read.header("authorization"), Some("Bearer test-access-1"));
+    assert_eq!(
+        read.header(openai_identity::ACCOUNT_HEADER),
+        Some("test-account-1")
+    );
+}
+
+#[test]
+fn an_openai_family_on_a_key_login_reads_the_public_list_and_stays_without_one() {
+    let (r, vendor) = openai_families_rig(OPENAI_KEY, api_key("test-token-1"));
+    let text = || openai_recorded("200_api_key", Some("upstream_text.sse"));
+    vendor.answer(text());
+    vendor.answer(json_body(&json!({"object": "list", "data": [
+        {"id": "gpt-6.2-sol", "object": "model", "created": 1, "owned_by": "vendor"},
+        {"id": "gpt-6.2-sol-2026-12-01", "object": "model", "created": 1, "owned_by": "vendor"},
+    ]})));
+    vendor.answer(text());
+    assert_eq!(ran(&r, "turn-1"), "gpt-6-sol");
+    until_standing(&r, "sol", |f| f["current"] == "gpt-6.2-sol");
+    assert_eq!(
+        paths_asked(&vendor)[1],
+        ("/models".to_owned(), None),
+        "no client version"
+    );
+
+    let (r, vendor) = openai_families_rig(OPENAI_KEY, api_key("test-token-1"));
+    vendor.answer(text());
+    vendor.answer(openai_recorded("500_html", None));
+    vendor.answer(text());
+    assert_eq!(ran(&r, "turn-1"), "gpt-6-sol");
+    until_asked(&vendor, 2);
+    assert_eq!(ran(&r, "turn-2"), "gpt-6-sol");
+}
+
+#[test]
+fn a_messages_answer_names_the_version_that_ran_and_not_the_clients_name() {
+    let kept = just_switched("claude-opus-5-7", "claude-opus-5-6");
+    let (r, vendor) = families_rig(LATEST_OPUS, Some(&kept));
+    vendor.answer(vendor_text());
+    vendor.answer(models_list(&["claude-opus-5-7"]));
+    vendor.answer(vendor_text());
+    let (status, _, sse) = sdk_call(&r.gw, &sdk_body("client-name", true), None);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&sse));
+    let start: Value = serde_json::from_str(&frames(&sse)[0].data).unwrap();
+    assert_eq!(start["message"]["model"], "claude-opus-5-7");
+    until_asked(&vendor, 2);
+    let (status, _, body) = sdk_call(&r.gw, &sdk_body("client-name", false), None);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["model"], "claude-opus-5-7");
 }
 
 #[test]

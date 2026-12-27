@@ -19,8 +19,16 @@ use crate::wire::{
 pub mod identity {
     /// Responses endpoint of an API key.
     pub const API_KEY_URL: &str = "https://api.openai.com/v1/responses";
+    /// Base URL of an API key, below which `/models` lists its models.
+    pub const API_KEY_BASE_URL: &str = "https://api.openai.com/v1";
     /// Responses endpoint of a ChatGPT subscription login.
     pub const CHATGPT_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+    /// Base URL of a ChatGPT subscription login, below which `/models` lists its models.
+    pub const CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+    /// Query of the subscription mode's models list, which the endpoint requires. It leaves out
+    /// each model whose `minimal_client_version` is above this one, so it names no real version
+    /// of the CLI: whether the gateway can speak to a model is what its trial request tells.
+    pub const MODELS_QUERY: &str = "?client_version=99.99.99";
     /// `openai-beta` of the subscription mode.
     pub const OPENAI_BETA: &str = "responses=experimental";
     /// `originator` of the subscription mode: the Codex CLI's.

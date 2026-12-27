@@ -19,7 +19,7 @@ pub struct FrontRequest {
     pub turn: TurnRequest,
     /// The client asked for SSE.
     pub stream: bool,
-    /// The `model` the client sent, echoed in the answer.
+    /// The `model` the client sent; the answer names the one `route` ran instead.
     pub model: String,
     /// Chat Completions: the client asked for a final usage chunk (`stream_options`).
     pub include_usage: bool,

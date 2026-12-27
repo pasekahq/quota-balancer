@@ -1025,6 +1025,10 @@ fn a_candidate_names_a_model_or_the_latest_of_a_family() {
         ("family = \"opus\", version = \"latest\"", "opus"),
         ("family = \"sonnet\"", "sonnet"),
         ("version = \"latest\", family = \"haiku\"", "haiku"),
+        ("family = \"astra\"", "astra"),
+        ("family = \"sol\", version = \"latest\"", "sol"),
+        ("family = \"terra\"", "terra"),
+        ("family = \"luna\"", "luna"),
     ] {
         assert_eq!(model_of(keys).unwrap(), model, "{keys}");
     }

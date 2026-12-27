@@ -311,7 +311,8 @@ first event after `route`, so it carries the input usage; on an Anthropic login 
 the vendor's own `message_start`, relayed as it arrives, before any content), one `content_block_*` group per text
 run, thinking block and tool call with indices from 0, then `message_delta` with the stop reason
 and cumulative usage, and `message_stop`. A tool call is one `input_json_delta` with the whole
-input. `route` writes nothing; an `error` writes an `error` event and ends the stream.
+input. `route` writes nothing and gives `message_start` its `model`: the id that runs, not the name
+the client sent, so a client sees which version a route or a model family runs. An `error` writes an `error` event and ends the stream.
 `SseEncoder::started()` tells the front whether bytes went out; before that an error is an HTTP
 error answer. `front::Assembler` builds the same answer as one response body.
 

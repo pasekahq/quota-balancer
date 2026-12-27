@@ -232,7 +232,7 @@ fn non_streaming_response_body() {
             "id": "msg_test_1",
             "type": "message",
             "role": "assistant",
-            "model": "claude-opus-5-5",
+            "model": "model-a",
             "content": [
                 {"type": "thinking", "thinking": "Plan.", "signature": "c2lnLTE="},
                 {"type": "text", "text": "Reading the file."},

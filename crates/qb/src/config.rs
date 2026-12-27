@@ -183,6 +183,10 @@ enum Family {
     Opus,
     Sonnet,
     Haiku,
+    Astra,
+    Sol,
+    Terra,
+    Luna,
 }
 
 /// The version of a candidate's family; one of its own is pinned as `model`.
@@ -202,6 +206,10 @@ impl TryFrom<CandidateFields> for Candidate {
                 Family::Opus => "opus",
                 Family::Sonnet => "sonnet",
                 Family::Haiku => "haiku",
+                Family::Astra => "astra",
+                Family::Sol => "sol",
+                Family::Terra => "terra",
+                Family::Luna => "luna",
             }
             .to_owned(),
             (_, None, Some(_)) => return Err("`version` needs a `family`"),
