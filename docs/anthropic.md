@@ -138,12 +138,21 @@ is `tool_use`; `max_tokens` and `model_context_window_exceeded` are `max_tokens`
 which the gateway puts into `stop.model` and `stop.refusal_category`; an empty or null value
 gives none. The `/v1/messages` front's encoder sends no `stop_details`.
 
+A `refusal` may come in the middle of a block that the vendor then never stops. The turn still
+ends with `refusal`, with or without `message_stop`: text already returned stays delivered, and
+an open thinking block or tool call is dropped. The adapter keeps the refusal also when the
+connection breaks after it, so a refused turn is never sent again. A `message_stop` inside a block
+after any other stop reason is a failure.
+
 Events out of order (a delta outside its block, a second `message_start`, events after
 `message_stop`), tool input that is not a JSON object, undecodable event data, and a stream that
 ends before `message_stop` are `unavailable` failures. Events already returned stay delivered.
 A `tool_use` block whose input does not parse is the exception when the message stops for
-`max_tokens`, which cut it: the call is dropped and the turn ends normally with `max_tokens`, so
-the cut answer is not retried on another login and paid twice.
+`max_tokens` or `refusal`, which cut it: the call is dropped and the turn ends normally with that
+reason, so the cut answer is not retried on another login and paid twice.
+
+`Reader::vendor_stop`, `vendor_error`, `open_block` and `events` tell how a stream ended, for the
+gateway's log line ([config.md](config.md#why-an-answer-ended-early)).
 
 ## Rate limits and failures
 

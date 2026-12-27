@@ -8,7 +8,7 @@ use qb_openai::stream::{self, Progress, Reader};
 use qb_proto::TurnRequest;
 
 use super::upstream::{
-    CancelToken, Credential, Failure, FailureKind, Finished, Picked, Sink, Upstream,
+    CancelToken, Cause, Credential, Failure, FailureKind, Finished, Picked, Sink, Trace, Upstream,
 };
 use super::vendor::{self, Request};
 use crate::server::unix_now;
@@ -66,6 +66,7 @@ impl Upstream for Openai {
         req: &TurnRequest,
         sink: &mut Sink<'_>,
         cancel: &CancelToken,
+        trace: &mut Trace,
     ) -> Result<Finished, Failure> {
         let auth = match credential {
             Credential::ApiKey { .. } => AuthMode::ApiKey,
@@ -102,16 +103,16 @@ impl Upstream for Openai {
             secret_header: auth.secret_header(),
             body,
         };
-        let mut answer = vendor::send(&self.config, request, credential.secret(), cancel)?;
+        let mut answer = vendor::send(&self.config, request, credential.secret(), cancel, trace)?;
         if answer.status != 200 {
-            let body = answer.short_body(cancel)?;
+            let body = answer.error_body(cancel, trace)?;
             let headers = answer.headers();
             let classified = limits::classify_response(answer.status, &headers, &body, unix_now());
             return Err(failure(classified));
         }
         let limits = limits::rate_limits(&answer.headers(), unix_now());
         let mut reader = Reader::with_event_bound(at.vendor, limits, max_event);
-        let stop = answer.stream(cancel, sink, |chunk, events| {
+        let ended = answer.stream(cancel, sink, trace, |chunk, events| {
             let progress = if chunk.is_empty() {
                 reader.finish().map(Progress::Finished)
             } else {
@@ -121,7 +122,14 @@ impl Upstream for Openai {
                 Progress::Finished(stop) => Ok(Some(stop)),
                 Progress::Continue => Ok(None),
             }
-        })?;
+        });
+        trace.events = reader.events().clone();
+        trace.open_block = reader.open_item().map(|(at, kind)| (at, Trace::name(kind)));
+        if let Some(error) = reader.vendor_error() {
+            trace.cause = Cause::VendorError;
+            trace.vendor_error = Some(Trace::name(error));
+        }
+        let stop = ended?;
         Ok(Finished {
             stop,
             windows: reader.windows().to_vec(),

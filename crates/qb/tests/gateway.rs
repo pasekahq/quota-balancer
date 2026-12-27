@@ -27,7 +27,7 @@ use qb::gateway::creds::{RefreshError, Refreshed, Refresher};
 use qb::gateway::oauth::OauthRefresher;
 use qb::gateway::openai_upstream::Openai;
 use qb::gateway::upstream::{
-    CancelToken, Credential, Failure, FailureKind, Finished, Flow, Picked, Sink, Upstream,
+    CancelToken, Credential, Failure, FailureKind, Finished, Flow, Picked, Sink, Trace, Upstream,
 };
 use qb::gateway::{config_edit, front};
 use qb::hooks::Runner;
@@ -143,6 +143,7 @@ impl Upstream for Shared {
         req: &TurnRequest,
         sink: &mut Sink<'_>,
         cancel: &CancelToken,
+        _: &mut Trace,
     ) -> Result<Finished, Failure> {
         let login = at.login.to_owned();
         self.0.picked.lock().unwrap().push((
@@ -4326,6 +4327,281 @@ fn cancel_and_a_closed_client_shut_a_silent_vendor_stream_down_at_once() {
     assert_eq!(status_of(&state(&r.qbd), "login-1"), LoginStatus::Unknown);
 }
 
+/// Stands for every text that must stay out of the log: prompt, answer, tool arguments, error
+/// messages.
+const CONTENT_MARK: &str = "mark-7f3a";
+
+/// The frames of `events`, each named by its `type`.
+fn sse_of(events: &[Value]) -> Vec<u8> {
+    let frame = |e: &Value| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap());
+    events.iter().map(frame).collect::<String>().into_bytes()
+}
+
+/// A stream whose block 1 of type `kind` holds [`CONTENT_MARK`] and is never stopped, up to a
+/// `message_delta` with `stop`.
+fn unclosed_stream(kind: &str, stop: &str) -> Vec<Value> {
+    let (block, delta) = match kind {
+        "text" => (
+            json!({"type": "text", "text": ""}),
+            json!({"type": "text_delta", "text": CONTENT_MARK}),
+        ),
+        "thinking" => (
+            json!({"type": "thinking", "thinking": "", "signature": ""}),
+            json!({"type": "thinking_delta", "thinking": CONTENT_MARK}),
+        ),
+        _ => (
+            json!({"type": "tool_use", "id": "toolu_test_1", "name": "read", "input": {}}),
+            json!({"type": "input_json_delta", "partial_json": format!("{{\"path\": \"{CONTENT_MARK}")}),
+        ),
+    };
+    let details = (stop == "refusal")
+        .then(|| json!({"type": "refusal", "category": "cyber", "explanation": CONTENT_MARK}));
+    vec![
+        json!({"type": "message_start", "message": {
+            "id": "msg_test_1", "type": "message", "role": "assistant", "model": "model-a",
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 25, "output_tokens": 1}
+        }}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "content_block_start", "index": 1, "content_block": block}),
+        json!({"type": "content_block_delta", "index": 1, "delta": delta.clone()}),
+        json!({"type": "content_block_delta", "index": 1, "delta": delta}),
+        json!({"type": "message_delta", "usage": {"output_tokens": 7}, "delta": {
+            "stop_reason": stop, "stop_sequence": null, "stop_details": details
+        }}),
+    ]
+}
+
+/// [`unclosed_stream`] with its `message_stop`, as a complete answer with a request id.
+fn unclosed_answer(kind: &str, stop: &str) -> Answer {
+    let mut events = unclosed_stream(kind, stop);
+    events.push(json!({"type": "message_stop"}));
+    full(200, sse_of(&events))
+}
+
+fn full(status: u16, body: Vec<u8>) -> Answer {
+    let id = ("Request-Id".to_owned(), "req_test_1".to_owned());
+    Answer::Full(status, vec![id], body)
+}
+
+/// Runs a turn `id` with a marked prompt and returns its events and the one log line that says
+/// how its answer ended; nothing logged meanwhile may hold [`CONTENT_MARK`].
+fn ended_line(r: &Rig, id: &str) -> (Vec<StreamEvent>, String) {
+    let mut body = turn_body(id);
+    body["messages"][0]["content"][0]["text"] = json!(format!("Hi {CONTENT_MARK}"));
+    let mut events = Vec::new();
+    let logged = stderr_of(|| events = turn(&r.gw, &body).2);
+    (events, only_ended_line(&logged, id))
+}
+
+fn only_ended_line(logged: &str, id: &str) -> String {
+    assert!(!logged.contains(CONTENT_MARK), "{logged}");
+    let of_turn = format!("turn {id} on ");
+    let lines: Vec<&str> = logged.lines().filter(|l| l.contains(&of_turn)).collect();
+    assert_eq!(lines.len(), 1, "{logged}");
+    lines[0].to_owned()
+}
+
+fn assert_has(line: &str, wanted: &[&str]) {
+    for want in wanted {
+        assert!(line.contains(want), "{want} in {line}");
+    }
+}
+
+#[test]
+fn a_refusal_inside_a_block_reaches_the_client_as_a_refusal_and_is_not_tried_again() {
+    let (r, vendor) = vendor_rig(&key_files(), two_keys);
+    for (n, kind) in ["text", "thinking", "tool_use"].into_iter().enumerate() {
+        vendor.answer(unclosed_answer(kind, "refusal"));
+        let (events, line) = ended_line(&r, &format!("refused-{kind}"));
+        let refused = StreamEvent::Stop {
+            reason: StopReason::Refusal,
+            refusal_category: Some("cyber".into()),
+            model: Some("model-a".into()),
+        };
+        assert_eq!(events.last(), Some(&refused), "{kind}");
+        assert!(!kinds(&events).contains(&"tool_call".to_owned()), "{kind}");
+        assert_eq!(vendor.received().len(), n + 1, "one request per turn");
+        let open = format!("open_block=1:{kind} ");
+        assert_has(
+            &line,
+            &[
+                "refusal: the vendor refused to answer; cause=vendor_refusal model=model-large ",
+                "http=200 vendor_error=none stop_reason=refusal category=cyber ",
+                &open,
+                "events=8 last=message_start,content_block_start,content_block_stop,\
+                 content_block_start,content_block_delta*2,message_delta,message_stop ",
+                "vendor_request_id=req_test_1 elapsed_ms=",
+                "sent_to_client=yes",
+            ],
+        );
+    }
+
+    // A connection that breaks after the refusal does not turn it into a retryable error.
+    vendor.answer(Answer::Cut(sse_of(&unclosed_stream("text", "refusal"))));
+    let (events, line) = ended_line(&r, "refused-cut");
+    assert_eq!(kinds(&events).last().unwrap(), "stop Refusal");
+    assert_has(&line, &["cause=vendor_refusal", "stop_reason=refusal"]);
+
+    // An SDK client gets the vendor's own stop reason.
+    vendor.answer(unclosed_answer("text", "refusal"));
+    let (status, _, body) = sdk_call(&r.gw, &sdk_body("model-2025-01-01", true), None);
+    assert_eq!(status, 200);
+    let got = frames(&body);
+    assert_eq!(names(&got).last(), Some(&"message_stop"));
+    let delta: Value = serde_json::from_str(&got[got.len() - 2].data).unwrap();
+    assert_eq!(delta["delta"]["stop_reason"], "refusal");
+    assert_eq!(vendor.received().len(), 5);
+}
+
+#[test]
+fn every_answer_that_breaks_off_leaves_one_content_free_log_line_with_its_cause() {
+    let (r, vendor) = vendor_rig(&key_files(), two_keys);
+    let error = |status: u16, kind: &str| {
+        let message = format!("messages.0: {CONTENT_MARK}");
+        let body = json!({"type": "error", "error": {"type": kind, "message": message}});
+        full(status, body.to_string().into_bytes())
+    };
+    let mut failed = unclosed_stream("text", "end_turn");
+    failed.truncate(5);
+    let cut = sse_of(&failed);
+    failed.push(json!({"type": "error", "error": {
+        "type": "api_error", "message": CONTENT_MARK
+    }}));
+    let bytes = format!("bytes={} ", cut.len());
+    let cases: Vec<(&str, Answer, Vec<&str>)> = vec![
+        (
+            "open-text",
+            unclosed_answer("text", "end_turn"),
+            vec![
+                "unavailable: malformed vendor stream: message_stop inside a block; \
+                 cause=malformed_stream",
+                "stop_reason=end_turn category=none open_block=1:text",
+            ],
+        ),
+        (
+            "open-thinking",
+            unclosed_answer("thinking", "end_turn"),
+            vec!["cause=malformed_stream", "open_block=1:thinking"],
+        ),
+        (
+            "open-tool",
+            unclosed_answer("tool_use", "tool_use"),
+            vec![
+                "cause=malformed_stream",
+                "stop_reason=tool_use",
+                "open_block=1:tool_use",
+            ],
+        ),
+        (
+            "ended-early",
+            full(200, cut.clone()),
+            vec![
+                "stream ended before message_stop; cause=stream_cut",
+                "stop_reason=none",
+                "open_block=1:text",
+                "content_block_start,content_block_delta ",
+                &bytes,
+            ],
+        ),
+        (
+            "error-event",
+            full(200, sse_of(&failed)),
+            vec![
+                "cause=vendor_error",
+                "http=200 vendor_error=api_error",
+                "content_block_delta,error ",
+            ],
+        ),
+        (
+            "connection-lost",
+            Answer::Cut(cut),
+            vec![
+                "vendor stream broke",
+                "cause=network",
+                "open_block=1:text",
+                "sent_to_client=yes",
+            ],
+        ),
+        (
+            "bad-request",
+            error(400, "invalid_request_error"),
+            vec![
+                "bad_request: vendor answered HTTP 400; cause=vendor_error",
+                "http=400 vendor_error=invalid_request_error",
+                "events=0 last=none bytes=0 vendor_request_id=req_test_1",
+                "sent_to_client=no",
+            ],
+        ),
+        (
+            "prose-type",
+            error(500, &format!("free text {CONTENT_MARK}")),
+            vec!["cause=vendor_error", "http=500 vendor_error=other"],
+        ),
+    ];
+    for (id, answer, wanted) in cases {
+        vendor.answer(answer);
+        let (events, line) = ended_line(&r, id);
+        let last = kinds(&events).pop().unwrap();
+        assert!(last.starts_with("error "), "{id}: {last}");
+        assert_has(&line, &wanted);
+    }
+}
+
+#[test]
+fn a_timeout_and_a_refused_connection_are_told_apart_in_the_log() {
+    let adapter = Anthropic::within(Duration::from_millis(700));
+    let upstreams: Upstreams = vec![(Api::Anthropic, Box::new(adapter))];
+    let front = fronts("");
+    let (r, vendor) = vendor_rig_with(QBD, upstreams, &key_files(), two_keys, &front, None);
+    vendor.answer(Answer::Hold(stream_start()));
+    let (_, line) = ended_line(&r, "silent");
+    assert_has(
+        &line,
+        &[
+            "cause=timeout",
+            "http=200",
+            "open_block=0:text",
+            "sent_to_client=yes",
+        ],
+    );
+
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let login = format!("{ANTHROPIC_KEY}\nbase_url = \"http://{closed}\"");
+    let (r, _vendor) = vendor_rig(&key_files(), |_| [login.clone(), login.clone()]);
+    let (_, line) = ended_line(&r, "unreachable");
+    assert_has(
+        &line,
+        &["cause=network", "http=none", "bytes=0", "sent_to_client=no"],
+    );
+}
+
+#[test]
+fn a_cancelled_answer_is_logged_as_the_client_s_doing() {
+    let (r, vendor) = vendor_rig(&key_files(), two_keys);
+    vendor.answer(Answer::Hold(stream_start()));
+    let logged = stderr_of(|| {
+        let body = turn_body("left").to_string();
+        let mut client = send(&r.gw, "POST", paths::MODEL_TURN, &body);
+        let seen = until_text(&mut client);
+        let cancel = r#"{"request_id":"left"}"#;
+        assert_eq!(call(&r.gw, "POST", paths::MODEL_CANCEL, cancel).0, 200);
+        finish(client, seen);
+    });
+    let line = only_ended_line(&logged, "left");
+    assert_has(
+        &line,
+        &[
+            "cancelled: the client cancelled or left; cause=client",
+            "http=200",
+        ],
+    );
+}
+
 /// Synthetic tokens of the OAuth tests; none may reach a log or a client.
 const OLD_ACCESS: &str = "test-access-old-41d7";
 const OLD_REFRESH: &str = "test-refresh-old-41d7";
@@ -7940,8 +8216,9 @@ fn the_chat_completions_adapter_refuses_a_credential_of_another_kind_without_quo
     };
     let req: TurnRequest = serde_json::from_value(turn_body("turn-1")).unwrap();
     let mut sink = |_: StreamEvent| Flow::Continue;
+    let (cancel, mut trace) = (CancelToken::new(), Trace::default());
     let failure = ChatCompletions::new()
-        .turn(&at, &credential, &req, &mut sink, &CancelToken::new())
+        .turn(&at, &credential, &req, &mut sink, &cancel, &mut trace)
         .unwrap_err();
     assert_eq!(failure.kind, FailureKind::Auth);
     assert!(!failure.message.contains(TOKEN), "{}", failure.message);

@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use qb_proto::sort::sort_by;
+use qb_proto::tail::EventTail;
 use qb_proto::{Block, Elsewhere, Role, StopReason, StreamEvent, ToolCall, TurnRequest, Usage};
 use serde_json::Value;
 
@@ -276,6 +277,10 @@ struct Turn {
     usage: Option<Usage>,
     cost: Option<f64>,
     model: Option<String>,
+    /// The vendor's own finish reason.
+    finish: Option<String>,
+    /// The vendor reported an error in the stream.
+    failed: bool,
 }
 
 impl Turn {
@@ -283,6 +288,7 @@ impl Turn {
         let v: Value = serde_json::from_slice(data.as_bytes())
             .map_err(|_| malformed("chunk data is not JSON"))?;
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            self.failed = true;
             return Err(classify_chat_stream_error(e));
         }
         let chunk: ChatChunk = serde_json::from_value(v)
@@ -320,7 +326,12 @@ impl Turn {
             self.piece(piece)?;
         }
         match c.finish_reason {
-            Some(reason) if self.stop.is_none() => self.end(&reason, out),
+            Some(reason) if self.stop.is_none() => {
+                self.failed = reason == "error";
+                let ended = self.end(&reason, out);
+                self.finish = Some(reason);
+                ended
+            }
             _ => Ok(()),
         }
     }
@@ -438,6 +449,7 @@ pub struct Reader {
     frames: Vec<Frame>,
     turn: Turn,
     done: bool,
+    events: EventTail,
 }
 
 impl Reader {
@@ -461,6 +473,7 @@ impl Reader {
             .map_err(|e| malformed(&e.to_string()))?;
         let mut progress = Progress::Continue;
         for frame in self.frames.drain(..) {
+            self.events.push(&frame.event);
             if self.done {
                 return Err(malformed("data after [DONE]"));
             }
@@ -491,5 +504,20 @@ impl Reader {
     /// The `model` of the latest chunk that named one: the model that answered.
     pub fn model(&self) -> Option<&str> {
         self.turn.model.as_deref()
+    }
+
+    /// The `finish_reason`, as the vendor named it.
+    pub fn vendor_stop(&self) -> Option<&str> {
+        self.turn.finish.as_deref()
+    }
+
+    /// Whether an `error` chunk or a `finish_reason` of `error` failed the stream.
+    pub fn vendor_failed(&self) -> bool {
+        self.turn.failed
+    }
+
+    /// The types of the events read so far; a Chat Completions chunk has none and is `data`.
+    pub fn events(&self) -> &EventTail {
+        &self.events
     }
 }

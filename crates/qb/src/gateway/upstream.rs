@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use qb_proto::tail::{EventTail, token};
 use qb_proto::{StopReason, StreamEvent, TurnRequest, WindowReport};
 use zeroize::Zeroizing;
 
@@ -257,6 +258,102 @@ impl Failure {
     }
 }
 
+/// Who or what ended an answer early, for the log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Cause {
+    /// The gateway itself: the call failed before a request was sent, by none of the others.
+    #[default]
+    Gateway,
+    /// The vendor's safety layer stopped the answer (`refusal`).
+    VendorRefusal,
+    /// The vendor answered an error status or an error inside the stream.
+    VendorError,
+    /// The vendor's stream breaks its protocol or a size bound of the gateway.
+    MalformedStream,
+    /// The vendor closed the stream in order, but before its end.
+    StreamCut,
+    /// A time bound of the gateway ran out.
+    Timeout,
+    /// The connection to the vendor could not be made or broke.
+    Network,
+    /// The client cancelled the turn or closed its connection.
+    Client,
+}
+
+impl Cause {
+    /// The name in the log line, e.g. `vendor_refusal`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gateway => "gateway",
+            Self::VendorRefusal => "vendor_refusal",
+            Self::VendorError => "vendor_error",
+            Self::MalformedStream => "malformed_stream",
+            Self::StreamCut => "stream_cut",
+            Self::Timeout => "timeout",
+            Self::Network => "network",
+            Self::Client => "client",
+        }
+    }
+}
+
+/// What an adapter saw of one answer, for the log line of an answer that ended early. It holds
+/// names, ids and counts only: every string of the vendor passes [`token`], so neither prompt
+/// nor answer text gets in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Trace {
+    /// Why the call failed, by the adapter; the core tells a refusal and a client that left.
+    pub cause: Cause,
+    /// HTTP status of the answer.
+    pub status: Option<u16>,
+    /// The vendor's id of the request, from the answer's headers.
+    pub vendor_request_id: Option<String>,
+    /// Type or code of the vendor's error.
+    pub vendor_error: Option<String>,
+    /// The stop reason as the vendor named it.
+    pub stop_reason: Option<String>,
+    /// The vendor's category of a refusal.
+    pub refusal_category: Option<String>,
+    /// Index and type of the content block left open.
+    pub open_block: Option<(u32, String)>,
+    /// The types of the last stream events.
+    pub events: EventTail,
+    /// Bytes of the stream read.
+    pub bytes: u64,
+}
+
+impl Trace {
+    /// `name` as a [`token`], for a field of the trace.
+    pub fn name(name: &str) -> String {
+        token(name).to_owned()
+    }
+}
+
+/// The fields as `key=value`, `none` for one the answer did not have.
+impl fmt::Display for Trace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let or_none = |s: &Option<String>| s.clone().unwrap_or_else(|| "none".into());
+        let status = self.status.map(|s| s.to_string());
+        let open = self
+            .open_block
+            .as_ref()
+            .map(|(at, kind)| format!("{at}:{kind}"));
+        write!(
+            f,
+            "http={} vendor_error={} stop_reason={} category={} open_block={} events={} last={} \
+             bytes={} vendor_request_id={}",
+            or_none(&status),
+            or_none(&self.vendor_error),
+            or_none(&self.stop_reason),
+            or_none(&self.refusal_category),
+            or_none(&open),
+            self.events.count(),
+            self.events,
+            self.bytes,
+            or_none(&self.vendor_request_id),
+        )
+    }
+}
+
 /// Receives the content events of one call; the return value tells the adapter whether to go on.
 pub type Sink<'a> = dyn FnMut(StreamEvent) -> Flow + 'a;
 
@@ -265,7 +362,8 @@ pub type Sink<'a> = dyn FnMut(StreamEvent) -> Flow + 'a;
 pub trait Upstream: Send + Sync {
     /// Runs `req` once on `at` with `credential`, handing content events to `sink` in order.
     /// `req` may hold `thinking` blocks of another vendor than `at.vendor`, which the adapter
-    /// leaves out, along with a message that has nothing else.
+    /// leaves out, along with a message that has nothing else. `trace` gets what the adapter saw
+    /// of the answer, however the call ends.
     ///
     /// # Errors
     /// The call failed; events already handed to the sink stay delivered.
@@ -276,6 +374,7 @@ pub trait Upstream: Send + Sync {
         req: &TurnRequest,
         sink: &mut Sink<'_>,
         cancel: &CancelToken,
+        trace: &mut Trace,
     ) -> Result<Finished, Failure>;
 }
 

@@ -38,7 +38,7 @@ use super::signin::SignIn;
 use super::spend::{self, Ledger};
 use super::tokens::{self, ClientTokens};
 use super::upstream::{
-    CancelToken, Credential, Failure, FailureKind, Finished, Flow, Picked, Upstream,
+    CancelToken, Cause, Credential, Failure, FailureKind, Finished, Flow, Picked, Trace, Upstream,
 };
 use super::vendor;
 use super::{audit, secret_body, usage};
@@ -347,6 +347,15 @@ pub(super) fn refusal(failure: &Failure) -> (Outcome, GatewayError) {
     (outcome, error)
 }
 
+/// Whether the vendor rejected an OAuth token, which a refresh may cure.
+fn stale_token(result: &Result<Finished, Failure>, kind: CredentialKind) -> bool {
+    let oauth = matches!(
+        kind,
+        CredentialKind::OauthAnthropic | CredentialKind::ChatgptOauth
+    );
+    oauth && matches!(result, Err(f) if f.kind == FailureKind::Auth)
+}
+
 /// A failure that qbd marks on the login only, so another login may succeed.
 fn login_scoped(kind: FailureKind) -> bool {
     matches!(
@@ -408,6 +417,8 @@ struct Relay<'e> {
     gone: bool,
     /// The fingerprint of the credential file read for the attempt.
     fingerprint: String,
+    /// What the adapter saw of the answer.
+    trace: Trace,
     emit: &'e mut dyn FnMut(StreamEvent) -> Flow,
 }
 
@@ -1684,26 +1695,26 @@ impl Gateway {
                 started,
                 gone: false,
                 fingerprint,
+                trace: Trace::default(),
                 emit: &mut *emit,
             };
+            let mut trace = Trace::default();
             let result = upstream.turn(
                 &at,
                 &credential,
                 req,
                 &mut |e| relay.pass(e, at.vendor, &turn.cancel),
                 &turn.cancel,
+                &mut trace,
             );
+            relay.trace = trace;
             let mut result = result.map_err(|f| redact(f, &credential));
             drop(credential);
             turn.cancel.clear();
-            let refresh = matches!(&result, Err(f) if f.kind == FailureKind::Auth)
+            let refresh = !refreshed
                 && !relay.emitted
-                && !refreshed
-                && matches!(
-                    entry.kind,
-                    CredentialKind::OauthAnthropic | CredentialKind::ChatgptOauth
-                )
-                && !turn.cancel.is_cancelled();
+                && !turn.cancel.is_cancelled()
+                && stale_token(&result, entry.kind);
             if refresh {
                 refreshed = true;
                 force = true;
@@ -1770,8 +1781,7 @@ impl Gateway {
             }
             (Ok(done), Some((model, why))) => {
                 let now = self.now();
-                self.families
-                    .rescued(login, family, model, &why.message, now);
+                self.families.rescued(login, family, model, why.kind, now);
                 return Ok(Ok(done));
             }
             (Err(f), _) => f,
@@ -1823,7 +1833,7 @@ impl Gateway {
         let usage = relay.usage.as_ref();
         windows.extend(self.count(&turn.config, &login, &attempt.model, cost, usage));
         let step = progress.step;
-        let failure = match result {
+        let mut failure = match result {
             Ok(done) => {
                 self.report(lease, Outcome::Ok, done.windows);
                 let stopped = turn.cancel.is_cancelled();
@@ -1831,6 +1841,7 @@ impl Gateway {
                 let outcome = Outcome::Ok;
                 let ended = Ended { outcome, end, cost };
                 self.record_usage(turn, &relay, &attempt, &login, step, ended);
+                log_ended(turn, &relay, &attempt, &login, Ok(done.stop));
                 if stopped {
                     relay.send(StreamEvent::Error { error: cancelled() });
                     return Next::Done("cancelled".into());
@@ -1855,7 +1866,8 @@ impl Gateway {
         } else {
             outcome
         };
-        self.report_attempt(lease, &login, outcome, failure.windows, &relay.fingerprint);
+        let windows = std::mem::take(&mut failure.windows);
+        self.report_attempt(lease, &login, outcome, windows, &relay.fingerprint);
         let stopped = turn.cancel.is_cancelled();
         let end = Err(if stopped {
             ErrorClass::Cancelled
@@ -1864,6 +1876,7 @@ impl Gateway {
         });
         let ended = Ended { outcome, end, cost };
         self.record_usage(turn, &relay, &attempt, &login, step, ended);
+        log_ended(turn, &relay, &attempt, &login, Err(&failure));
         if relay.gone {
             return Next::Done("client gone".into());
         }
@@ -1871,12 +1884,6 @@ impl Gateway {
             relay.send(StreamEvent::Error { error: cancelled() });
             return Next::Done("cancelled".into());
         }
-        log::warn(&format!(
-            "gateway: turn {} on {login}: {}: {}",
-            turn.request_id,
-            failure.kind.as_str(),
-            failure.message
-        ));
         attempt.class = class;
         let vendor = attempt.vendor.clone();
         progress.tried.push(attempt);
@@ -2816,6 +2823,59 @@ fn restart_only(old: &GatewayConfig, new: &GatewayConfig, opened: &[PathBuf]) ->
         }
     }
     None
+}
+
+/// Logs why the answer of `attempt` on `login` ended early, in one line: the failure or refusal
+/// in words, then `cause=` and the other fields of [`Trace`]; nothing for an answer that is
+/// complete. It never holds text of the client or the vendor: a vendor's error message may quote
+/// the request, so its type stands for it and only the client gets the message.
+fn log_ended(
+    turn: &Admitted,
+    relay: &Relay<'_>,
+    attempt: &Attempt,
+    login: &str,
+    end: Result<StopReason, &Failure>,
+) {
+    let trace = &relay.trace;
+    let left = relay.gone
+        || turn.cancel.is_cancelled()
+        || end.is_err_and(|f| f.kind == FailureKind::Cancelled);
+    let (cause, kind, what) = match end {
+        _ if left => (
+            Cause::Client,
+            "cancelled",
+            "the client cancelled or left".into(),
+        ),
+        Ok(StopReason::Refusal) => (
+            Cause::VendorRefusal,
+            "refusal",
+            "the vendor refused to answer".into(),
+        ),
+        Ok(_) => return,
+        Err(f) => {
+            let what = match (trace.cause, trace.status) {
+                (Cause::VendorError, None | Some(200)) => "vendor stream error".into(),
+                (Cause::VendorError, Some(status)) => format!("vendor answered HTTP {status}"),
+                _ => f.message.clone(),
+            };
+            (trace.cause, f.kind.as_str(), what)
+        }
+    };
+    let line = format!(
+        "gateway: turn {} on {login}: {kind}: {what}; cause={} model={} {trace} elapsed_ms={} \
+         sent_to_client={}",
+        turn.request_id,
+        cause.as_str(),
+        attempt.model,
+        relay.started.elapsed().as_millis(),
+        if relay.emitted { "yes" } else { "no" },
+    );
+    let level = if left {
+        log::Level::Info
+    } else {
+        log::Level::Warn
+    };
+    log::line(level, &line);
 }
 
 /// Ends the turn with `error`, carrying the attempts so far.

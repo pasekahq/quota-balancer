@@ -4,6 +4,7 @@
 //! parser in front of it so the caller feeds raw response bytes. Neither emits `route`, `stop` or
 //! `error`: the core owns those, and gets the stop reason or a [`Failure`] back instead.
 
+use qb_proto::tail::EventTail;
 use qb_proto::{Object, StopReason, StreamEvent, Thinking, ToolCall, Usage, WindowReport};
 use serde_json::Value;
 
@@ -100,6 +101,19 @@ pub struct Translator {
     cut_call: Option<String>,
     finished: Option<StopReason>,
     model: Option<String>,
+    /// The code of the stream's `error` or `response.failed`.
+    error: Option<String>,
+}
+
+impl Open {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Message { .. } => "message",
+            Self::Function { .. } => "function_call",
+            Self::Reasoning => "reasoning",
+            Self::Skipped => "other",
+        }
+    }
 }
 
 pub(crate) fn malformed(what: &str) -> Failure {
@@ -140,6 +154,7 @@ impl Translator {
             cut_call: None,
             finished: None,
             model: None,
+            error: None,
         }
     }
 
@@ -173,19 +188,19 @@ impl Translator {
             }
             event::IN_PROGRESS => self.started = true,
             event::ERROR => {
-                return Err(classify_stream_error(
-                    ev.code.as_deref().unwrap_or_default(),
-                    ev.message.as_deref().unwrap_or_default(),
-                    &self.limits,
-                ));
+                let code = ev.code.unwrap_or_default();
+                let message = ev.message.as_deref().unwrap_or_default();
+                let failure = classify_stream_error(&code, message, &self.limits);
+                self.error = Some(code);
+                return Err(failure);
             }
             event::FAILED => {
                 let e = ev.response.and_then(|r| r.error).unwrap_or_default();
-                return Err(classify_stream_error(
-                    e.code.as_deref().unwrap_or_default(),
-                    e.message.as_deref().unwrap_or_default(),
-                    &self.limits,
-                ));
+                let code = e.code.unwrap_or_default();
+                let message = e.message.as_deref().unwrap_or_default();
+                let failure = classify_stream_error(&code, message, &self.limits);
+                self.error = Some(code);
+                return Err(failure);
             }
             _ => {
                 self.require_started()?;
@@ -460,6 +475,16 @@ impl Translator {
         self.model.as_deref()
     }
 
+    /// The code of the `error` or `response.failed` that failed the stream; empty without one.
+    pub fn vendor_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Index and type of the oldest item that is open.
+    pub fn open_item(&self) -> Option<(u32, &'static str)> {
+        self.open.first().map(|(at, open)| (*at, open.kind()))
+    }
+
     fn require_started(&self) -> Result<(), Failure> {
         if self.started {
             Ok(())
@@ -497,6 +522,7 @@ pub struct Reader {
     parser: sse::Parser,
     frames: Vec<Frame>,
     translator: Translator,
+    events: EventTail,
 }
 
 impl Reader {
@@ -512,6 +538,7 @@ impl Reader {
             parser: sse::Parser::new(max_event),
             frames: Vec::new(),
             translator: Translator::new(vendor, limits),
+            events: EventTail::default(),
         }
     }
 
@@ -526,6 +553,7 @@ impl Reader {
             .map_err(|e| malformed(&e.to_string()))?;
         let mut progress = Progress::Continue;
         for frame in self.frames.drain(..) {
+            self.events.push(&frame.event);
             let Some(ev) = decode(&frame)? else {
                 continue;
             };
@@ -552,6 +580,21 @@ impl Reader {
     /// The answering model; see [`Translator::model`].
     pub fn model(&self) -> Option<&str> {
         self.translator.model()
+    }
+
+    /// The code of the stream's error; see [`Translator::vendor_error`].
+    pub fn vendor_error(&self) -> Option<&str> {
+        self.translator.vendor_error()
+    }
+
+    /// The oldest open item; see [`Translator::open_item`].
+    pub fn open_item(&self) -> Option<(u32, &'static str)> {
+        self.translator.open_item()
+    }
+
+    /// The types of the events read so far, up to the one that ended the stream.
+    pub fn events(&self) -> &EventTail {
+        &self.events
     }
 }
 

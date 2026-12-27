@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
+use qb_proto::tail::EventTail;
 use qb_proto::{Object, StopReason, StreamEvent, Thinking, ToolCall, Usage};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::limits::{Failure, FailureKind, RateLimits, classify_stream_error};
@@ -81,14 +83,23 @@ pub struct Translator {
     open: Option<(u32, Open)>,
     usage: WireUsage,
     stop: Option<StopReason>,
+    /// The vendor's own name of `stop`.
+    stop_name: Option<String>,
     started: bool,
     finished: Option<StopReason>,
     model: Option<String>,
     refusal_category: Option<String>,
     tool_names: HashMap<String, String>,
     /// A `tool_use` block's input was not a JSON object: an error unless the message stops for
-    /// `max_tokens`, which cut it.
+    /// `max_tokens` or `refusal`, which cut it.
     cut_tool: bool,
+    /// The type of the stream's `error` event.
+    error: Option<String>,
+}
+
+/// Whether a stop for `reason` may cut a tool call's input mid-JSON: the call is dropped.
+fn cuts(reason: StopReason) -> bool {
+    matches!(reason, StopReason::MaxTokens | StopReason::Refusal)
 }
 
 fn malformed(what: &str) -> Failure {
@@ -108,12 +119,14 @@ impl Translator {
             open: None,
             usage: WireUsage::default(),
             stop: None,
+            stop_name: None,
             started: false,
             finished: None,
             model: None,
             refusal_category: None,
             tool_names: HashMap::new(),
             cut_tool: false,
+            error: None,
         }
     }
 
@@ -156,12 +169,14 @@ impl Translator {
             } => self.start_block(index, content_block, out)?,
             Event::ContentBlockDelta { index, delta } => self.delta(index, delta, out)?,
             Event::ContentBlockStop { index } => {
-                let Some((at, open)) = self.open.take() else {
-                    return Err(malformed("stop outside a block"));
+                // A block stays open on a failure, for `open_index`.
+                let Some((_, open)) = self.open.take_if(|(at, _)| *at == index) else {
+                    return Err(malformed(if self.open.is_some() {
+                        "stop for another block"
+                    } else {
+                        "stop outside a block"
+                    }));
                 };
-                if at != index {
-                    return Err(malformed("stop for another block"));
-                }
                 self.close(open, out);
             }
             Event::MessageDelta { delta, usage: u } => {
@@ -170,12 +185,13 @@ impl Translator {
                 if let Some(reason) = delta.stop_reason.as_deref() {
                     let stop = stop_reason(reason);
                     self.stop = Some(stop);
+                    self.stop_name = Some(reason.to_owned());
                     self.refusal_category = delta
                         .stop_details
                         .and_then(|d| d.category)
                         .filter(|c| stop == StopReason::Refusal && !c.is_empty());
                 }
-                if self.cut_tool && self.stop != Some(StopReason::MaxTokens) {
+                if self.cut_tool && !self.stop.is_some_and(cuts) {
                     return Err(malformed("tool input is not a JSON object"));
                 }
                 out.push(StreamEvent::Usage {
@@ -184,28 +200,35 @@ impl Translator {
             }
             Event::MessageStop => {
                 self.require_started()?;
-                if self.open.is_some() {
+                let stop = self.stop.unwrap_or(StopReason::End);
+                // The vendor may refuse in the middle of a block and leave it open: the turn is
+                // refused, and what the block held is dropped.
+                if self.open.is_some() && stop != StopReason::Refusal {
                     return Err(malformed("message_stop inside a block"));
                 }
-                let stop = self.stop.unwrap_or(StopReason::End);
-                if self.cut_tool && stop != StopReason::MaxTokens {
+                if self.cut_tool && !cuts(stop) {
                     return Err(malformed("tool input is not a JSON object"));
                 }
                 self.finished = Some(stop);
                 return Ok(Progress::Finished(stop));
             }
-            Event::Error { error } => return Err(classify_stream_error(&error, &self.limits)),
+            Event::Error { error } => {
+                let failure = classify_stream_error(&error, &self.limits);
+                self.error = Some(error.kind);
+                return Err(failure);
+            }
             Event::Ping | Event::Other => {}
         }
         Ok(Progress::Continue)
     }
 
-    /// How the stream ended once the vendor closed it.
+    /// How the stream ended once the vendor closed it: a `refusal` stands without `message_stop`.
     ///
     /// # Errors
     /// [`FailureKind::Unavailable`] when `message_stop` never arrived.
     pub fn finish(&self) -> Result<StopReason, Failure> {
         self.finished
+            .or(self.stop.filter(|s| *s == StopReason::Refusal))
             .ok_or_else(|| malformed("stream ended before message_stop"))
     }
 
@@ -222,6 +245,21 @@ impl Translator {
     /// The `stop_details.category` of a `refusal`; `None` for any other stop or a null category.
     pub fn refusal_category(&self) -> Option<&str> {
         self.refusal_category.as_deref()
+    }
+
+    /// The `stop_reason` of the last `message_delta` that had one, as the vendor named it.
+    pub fn vendor_stop(&self) -> Option<&str> {
+        self.stop_name.as_deref()
+    }
+
+    /// The type of the `error` event that failed the stream.
+    pub fn vendor_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// The index of the block that is open, also after the stream ended inside it.
+    pub fn open_index(&self) -> Option<u32> {
+        self.open.as_ref().map(|(at, _)| *at)
     }
 
     fn start_block(
@@ -393,6 +431,21 @@ pub struct Reader {
     parser: sse::Parser,
     frames: Vec<Frame>,
     translator: Translator,
+    events: EventTail,
+    /// The type of the block that started last.
+    block: String,
+}
+
+/// The type of the block a `content_block_start` starts, also one this crate skips.
+#[derive(Deserialize)]
+struct Started {
+    content_block: Typed,
+}
+
+#[derive(Deserialize)]
+struct Typed {
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 impl Reader {
@@ -402,6 +455,8 @@ impl Reader {
             parser: sse::Parser::default(),
             frames: Vec::new(),
             translator: Translator::new(vendor, limits),
+            events: EventTail::default(),
+            block: String::new(),
         }
     }
 
@@ -423,9 +478,17 @@ impl Reader {
             .map_err(|e| malformed(&e.to_string()))?;
         let mut progress = Progress::Continue;
         for frame in self.frames.drain(..) {
+            self.events.push(&frame.event);
             let Some(event) = decode(&frame)? else {
                 continue;
             };
+            if matches!(event, Event::ContentBlockStart { .. })
+                && self.translator.open_index().is_none()
+            {
+                self.block = serde_json::from_slice::<Started>(frame.data.as_bytes())
+                    .map(|s| s.content_block.kind)
+                    .unwrap_or_default();
+            }
             if let Progress::Finished(stop) = self.translator.push(event, out)? {
                 progress = Progress::Finished(stop);
             }
@@ -454,6 +517,32 @@ impl Reader {
     /// The refusal category; see [`Translator::refusal_category`].
     pub fn refusal_category(&self) -> Option<&str> {
         self.translator.refusal_category()
+    }
+
+    /// The vendor's stop reason; see [`Translator::vendor_stop`].
+    pub fn vendor_stop(&self) -> Option<&str> {
+        self.translator.vendor_stop()
+    }
+
+    /// Whether the vendor stopped the answer with a `refusal`, also before the stream's end.
+    pub fn refused(&self) -> bool {
+        self.translator.stop == Some(StopReason::Refusal)
+    }
+
+    /// The type of the stream's `error` event; see [`Translator::vendor_error`].
+    pub fn vendor_error(&self) -> Option<&str> {
+        self.translator.vendor_error()
+    }
+
+    /// Index and type of the block that is open, also after the stream ended inside it.
+    pub fn open_block(&self) -> Option<(u32, &str)> {
+        let at = self.translator.open_index()?;
+        Some((at, self.block.as_str()))
+    }
+
+    /// The types of the events read so far, up to the one that ended the stream.
+    pub fn events(&self) -> &EventTail {
+        &self.events
     }
 }
 
