@@ -632,8 +632,8 @@ one refresh did not cure, or an unusable credential file, does not pass by itsel
 lease report the gateway also sends `POST /v1/report {"login", "outcome": "http_401"}`, which
 makes the login `auth_dead` in `qbd`, so the next pick of the same turn skips it. A login that
 failed in a turn is never called again in that turn: after a token refresh that failed in
-transport, or a 401 of a credential that was replaced meanwhile, which leave no mark in `qbd`, the
-picks send `logins` without that login (the turn's
+transport, which marks nothing in `qbd`, and after a 401 or an unusable credential file, whose mark
+a credential written meanwhile clears, the picks send `logins` without that login (the turn's
 pool: the route's `logins`, else every login of the config, on a tagged turn the tag's among
 them) while any is left, and when a pick still returns a
 failed login, the lease is

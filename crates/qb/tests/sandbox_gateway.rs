@@ -328,10 +328,10 @@ fn a_credential_directory_replaced_under_the_sandbox_is_named_with_the_restart()
         let store = CredentialStore::new(Box::new(NoRefresh)).sandboxed(applied.bound);
         let login = &config.logins[0];
         let now = qb::server::unix_now();
-        assert!(store.load(login, now, false).is_ok(), "loads before");
+        assert!(store.load(login, now, None).is_ok(), "loads before");
         loaded.send(()).unwrap();
         reload.recv().unwrap();
-        store.load(login, now, false).map(|_| ())
+        store.load(login, now, None).map(|_| ())
     });
     replace.recv().unwrap();
     std::fs::remove_dir_all(&creds).unwrap();
