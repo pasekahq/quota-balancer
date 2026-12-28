@@ -40,7 +40,8 @@ pub fn float(v: f64) -> String {
 /// a 0600 temporary file in the same directory, fsync, rename, fsync of the directory.
 ///
 /// # Errors
-/// Any step failed; the temporary file is removed and `file` is unchanged.
+/// Any step failed; the temporary file is removed. `file` is unchanged, unless only the fsync of
+/// the directory failed: it then holds `bytes`, which a crash may still undo.
 pub fn write_atomic(file: &Path, bytes: &[u8]) -> io::Result<()> {
     let (dir, tmp) = temporary(file);
     let result = (|| {

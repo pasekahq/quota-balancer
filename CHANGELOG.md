@@ -39,6 +39,13 @@ made and verified is in [docs/release.md](docs/release.md).
   `function_call`, which the client's handler of the tool never saw.
 - `qb gateway`, Responses front: a function named like a hosted tool declared before it
   (`web_search`) is accepted. The request was refused as "declared twice".
+- `qb gateway`: a turn whose OAuth token was refused after another turn had already replaced it uses
+  the new token. It refreshed that one again, and left the login when the token endpoint refused.
+- `qb gateway`: a login whose key or token was replaced while a request was in flight is picked again
+  after a late 401 of the old one. It stayed `auth_dead` until a reload, a restart or a reset.
+- `qb gateway`: a client token rotation that fails only at the sync of the directory keeps the new
+  token, which is in the file, and the grace of the old one. The gateway answered 500 and refused
+  the token in the file.
 
 ## [0.7.1] - 2026-12-28
 

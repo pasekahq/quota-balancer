@@ -154,7 +154,15 @@ impl ClientTokens {
                 grace_file.display()
             ))
         })?;
-        if let Err(e) = write_atomic(file, token.as_bytes()) {
+        let written = write_atomic(file, token.as_bytes());
+        // A write can fail after it replaced the file; the token in the file then counts.
+        let replaced = written.is_err() && read_token(file).is_ok_and(|now| now == hash);
+        if let (Err(e), true) = (&written, replaced) {
+            log::warn(&format!(
+                "gateway: the token file {} holds the new token, but may lose it in a crash: {e}",
+                file.display()
+            ));
+        } else if let Err(e) = written {
             let live: Vec<Previous> = self
                 .previous
                 .iter()

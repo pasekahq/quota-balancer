@@ -632,7 +632,8 @@ one refresh did not cure, or an unusable credential file, does not pass by itsel
 lease report the gateway also sends `POST /v1/report {"login", "outcome": "http_401"}`, which
 makes the login `auth_dead` in `qbd`, so the next pick of the same turn skips it. A login that
 failed in a turn is never called again in that turn: after a token refresh that failed in
-transport, which marks nothing in `qbd`, the picks send `logins` without that login (the turn's
+transport, which marks nothing in `qbd`, and after a 401 or an unusable credential file, whose mark
+a credential written meanwhile clears, the picks send `logins` without that login (the turn's
 pool: the route's `logins`, else every login of the config, on a tagged turn the tag's among
 them) while any is left, and when a pick still returns a
 failed login, the lease is
@@ -650,7 +651,8 @@ connection back); after each reload, of each login whose fingerprint differs fro
 `qbd` took, that last one first and then the new one; and after a
 [key replacement](#post-v1modelloginsnamekey) or a
 [sign-in](#post-v1modelloginsnameoauthstart-and-oauthcode) wrote a login's file, the old file's
-and then the new file's. A mark set without a fingerprint takes the first of the two and the
+and then the new file's; and after a 401 report, of the login's file when it is no longer the one
+the report names. A mark set without a fingerprint takes the first of the two and the
 second clears it. So a login
 marked `auth_dead` comes back once its credential file changes: a new key, a new sign-in,
 `qb login`, `qb login import`, or an edited or `chmod`ed file followed by a reload or a restart
@@ -906,7 +908,9 @@ The previous token stays accepted until `grace_until`, the time of the rotation 
 
 `token_sha256_prefix` is the first 12 hex characters of the new token's SHA-256. An unknown
 name is 404 `bad_request`, a client with `token_sha256` 409 `bad_request`. A file that cannot be
-written is 500 `unavailable`: the token file and the accepted tokens stay as they were.
+written is 500 `unavailable`: the token file and the accepted tokens stay as they were. When only
+the sync of the directory fails after the token file was replaced, the new token counts: the
+answer is 200, and the gateway logs a warning.
 
 ### `POST /v1/model/logins/{name}/key`
 

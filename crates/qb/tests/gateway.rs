@@ -9096,6 +9096,31 @@ fn a_failed_token_write_keeps_the_file_and_the_accepted_tokens() {
 }
 
 #[test]
+fn a_rotation_that_fails_after_it_replaced_the_token_file_counts() {
+    let f = rotating_rig(3600, FILE_TOKEN);
+    let dir = f.token_file.parent().unwrap();
+    // The rename works, and opening the directory for its sync does not.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::read_dir(dir).is_ok() {
+        // Running as root: directory modes do not bind, nothing to check.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let mut answer = None;
+    stderr_until("may lose it in a crash", || {
+        answer = Some(rotated(&f.r.gw, &f.token_file));
+    });
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (answer, token) = answer.unwrap();
+    assert_ne!(token, FILE_TOKEN);
+    assert_eq!(answer.token_sha256_prefix, sha256_hex(&token)[..12]);
+    let statuses = || (turn_status(f.addr, &token), turn_status(f.addr, FILE_TOKEN));
+    assert_eq!(statuses(), (200, 200), "the old one within its grace");
+    assert_eq!(call(&f.r.gw, "POST", paths::MODEL_RELOAD, "").0, 200);
+    assert_eq!(statuses(), (200, 200), "after a reload");
+}
+
+#[test]
 fn an_empty_or_unreadable_token_file_fails_start_and_is_refused_on_reload() {
     let f = rotating_rig(3600, FILE_TOKEN);
     std::fs::write(&f.token_file, "\n").unwrap();
@@ -10156,31 +10181,21 @@ fn a_key_login_killed_by_a_401_is_picked_again_once_its_key_is_replaced() {
 }
 
 #[test]
-fn a_401_marks_the_credential_the_attempt_sent_not_one_written_meanwhile() {
+fn a_late_401_of_a_replaced_credential_leaves_the_login_alive() {
     let r = rig();
     let file = r.dir.join("creds/login-1.json");
-    r.fake.script(
-        "login-1",
-        Script::Replaced(file.clone(), api_key("test-token-new")),
-    );
+    r.fake
+        .script("login-1", Script::Replaced(file, api_key("test-token-new")));
     let (_, _, events) = turn(&r.gw, &turn_body("turn-1"));
-    assert_eq!(kinds(&events)[0], "route login-2");
-    assert_eq!(status_of(&state(&r.qbd), "login-1"), LoginStatus::AuthDead);
-    // A gateway that starts afresh knows only the new file, and that one never failed.
-    let text = std::fs::read_to_string(config_file(&r.gw)).unwrap();
-    std::fs::remove_file(&r.gw).unwrap();
-    let fake = Arc::new(Fake::default());
-    let gw = serve_gateway(
-        &text,
-        vec![(Api::Anthropic, Box::new(Shared(Arc::clone(&fake))))],
-        Box::new(Counting(Arc::new(AtomicUsize::new(0)))),
-        own_uid(),
-        None,
+    assert_eq!(kinds(&events)[0], "route login-2", "not again in this turn");
+    assert_eq!(
+        status_of(&state(&r.qbd), "login-1"),
+        LoginStatus::Unknown,
+        "no mark stays"
     );
-    until_alive(&r.qbd, "login-1");
-    let (_, _, events) = turn(&gw, &turn_body("turn-2"));
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-2"));
     assert_eq!(kinds(&events), ["route login-1", "text_delta", "stop End"]);
-    assert_eq!(fake.calls()[0].1, "test-token-new");
+    assert_eq!(login_1_secrets(&r), ["test-token-1", "test-token-new"]);
 }
 
 #[test]

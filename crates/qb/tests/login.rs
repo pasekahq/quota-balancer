@@ -565,7 +565,7 @@ fn the_gateway_serves_the_credential_a_sign_in_wrote() {
         .unwrap();
     let store = CredentialStore::new(Box::new(OauthRefresher::new()));
     let login = load_login(&s.config, "login-chatgpt").unwrap();
-    let loaded = store.load(&login, qb::server::unix_now(), false).unwrap();
+    let loaded = store.load(&login, qb::server::unix_now(), None).unwrap();
     let Credential::ChatgptOauth {
         access_token,
         account_id,

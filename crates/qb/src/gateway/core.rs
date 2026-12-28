@@ -257,8 +257,9 @@ fn retryable(class: ErrorClass) -> bool {
 }
 
 /// The logins a pick may land on: `route`'s, or every login of `config`, without those that
-/// `failed` in this turn while qbd holds no mark that keeps its picks off them (a token
-/// endpoint that timed out); `route`'s as they stand when none failed or none would be left.
+/// `failed` in this turn while qbd may hold no mark that keeps its picks off them (a token
+/// endpoint that timed out, a mark that another credential cleared); `route`'s as they stand when none
+/// failed or none would be left.
 fn untried_logins(
     route: Option<&[String]>,
     config: &GatewayConfig,
@@ -486,8 +487,8 @@ struct Progress {
     tried: Vec<Attempt>,
     /// Logins that failed in this turn; they are not tried again.
     failed: Vec<String>,
-    /// The logins of `failed` that qbd holds no mark of, whose token endpoint failed: the
-    /// picks after leave them out.
+    /// The logins of `failed` that qbd may hold no mark of, because their token endpoint failed or
+    /// another credential in their file cleared it: the picks after leave them out.
     unmarked: Vec<String>,
     /// Vendor to avoid after a vendor-scoped failure; set at most once per turn.
     avoid: Option<String>,
@@ -731,7 +732,7 @@ impl Gateway {
         login: &GatewayLogin,
         now: u64,
     ) -> Result<Credential, CredError> {
-        self.store.load(login, now, false)
+        self.store.load(login, now, None)
     }
 
     /// The current hashes of the `token_file` clients.
@@ -1619,6 +1620,19 @@ impl Gateway {
         })
     }
 
+    /// The credential of `entry` at `now`, another than the one the vendor just `rejected`, which
+    /// is taken and zeroized before the next request.
+    fn load(
+        &self,
+        entry: &GatewayLogin,
+        now: u64,
+        rejected: &mut Option<Credential>,
+    ) -> Result<Credential, CredError> {
+        let rejected = rejected.take();
+        self.store
+            .load(entry, now, rejected.as_ref().map(Credential::secret))
+    }
+
     /// One pick and, when it runs, the adapter call; again after a 401 and a token refresh, and on
     /// the version before when a model family's version refuses the turn.
     fn attempt(
@@ -1659,10 +1673,11 @@ impl Gateway {
         // The version that refused the turn, and its failure, while the one before it runs.
         let mut refused: Option<(String, Failure)> = None;
         let mut refreshed = false;
-        let mut force = false;
+        // The credential the vendor rejected, while the turn runs again on another one.
+        let mut rejected: Option<Credential> = None;
         let started = Instant::now();
         loop {
-            let loaded = self.store.load(entry, now, std::mem::take(&mut force));
+            let loaded = self.load(entry, now, &mut rejected);
             // After the load, which may have refreshed the file, and before the request, so a 401
             // blames the credential this attempt sends and not a file replaced meanwhile.
             let fingerprint = creds::fingerprint(&entry.credentials);
@@ -1709,7 +1724,6 @@ impl Gateway {
             );
             relay.trace = trace;
             let mut result = result.map_err(|f| redact(f, &credential));
-            drop(credential);
             turn.cancel.clear();
             let refresh = !refreshed
                 && !relay.emitted
@@ -1717,9 +1731,10 @@ impl Gateway {
                 && stale_token(&result, entry.kind);
             if refresh {
                 refreshed = true;
-                force = true;
+                rejected = Some(credential);
                 continue;
             }
+            drop(credential);
             if let Some(family) = family {
                 let open = !relay.emitted && !turn.cancel.is_cancelled();
                 match self.versioned(served, family, &mut attempt, refused.take(), result, open) {
@@ -1754,8 +1769,8 @@ impl Gateway {
             // retryable when there is none.
             self.report(lease, Outcome::Error, Vec::new());
             attempt.class = ErrorClass::Unavailable;
-            progress.unmarked.push(login.clone());
         }
+        progress.unmarked.push(login.clone());
         progress.tried.push(attempt);
         progress.failed.push(login);
         Next::Retry
@@ -1898,6 +1913,7 @@ impl Gateway {
             if login_scoped(failure.kind) {
                 if failure.kind == FailureKind::Auth {
                     self.report_dead(&login, &relay.fingerprint);
+                    progress.unmarked.push(login.clone());
                 }
                 progress.failed.push(login);
                 return Next::Retry;
@@ -2477,6 +2493,7 @@ impl Gateway {
             credential: Some(fp.to_owned()),
         });
         self.took(took, login, fp);
+        self.announce_newer(login, fp);
     }
 
     /// Remembers that qbd holds `fp` for `login`, when it `took` a report of it: a refresh by
@@ -2503,6 +2520,21 @@ impl Gateway {
             credential: Some(fp.to_owned()),
         });
         self.took(took, login, fp);
+        self.announce_newer(login, fp);
+    }
+
+    /// After an `http_401` of the credential of fingerprint `fp`: announces the one in the file
+    /// of `login` when it is another by now. It was replaced while the attempt ran, so its own
+    /// announcement came before this report, and the mark of the old one would stay.
+    fn announce_newer(&self, login: &str, fp: &str) {
+        let config = self.config();
+        let Some(entry) = config.login(login) else {
+            return;
+        };
+        let now = creds::fingerprint(&entry.credentials);
+        if now != fp {
+            self.announce(login, &now);
+        }
     }
 
     /// Reports that the credential file of `login`, of fingerprint `fp`, is unusable: an
