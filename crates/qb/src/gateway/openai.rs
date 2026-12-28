@@ -173,11 +173,9 @@ pub(super) fn responses_turn(
     drop(body);
     let vendor = &front.vendor;
     let answer = if req.stream {
-        Answer::Stream(
-            responses::SseEncoder::new(&id, &req.model, now, vendor).tools(&req.turn.tools),
-        )
+        Answer::Stream(responses::SseEncoder::new(&id, &req.model, now, vendor).tools(&req.turn))
     } else {
-        Answer::Body(responses::Assembler::new(&id, &req.model, now, vendor).tools(&req.turn.tools))
+        Answer::Body(responses::Assembler::new(&id, &req.model, now, vendor).tools(&req.turn))
     };
     answer::serve(
         stream,

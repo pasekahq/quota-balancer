@@ -518,7 +518,7 @@ fn calls_of_custom_and_tool_search_tools_stream_as_their_own_items() {
             model: None,
         },
     ];
-    let mut enc = SseEncoder::new("test1", "gpt-5.5", NOW, VENDOR).tools(&req.turn.tools);
+    let mut enc = SseEncoder::new("test1", "gpt-5.5", NOW, VENDOR).tools(&req.turn);
     let mut bytes = Vec::new();
     for e in &events {
         bytes.extend(enc.push(e));
@@ -538,12 +538,90 @@ fn calls_of_custom_and_tool_search_tools_stream_as_their_own_items() {
     assert_eq!(output[2]["type"], "function_call");
     assert_eq!(output[2]["arguments"], r#"{"cmd":"ls"}"#);
 
-    let mut asm = Assembler::new("test1", "gpt-5.5", NOW, VENDOR).tools(&req.turn.tools);
+    let mut asm = Assembler::new("test1", "gpt-5.5", NOW, VENDOR).tools(&req.turn);
     for e in &events {
         asm.push(e);
     }
     let obj = serde_json::to_value(asm.finish().expect("object")).expect("json");
     assert_eq!(&obj["output"], &last["output"]);
+}
+
+#[test]
+fn calls_of_a_custom_tool_a_search_loaded_are_custom_tool_calls() {
+    let body = json!({"model": "gpt-chat",
+    "tools": [{"type": "tool_search", "execution": "client"}, {"type": "function", "name": "both"}],
+    "input": [
+        {"role": "user", "content": "draw"},
+        {"type": "tool_search_call", "execution": "client", "call_id": "call_s", "arguments": {"query": "draw"}},
+        {"type": "tool_search_output", "execution": "client", "call_id": "call_s", "tools": [
+            {"type": "custom", "name": "sketch"},
+            {"type": "custom", "name": "both"},
+            {"type": "function", "name": "list"},
+            {"type": "namespace", "name": "art", "tools": [{"type": "custom", "name": "paint"}]}
+        ]}
+    ]});
+    let req = decode(&body).expect("decodes");
+    let mut asm = Assembler::new("test1", "gpt-5.5", NOW, VENDOR).tools(&req.turn);
+    for name in ["sketch", "art/paint", "list", "both"] {
+        asm.push(&StreamEvent::ToolCall {
+            tool_call: ToolCall {
+                id: name.into(),
+                name: name.into(),
+                input: common::object(json!({"input": "a cat"})),
+            },
+        });
+    }
+    asm.push(&StreamEvent::Stop {
+        reason: StopReason::ToolUse,
+        refusal_category: None,
+        model: None,
+    });
+    let obj = serde_json::to_value(asm.finish().expect("object")).expect("json");
+    let kinds: Vec<_> = obj["output"]
+        .as_array()
+        .expect("output")
+        .iter()
+        .map(|i| i["type"].as_str().expect("type"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "custom_tool_call",
+            "custom_tool_call",
+            "function_call",
+            "function_call"
+        ]
+    );
+    assert_eq!(obj["output"][0]["input"], "a cat");
+    assert_eq!(obj["output"][1]["namespace"], "art");
+}
+
+#[test]
+fn a_function_may_have_the_label_of_a_hosted_tool() {
+    let hosted = json!({"type": "web_search"});
+    let function = json!({"type": "function", "name": "web_search"});
+    for tools in [
+        json!([hosted, function, {"type": "custom", "name": "web_search_2"}]),
+        json!([function, {"type": "custom", "name": "web_search_2"}, hosted]),
+    ] {
+        let body = json!({"model": "gpt-chat", "input": "hi", "tools": tools});
+        let req = decode(&body).expect("decodes");
+        let mut names: Vec<_> = req
+            .turn
+            .tools
+            .iter()
+            .map(|t| (t.native.is_some(), t.name.as_str()))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                (false, "web_search"),
+                (true, "web_search_2"),
+                (true, "web_search_3")
+            ]
+        );
+    }
 }
 
 /// A tool a client-run tool search loaded inside a namespace is called by namespace and name;

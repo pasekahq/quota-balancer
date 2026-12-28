@@ -154,6 +154,50 @@ fn error_type(body: &[u8]) -> Option<String> {
     name("type").or_else(|| name("code")).map(Trace::name)
 }
 
+/// The error object that the start of a longer JSON body shows: its `type`, `code` and `message`
+/// as far as they arrived. A cut body does not parse, and searching its text for the words of a
+/// limit would also find them in a request the vendor quotes. `None` for a body that is whole
+/// or no JSON object.
+fn cut_error(body: &[u8]) -> Option<Vec<u8>> {
+    if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(body);
+    let text = text.trim_start().strip_prefix('{')?;
+    let object = value_of(text, "error")
+        .and_then(|v| v.strip_prefix('{'))
+        .unwrap_or(text);
+    let mut error = serde_json::Map::new();
+    for key in ["type", "code", "message"] {
+        let Some(value) = value_of(object, key).filter(|v| v.starts_with('"')) else {
+            continue;
+        };
+        let whole = serde_json::Deserializer::from_str(value)
+            .into_iter::<String>()
+            .next();
+        let value = match whole {
+            Some(Ok(value)) => value,
+            _ => value[1..].to_owned(),
+        };
+        error.insert(key.to_owned(), value.into());
+    }
+    Some(
+        serde_json::json!({ "type": "error", "error": error })
+            .to_string()
+            .into_bytes(),
+    )
+}
+
+/// The JSON text from the value of the first `key` on. A quote inside a string is escaped, so
+/// only a key matches.
+fn value_of<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let key = format!("\"{key}\"");
+    json.match_indices(&key).find_map(|(at, _)| {
+        let rest = json[at + key.len()..].trim_start().strip_prefix(':')?;
+        Some(rest.trim_start())
+    })
+}
+
 /// One upstream request: the URL, every header but the secret, and the body.
 pub(super) struct Request<'a> {
     pub(super) url: &'a str,
@@ -292,21 +336,28 @@ impl Answer {
     }
 
     /// The first 64 KiB of the body of an error or another short answer; empty when it cannot
-    /// be read.
+    /// be read. Of a longer JSON error only the error itself is kept, see [`cut_error`].
     ///
     /// # Errors
     /// The turn was cancelled while reading.
     pub(super) fn short_body(&mut self, cancel: &CancelToken) -> Result<Vec<u8>, Failure> {
-        let body = self
+        let mut body = Vec::new();
+        let read = self
             .response
             .body_mut()
-            .with_config()
-            .limit(MAX_SHORT_BODY)
-            .read_to_vec();
+            .as_reader()
+            .take(MAX_SHORT_BODY)
+            .read_to_end(&mut body);
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        Ok(body.unwrap_or_default())
+        if read.is_err() {
+            return Ok(Vec::new());
+        }
+        if self.status != 200 && body.len() as u64 == MAX_SHORT_BODY {
+            return Ok(cut_error(&body).unwrap_or(body));
+        }
+        Ok(body)
     }
 
     /// [`Self::short_body`] of an error answer, whose type `trace` gets.
@@ -394,5 +445,68 @@ mod tests {
         let found = OnCaller::default().resolve(&uri, &attempt_config(), spent);
         let at = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
         assert_eq!(found.unwrap().to_vec(), [at]);
+    }
+
+    fn short_body(status: u16, body: &str) -> String {
+        let response = ureq::http::Response::builder()
+            .status(status)
+            .body(ureq::Body::builder().data(body))
+            .unwrap();
+        let mut answer = Answer {
+            status,
+            headers: Vec::new(),
+            response,
+        };
+        String::from_utf8(answer.short_body(&CancelToken::new()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_longer_error_body_is_cut_not_dropped() {
+        for len in [65_536, 65_537, 200_000] {
+            let body = "x".repeat(len);
+            assert_eq!(short_body(502, &body), "x".repeat(65_536), "{len}");
+        }
+    }
+
+    #[test]
+    fn a_cut_json_error_keeps_its_reason_and_not_the_quoted_request() {
+        use qb_openai::limits;
+        let quoted = "the usage limit \\\"message\\\": \\\"no\\\" ".repeat(4000);
+        let long = [
+            format!(
+                r#"{{"error": {{"message": "This model's maximum context length is 9 \"tokens\".", "type": "invalid_request_error", "code": null, "input": "{quoted}"}}}}"#
+            ),
+            format!(
+                r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"prompt is too long: {quoted}"}}}}"#
+            ),
+        ];
+        for body in &long {
+            let kept = short_body(400, body);
+            for kind in [
+                limits::classify_response(400, &[], kept.as_bytes(), 0).kind,
+                limits::classify_chat_response(400, &[], kept.as_bytes(), 0).kind,
+            ] {
+                assert_eq!(kind, limits::FailureKind::ContextTooLong, "{kept:.200}");
+            }
+            let kind = qb_anthropic::limits::classify_response(400, &[], kept.as_bytes()).kind;
+            assert_eq!(kind, qb_anthropic::limits::FailureKind::ContextTooLong);
+            assert_eq!(
+                error_type(kept.as_bytes()).as_deref(),
+                Some("invalid_request_error")
+            );
+        }
+        assert!(short_body(400, &long[0]).contains(r#"is 9 \"tokens\"."#));
+
+        // No reason of its own: the words in the quoted request classify nothing.
+        let body =
+            format!(r#"{{"detail":[{{"type":"missing","msg":"required","input":"{quoted}"}}]}}"#);
+        let kept = short_body(400, &body);
+        let kind = limits::classify_response(400, &[], kept.as_bytes(), 0).kind;
+        assert_eq!(kind, limits::FailureKind::BadRequest);
+
+        // An answer that is no error, and a whole body, stay as they are.
+        let whole = r#"{"error":{"message":"no"},"id":1}"#;
+        assert_eq!(short_body(400, whole), whole);
+        assert_eq!(short_body(200, &long[0]), long[0][..65_536]);
     }
 }
