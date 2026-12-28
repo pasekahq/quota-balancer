@@ -13,6 +13,7 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use zeroize::Zeroizing;
 
 use crate::config::{AgentConfig, Kind};
+use crate::sandbox::ResolverFiles;
 use crate::{client, log, server};
 
 /// First wait before reconnecting to an unreachable daemon; it doubles up to [`RECONNECT_MAX`].
@@ -337,17 +338,28 @@ pub fn result(
     out
 }
 
-/// Answers probe jobs of the daemon at `socket` forever, reconnecting with a doubling wait
-/// from [`RECONNECT_INITIAL`] to [`RECONNECT_MAX`] when it is unreachable or refuses.
+/// Answers probe jobs of the daemon at `socket`, reconnecting with a doubling wait from
+/// [`RECONNECT_INITIAL`] to [`RECONNECT_MAX`] when it is unreachable or refuses. Returns, with
+/// the reason, only once a file of `resolver` was replaced: the sandbox cannot read the new
+/// file, so every name lookup would fail until the service manager starts the agent again.
 pub fn run(
     socket: &Path,
     bearer: Option<&str>,
     config: &AgentConfig,
+    resolver: &ResolverFiles,
     fetcher: &mut impl Fetcher,
-) -> ! {
+) -> String {
     let mut wait = RECONNECT_INITIAL;
     loop {
-        match answer_one(socket, bearer, config, fetcher) {
+        if let Some(path) = resolver.replaced() {
+            return format!(
+                "agent: {} was replaced after the sandbox bound it, which cannot read the new \
+                 file, so name lookups fail; stopping so that the service manager starts the \
+                 agent again with the new file",
+                path.display()
+            );
+        }
+        match answer_one(socket, bearer, config, resolver, fetcher) {
             Ok(()) => wait = RECONNECT_INITIAL,
             Err(e) => {
                 log::warn(&format!(
@@ -361,11 +373,13 @@ pub fn run(
     }
 }
 
-/// Waits for one job, probes and posts the result.
+/// Waits for one job, probes and posts the result; the probe fails without a request once a
+/// file of `resolver` was replaced, which may happen during the wait.
 fn answer_one(
     socket: &Path,
     bearer: Option<&str>,
     config: &AgentConfig,
+    resolver: &ResolverFiles,
     fetcher: &mut impl Fetcher,
 ) -> Result<(), String> {
     let next = AgentNextRequest {
@@ -388,7 +402,10 @@ fn answer_one(
         .iter()
         .find(|l| l.name == job.login)
         .ok_or_else(|| format!("job for unlisted login `{}`", job.login))?;
-    let answer = fetcher.fetch(&login.name, login.kind, &login.credentials);
+    let answer = match resolver.replaced() {
+        Some(path) => Err(format!("{} was replaced", path.display())),
+        None => fetcher.fetch(&login.name, login.kind, &login.credentials),
+    };
     let result = result(&job, login.kind, answer, server::unix_now());
     let body = serde_json::to_vec(&result).map_err(|e| e.to_string())?;
     let (status, resp) = client::call(socket, "POST", paths::AGENT_RESULT, Some(&body), bearer)
@@ -406,13 +423,68 @@ fn answer_one(
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::os::unix::net::UnixListener;
 
     use ureq::Timeout;
     use ureq::unversioned::transport::time;
 
     use super::*;
+    use crate::http;
 
     const NOW: u64 = 1_800_000_000;
+
+    /// Counts the probes it is asked for.
+    struct Counting(u32);
+
+    impl Fetcher for Counting {
+        fn fetch(&mut self, _: &str, _: Kind, _: &Path) -> Result<Fetched, String> {
+            self.0 += 1;
+            Err("no network in this test".into())
+        }
+    }
+
+    #[test]
+    fn a_replaced_resolver_file_stops_the_agent_before_its_next_probe() {
+        let dir = crate::testdir::new("agent-resolver");
+        let (sock, conf) = (dir.join("qb.sock"), dir.join("resolv.conf"));
+        std::fs::write(&conf, "nameserver 192.0.2.1\n").unwrap();
+        let resolver = ResolverFiles::bound_now(&[&conf]);
+        let config = crate::config::parse_agent(
+            Path::new("agent.toml"),
+            "[[logins]]\nname = \"login-1\"\nkind = \"claude\"\ncredentials = \"unused\"\n",
+        )
+        .unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        // A daemon with a job for each `next`; the file is replaced while the second one waits.
+        let daemon = std::thread::spawn(move || {
+            let mut results = Vec::new();
+            for replace in [false, true] {
+                let (mut next, _) = listener.accept().unwrap();
+                http::read_request(&mut next, &mut Vec::new()).unwrap();
+                if replace {
+                    let new = dir.join("resolv.conf.new");
+                    std::fs::write(&new, "nameserver 192.0.2.2\n").unwrap();
+                    std::fs::rename(&new, &conf).unwrap();
+                }
+                let job = br#"{"probe_id":"p-1","login":"login-1"}"#;
+                http::write_response(&mut next, 200, job).unwrap();
+                // The client reads an answer to the end of its connection.
+                drop(next);
+                let (mut result, _) = listener.accept().unwrap();
+                let req = http::read_request(&mut result, &mut Vec::new()).unwrap();
+                results.push(serde_json::from_slice::<AgentResultRequest>(&req.body).unwrap());
+                http::write_response(&mut result, 200, b"{}").unwrap();
+            }
+            results
+        });
+        let mut fetcher = Counting(0);
+        let why = run(&sock, None, &config, &resolver, &mut fetcher);
+        assert!(why.contains("resolv.conf was replaced"), "{why}");
+        assert_eq!(fetcher.0, 1, "only the probe before the replacement");
+        let results = daemon.join().unwrap();
+        assert!(results.iter().all(|r| r.outcome == ProbeOutcome::Error));
+        assert_eq!(results.len(), 2, "the waiting job is answered");
+    }
 
     #[test]
     fn a_lookup_ends_on_the_calling_thread_with_no_time_left() {

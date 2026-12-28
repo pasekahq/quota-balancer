@@ -1780,7 +1780,8 @@ fn spawn_agent(sock: &Path, bearer: Option<&'static str>, fetcher: TestFetcher) 
     .unwrap();
     let sock = sock.to_owned();
     let mut fetcher = fetcher;
-    std::thread::spawn(move || qb::agent::run(&sock, bearer, &config, &mut fetcher));
+    let resolver = qb::sandbox::ResolverFiles::default();
+    std::thread::spawn(move || qb::agent::run(&sock, bearer, &config, &resolver, &mut fetcher));
 }
 
 #[test]

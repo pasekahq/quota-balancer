@@ -64,7 +64,7 @@ pub struct ResolverFiles {
 impl ResolverFiles {
     /// The files at `paths` as they are now, watched; for tests of the replacement check.
     #[cfg(test)]
-    fn bound_now(paths: &[&Path]) -> Self {
+    pub(crate) fn bound_now(paths: &[&Path]) -> Self {
         let events = watch_dirs(paths, &mut Vec::new());
         let bound = paths
             .iter()
@@ -138,17 +138,16 @@ impl Bound {
 /// Makes the process non-dumpable, then restricts the calling thread and the threads it starts
 /// with landlock: read-only beneath each login's credential directory and
 /// [`RESOLVER_FILES`], and TCP connect to [`HTTPS_PORT`] only.
-/// Returns what differs from that ruleset, empty when it is enforced as described.
 ///
 /// # Errors
 /// The dumpable flag cannot be cleared.
-pub fn harden(config: &AgentConfig) -> Result<Vec<String>, String> {
+pub fn harden(config: &AgentConfig) -> Result<Confined, String> {
     let files: Vec<&Path> = config
         .logins
         .iter()
         .map(|l| l.credentials.as_path())
         .collect();
-    confine(&files, false, &[], None, true).map(|c| c.gaps)
+    confine(&files, false, &[], None, true)
 }
 
 /// [`harden`] for `qb gateway`: beneath the directory of each of [`gateway_files`] also write
