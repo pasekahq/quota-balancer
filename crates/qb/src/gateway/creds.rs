@@ -302,9 +302,12 @@ impl CredentialStore {
         if let Some(pair) = &unsaved {
             own_fields(file, &stored)?;
             let account_id = account(file, &stored)?;
-            // The error does not say whether the file was replaced, so it is read again.
-            let _ = pair.write(file, stored.kind, account_id.as_deref().map(String::as_str));
+            let account_id = account_id.as_deref().map(String::as_str);
+            if pair.write(file, stored.kind, account_id).is_ok() {
+                self.set_unsaved(file, None);
+            }
         }
+        // Read again also after a failed write: it can fail after it replaced the file.
         let (stored, unsaved) = self.stored(file)?;
         if unsaved.is_none() {
             self.set_unsaved(file, None);
@@ -1050,6 +1053,24 @@ mod tests {
             assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-2");
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
+    }
+
+    #[test]
+    fn a_retry_that_fails_after_it_replaced_the_file_loses_no_later_pair() {
+        let Some((s, f, calls)) = closing("unsaved-renamed") else {
+            return;
+        };
+        let dir = f.parent().unwrap();
+        let login = entry("login-1", &f, KIND);
+        assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-1");
+        // The rename works, and opening the directory for its sync does not.
+        chmod(dir, 0o300);
+        assert_eq!(s.load(&login, NOW, true).unwrap().secret(), "access-2");
+        chmod(dir, 0o700);
+        let stored = std::fs::read_to_string(&f).unwrap();
+        assert!(stored.contains(r#""access-1""#), "only the retry wrote");
+        assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
