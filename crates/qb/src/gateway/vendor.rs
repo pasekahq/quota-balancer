@@ -155,13 +155,15 @@ fn error_type(body: &[u8]) -> Option<String> {
 }
 
 /// A JSON `body` cut at its end, closed there: the string it stopped in ends, or the part after
-/// the last whole value goes, and every open object and array ends. It then classifies like a
-/// short body, by its error's fields and not by any words in it. `None` for a body that needs no
-/// closing or is not JSON.
+/// the last whole value goes, and every open object and array ends. A classifier then reads its
+/// error's fields as in a short body. `None` for a body that needs no closing or is not JSON.
 fn closed(body: &[u8]) -> Option<Vec<u8>> {
     let valid = |json: &str| serde_json::from_str::<serde_json::Value>(json).is_ok();
     let text = String::from_utf8_lossy(body);
-    if !text.trim_start().starts_with(['{', '[']) || valid(&text) {
+    // Plain text can start with a bracket too, as in `[400] too long`.
+    let start = text.trim_start();
+    let list = start.strip_prefix('[').map(str::trim_start);
+    if !(start.starts_with('{') || list.is_some_and(|l| l.starts_with('{'))) || valid(&text) {
         return None;
     }
     let mut open = Vec::new();
@@ -187,8 +189,10 @@ fn closed(body: &[u8]) -> Option<Vec<u8>> {
     let end: String = open.iter().rev().collect();
     // The cut can be inside an escape, of up to 12 characters for a surrogate pair.
     let ends = std::iter::once(text.len()).chain(text.char_indices().rev().map(|(at, _)| at));
+    let after_string = (!string && text.ends_with('"')).then(|| format!("{text}{end}"));
     ends.take(if string { 13 } else { 0 })
         .map(|at| format!("{}\"{end}", &text[..at]))
+        .chain(after_string)
         .chain(std::iter::once_with(|| format!("{}{end}", &text[..whole])))
         .find(|json| valid(json))
         .map(String::into_bytes)
@@ -482,6 +486,7 @@ mod tests {
         let reasons = [
             r#"{"error": {"message": "maximum context length is \"9\"", "type": "invalid_request_error", "input": "@"}}"#,
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: @"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"prompt is too long","input":"@"},"type":"error"}"#,
             r#"{"error":{"type":"invalid_request_error","details":[{"message":"inner"}],"message":"prompt is too long","x":["@"]}}"#,
             r#"{"detail":"prompt is too long: @"}"#,
             r#"{"error":"prompt is too long: @"}"#,
@@ -497,6 +502,9 @@ mod tests {
         let long = kinds(&no_reason.replace('@', &quoted.repeat(4000)));
         assert_eq!(long.0, openai::FailureKind::BadRequest);
         assert_eq!(long.1, openai::FailureKind::BadRequest);
+        let other = r#"{"error":{"type":"invalid_request_error","message":"bad field","input":"@"},"type":"error"}"#;
+        let long = kinds(&other.replace('@', &quoted.repeat(4000)));
+        assert_eq!(long.2, anthropic::FailureKind::BadRequest);
 
         let ok = format!(r#"{{"data":"{}"}}"#, "x".repeat(70_000));
         assert_eq!(short_body(200, &ok), ok[..65_536]);
@@ -514,7 +522,9 @@ mod tests {
         let cut = whole.find("ude00").unwrap();
         let kept = closed(&whole.as_bytes()[..cut]).unwrap();
         assert_eq!(kept, r#" {"a": [1, {"b": "é\"\\ "}]}"#.as_bytes());
-        for body in [whole, "<html>[", "", "{]", "7"] {
+        assert_eq!(closed(br#"{"detail":"no""#).unwrap(), br#"{"detail":"no"}"#);
+        assert_eq!(closed(br#"[{"a":1},{"b"#).unwrap(), br#"[{"a":1},{}]"#);
+        for body in [whole, "<html>[", "", "{]", "7", "[400] too long"] {
             assert_eq!(closed(body.as_bytes()), None, "{body}");
         }
     }

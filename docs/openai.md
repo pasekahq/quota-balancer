@@ -300,7 +300,7 @@ carries no `reasoning`, no effort and no `include`. The stream's event bound is
 ends with the stop reason and the windows of `limits::rate_limits`, read with the gateway's clock;
 any other status reads up to 64 KiB of the body and ends with `limits::classify_response`, whose
 usage limit already carries its limiting window at 1.0. A longer JSON body is
-closed where it was cut and classifies like a short one.
+closed where it was cut, so that its error's fields are read as in a short one.
 
 Every login of `api = "chat_completions"`, an `api_key` login, runs through `chat_upstream` in
 `crates/qb/src/gateway/chat_upstream.rs` over the same transport; any other credential is an
