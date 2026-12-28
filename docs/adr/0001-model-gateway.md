@@ -146,10 +146,12 @@ There is no async runtime: the gateway uses std threads and blocking I/O.
 - The main thread polls the listeners only and sleeps without a timeout when idle. Each
   accepted connection gets its own thread with a fixed small stack, which reads the request
   under a deadline, serves it and closes the connection.
-- At most `max_turns` turns run at once (config, default 4, at most 16); a turn beyond the cap
-  is answered 429 before any pick. Two more threads are reserved for routes, cancel and health,
-  so cancel is served while turns are at the cap; anything beyond is answered 429 by the main
-  thread.
+- At most `max_turns` turns run at once (config, default 16, at most 16); a turn beyond the cap
+  waits up to 300 s for one to end, before any pick, and then gets 503 `overloaded`. Two more
+  threads are reserved for routes, cancel and health, so cancel is served while turns are at the
+  cap; a connection beyond them waits up to 300 s in the main thread's queue of at most 512 and
+  gets the same 503 when the wait ends or the queue is full. Amended 2026-12-10: the first version
+  answered both with an immediate 429 and had a default of 4.
 - A request body is at most `max_request_bytes` (config, default 8 MiB, at most 32 MiB), read
   whole, parsed into the canonical request and translated into the upstream body; the client's
   body is dropped before the upstream call, so a turn peaks at about twice its body.
@@ -240,8 +242,8 @@ A G2 vendor type crate needs its own reason and measured cost under AGENTS.md ru
 |---|---|
 | binary | the same static binary within the existing ≤ 4 MiB; the gateway links no TLS or HTTP crate the agent does not already link |
 | gateway RSS | idle ≤ 4 MiB; per turn in flight ≲ 1 MiB plus twice its request body |
-| unit memory | `MemoryMax` ≥ `max_turns` × (2 × `max_request_bytes` + 1 MiB) + 4 MiB; the formula gives 72 MiB for the defaults and the unit sets 96 MiB, a third as headroom |
-| unit tasks | `TasksMax` ≥ 1 + `max_turns` + 2: the main thread and the connection threads, 8 for the defaults with one for a thread still exiting; upstream connects start no thread |
+| unit memory | `MemoryMax` ≥ `max_turns` × (2 × `max_request_bytes` + 1 MiB) + 4 MiB; the formula gives 276 MiB for the defaults and the unit sets 368 MiB, a third as headroom |
+| unit tasks | `TasksMax` ≥ 1 + `max_turns` + 2: the main thread and the connection threads, 19 for the defaults; the unit sets 32, which also covers the loopback head readers; upstream connects start no thread |
 | CPU | 0 wake-ups/s idle: no timers, refresh only on demand; p99 ≤ 5 ms from a turn's request to its upstream request, without refresh and TLS handshake |
 | network | 0 idle; one HTTPS request per attempt and one per refresh |
 
