@@ -13,8 +13,8 @@ exactly one record key. Unknown keys are rejected.
 | Record | Written when | Example |
 |---|---|---|
 | `lease` | a `pick` grants a run | `{"at":1800000000,"lease":{"id":257,"login":"login-1","model":"model-small","client":"uid:1001","run_id":"run-1","on_behalf_of":"client-a","cost":[0.06,0.0018],"expires_at":1800005400,"reason":"spend_before_reset"}}` |
-| `release` | a report releases a lease | `{"at":1800000600,"release":257}` |
-| `marks` | a report, a probe result or an admin reset changes a login's marks | `{"at":1800000600,"marks":{"login":"login-1","exhausted_until":1800018000}}` |
+| `release` | a report releases a lease, or a file starts after a failed write | `{"at":1800000600,"release":257}` |
+| `marks` | a report, a probe result or an admin reset changes a login's marks, or a new file starts | `{"at":1800000600,"marks":{"login":"login-1","exhausted_until":1800018000}}` |
 | `issued` | a rotation starts a new file | `{"at":1800000600,"issued":12}` |
 
 - `lease`: `id` is the number in the wire id `l-<id>`; `run_id` and `on_behalf_of` are omitted
@@ -34,15 +34,23 @@ Lease expiries and the ends of marks are not written: they follow from the recor
 
 ## Rotation
 
-Once the file reaches `rotate_bytes` after an append, it is renamed to `<path>.1` (replacing the
-previous `.1`) and a new file starts with the live state at that moment: one `issued` line, one
-`lease` line per live lease and one `marks` line per login with any mark. Each file stays below
-`rotate_bytes` plus one line, unless the live state alone is larger.
+Once the file reaches `rotate_bytes` after an append, a new file starts with the live state at that
+moment: one `issued` line, one `lease` line per live lease and one `marks` line per login with any
+mark. This header is written to `<path>.new`. Only then the journal is renamed to `<path>.1`
+(replacing the previous `.1`) and `<path>.new` to `<path>`. Each file stays below `rotate_bytes`
+plus one line, unless its header alone is larger.
 
 When an append fails (the write, or creating or writing the header of a new file), the daemon
-writes nothing more into that file. Each later change retries a restart: the file, if any, is
-renamed to `<path>.1` and a new file starts with the live state, which already holds that
-change. A line torn by the failed write therefore ends `<path>.1`, where replay skips it.
+writes nothing more into that file. Each later change tries to start a new file in the same way;
+until its header is written, the old files stay as they are, `<path>.1` included, so a full disk has
+to be freed by something else. If `qbd` stops before a new file is started, the changes since the
+failure are lost. A line torn by the failed write ends `<path>.1`, where replay skips it.
+
+`<path>.1` can then hold a lease or a mark that a change nobody could write has ended. So the header
+after a failure starts with one `release` line per lease released since then (for each lease slot
+the first one) and one `marks` line without marks per login whose marks changed. The live state
+follows them. Replay does not read `<path>.new`; a failed start can leave it, and the next one
+overwrites it.
 
 ## Replay
 
