@@ -13,6 +13,9 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ### Fixed
 
+- `qb agent` exits with status 2 at its next probe once `/etc/resolv.conf` or `/etc/hosts` was
+  replaced by rename, so that `Restart=on-failure` starts it again with the new file. Every probe
+  failed until someone restarted it.
 - `qb gateway`: the entry after one that a full disk cut short is no longer lost with it, in the
   usage ledger and in the audit file.
 - `qb gateway`: a usage ledger file rotated while a batch is settled gets the time of the rotation

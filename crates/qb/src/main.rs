@@ -594,14 +594,20 @@ fn run(args: Args) -> Result<ExitCode, String> {
             let config = config::load_agent(&file).map_err(|e| e.to_string())?;
             let bearer = bearer(args.bearer_file)?;
             let mut fetcher = agent::Https::new();
-            let gaps = sandbox::harden(&config)?;
-            if !gaps.is_empty() {
+            let confined = sandbox::harden(&config)?;
+            if !confined.gaps.is_empty() {
                 log::warn(&format!(
                     "qb agent: sandbox incomplete: {}",
-                    gaps.join("; ")
+                    confined.gaps.join("; ")
                 ));
             }
-            agent::run(&args.socket, bearer.as_deref(), &config, &mut fetcher)
+            Err(agent::run(
+                &args.socket,
+                bearer.as_deref(),
+                &config,
+                &confined.resolver,
+                &mut fetcher,
+            ))
         }
         Cmd::Gateway(file) => gateway(&file),
         Cmd::Simulate(sim) => simulate(sim),

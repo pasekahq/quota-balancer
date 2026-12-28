@@ -61,11 +61,13 @@ fn hardening_allows_only_credentials_and_tcp_443() {
 
     let (readable, unreadable) = (allowed.clone(), outside.clone());
     std::thread::spawn(move || {
-        let gaps = qb::sandbox::harden(&config).unwrap();
+        let applied = qb::sandbox::harden(&config).unwrap();
+        let gaps = applied.gaps;
         assert_eq!(dumpable_behavior().unwrap(), DumpableBehavior::NotDumpable);
         if abi >= Some(ABI::V4) {
             eprintln!("landlock {abi:?}: enforcing branch");
             assert_eq!(gaps, Vec::<String>::new());
+            assert!(!applied.resolver.is_empty(), "the agent checks these files");
             assert!(std::fs::read(&readable).is_ok());
             let denied = std::fs::read(&unreadable).unwrap_err();
             assert_eq!(denied.kind(), ErrorKind::PermissionDenied);

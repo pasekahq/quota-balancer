@@ -63,7 +63,10 @@ How each vendor's stream and usage-endpoint data becomes window reports is in
   enforce part of this gets one warning in the log. DNS over TCP (port 53) is not allowed, so a
   truncated UDP answer fails the probe as `error`. Host names resolve on the probe's own thread,
   bounded by the system resolver's timeouts rather than the probe's, since `TasksMax=4` leaves
-  no room for a resolver thread per probe. On 401 it reports `http_401`, which marks
+  no room for a resolver thread per probe. Before each probe, and before it waits for the next
+  job, it checks whether a resolver file was replaced by rename, which the sandbox cannot read
+  (see `qb gateway` below): it then answers a job it holds with `error` and exits with status 2,
+  and the shipped unit's `Restart=on-failure` starts it again with the new file. On 401 it reports `http_401`, which marks
   the login `auth_stale`; the vendor
   CLI refreshes its own token on next use.
 - `qb gateway` (optional) carries model traffic for its own credential owner and is the only
