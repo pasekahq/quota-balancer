@@ -620,7 +620,7 @@ showed, and the outcome:
 | 401 | `http_401` | an OAuth login first refreshes its token and retries once on the same lease; then as above, and the login is dead (below) |
 | model unavailable to the login | `model_unavailable` | a model family's version first gives way to the version before it on the same lease ([config.md](config.md#gateway-config)); then as above |
 | unreadable or invalid credential file, or a refresh token the vendor refused | `http_401` | as above, and the login is dead (below) |
-| a token refresh that failed in transport, with a 5xx or 429 | `error` | next pick without the login, which stays unmarked; with no other login the turn ends `unavailable`, retryable |
+| a token refresh that failed in transport, with a 5xx or 429, or was skipped because the credential file cannot be written | `error` | next pick without the login, which stays unmarked; with no other login the turn ends `unavailable`, retryable |
 | overload, 5xx, transport failure | `error` | one more pick with `avoid_vendor`; if it finds nothing, this failure ends the turn. On a chain route: the next step |
 | invalid request, context too long | `error` | an invalid request on a new version of a model family runs once on the version before it, as above; else the turn ends |
 | no call: the login's spend and open batch reserves reached its `spend_cap` | `error`, with the `spend` window at 1.0 | as after a usage limit |

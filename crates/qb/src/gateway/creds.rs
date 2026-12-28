@@ -294,6 +294,24 @@ impl CredentialStore {
         Ok((stored, Some(pair.clone())))
     }
 
+    /// [`CredentialStore::stored`] under the write lock of `file`, after one more try to write
+    /// its unsaved pair. A pair the file holds by now, or whose token it no longer holds, is
+    /// forgotten.
+    fn settled(&self, file: &Path) -> Result<(Stored, Option<Unsaved>), CredError> {
+        let (stored, unsaved) = self.stored(file)?;
+        if let Some(pair) = &unsaved {
+            own_fields(file, &stored)?;
+            let account_id = account(file, &stored)?;
+            // The error does not say whether the file was replaced, so it is read again.
+            let _ = pair.write(file, stored.kind, account_id.as_deref().map(String::as_str));
+        }
+        let (stored, unsaved) = self.stored(file)?;
+        if unsaved.is_none() {
+            self.set_unsaved(file, None);
+        }
+        Ok((stored, unsaved))
+    }
+
     /// Makes `pair` the unsaved one of `file`, or forgets the one it has.
     fn set_unsaved(&self, file: &Path, pair: Option<Unsaved>) {
         let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
@@ -346,19 +364,10 @@ impl CredentialStore {
         }
         let lock = self.write_lock(file);
         let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let (again, mut unsaved) = self.stored(file)?;
+        let (again, unsaved) = self.settled(file)?;
         let current = secret(file, "access_token", again.access_token.as_ref())?;
         let account_id = account(file, &again)?;
         own_fields(file, &again)?;
-        if let Some(pair) = &unsaved {
-            if pair
-                .write(file, again.kind, account_id.as_deref().map(String::as_str))
-                .is_ok()
-            {
-                self.set_unsaved(file, None);
-                unsaved = None;
-            }
-        }
         let expiring = again
             .expires_at
             .is_some_and(|at| at <= now.saturating_add(REFRESH_MARGIN_S));
@@ -395,8 +404,8 @@ impl CredentialStore {
         let written = pair.write(file, first.kind, account_id.as_deref().map(String::as_str));
         if let Err(e) = &written {
             log::warn(&format!(
-                "gateway: {e}: the refreshed token is not written; it is kept in memory until \
-                 the file can be written"
+                "gateway: {e}: the refreshed token is not written safely; it is kept in memory \
+                 until the file can be written"
             ));
         }
         self.set_unsaved(file, written.is_err().then_some(pair));
