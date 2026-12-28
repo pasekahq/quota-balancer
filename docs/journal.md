@@ -38,12 +38,13 @@ Once the file reaches `rotate_bytes` after an append, a new file starts with the
 moment: one `issued` line, one `lease` line per live lease and one `marks` line per login with any
 mark. This header is written to `<path>.new`. Only then the journal is renamed to `<path>.1`
 (replacing the previous `.1`) and `<path>.new` to `<path>`. Each file stays below `rotate_bytes`
-plus one line, unless the live state alone is larger.
+plus one line, unless its header alone is larger.
 
 When an append fails (the write, or creating or writing the header of a new file), the daemon
 writes nothing more into that file. Each later change tries to start a new file in the same way;
-until its header is written, the old files stay as they are. A line torn by the failed write
-therefore ends `<path>.1`, where replay skips it.
+until its header is written, the old files stay as they are, `<path>.1` included, so a full disk has
+to be freed by something else. If `qbd` stops before a new file is started, the changes since the
+failure are lost. A line torn by the failed write ends `<path>.1`, where replay skips it.
 
 `<path>.1` can then hold a lease or a mark that a change nobody could write has ended. So the header
 after a failure starts with one `release` line per lease released since then (for each lease slot

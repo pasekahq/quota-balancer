@@ -408,9 +408,12 @@ impl Appender {
         }
         self.file = None;
         let new = with_suffix(&self.path, ".new");
-        let mut file = (self.open)(&new)?;
         // An earlier start can have left a part of its header.
-        file.set_len(0)?;
+        match std::fs::remove_file(&new) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = (self.open)(&new)?;
         file.write_all(&header)?;
         match std::fs::rename(&self.path, rotated(&self.path)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -443,7 +446,7 @@ mod tests {
         if REOPEN_FAILS.get() {
             Err(io::Error::other("injected open failure"))
         } else if HEADER_FAILS.get() {
-            open_append(path)?;
+            open_append(path)?.write_all(b"{\"at\":")?;
             File::open(path)
         } else {
             open_append(path)
