@@ -837,7 +837,8 @@ the count zero and the reserves released until the next restart.
 
 With the top-level config key `audit_file` ([config.md](config.md#gateway-config)) the gateway
 appends one JSON line per admin action to that file, creating it with mode 0600, in one
-`write` per line. A line is an `AuditEntry`:
+`write` per line, after a newline when a failed write left part of a line. A line is an
+`AuditEntry`:
 
 ```json
 {"at": 1800000000, "actor": "uid:1000", "action": "reload", "object": "/etc/qb/gateway.toml",
@@ -1186,7 +1187,8 @@ leaves no line. A line is a `UsageLine`, an attempt's or a batch line:
 
 No field holds prompt or answer text, thinking, tool arguments or results, headers or
 credentials. A line that cannot be appended is logged at error priority with the path; the turn
-goes on as it was. Before a line would take the file past `rotate_bytes`, the file is renamed to
+goes on as it was. When a failed write left part of a line, the next line starts on a new one, and
+the part counts as one `skipped` line. Before a line would take the file past `rotate_bytes`, the file is renamed to
 `<file>.<unix s>` and rotated files older than `keep_days` are removed
 ([config.md](config.md#gateway-config)), so a reader finds the whole ledger as `file` and the files
 `<file>.<digits>` beside it, older stamps holding older lines.

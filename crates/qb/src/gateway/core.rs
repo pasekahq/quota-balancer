@@ -1939,9 +1939,8 @@ impl Gateway {
         let price = turn.config.price(&attempt.model);
         let usd = spend::attempt_usd(ended.cost, price, relay.usage.as_ref())
             .filter(|(usd, _)| usd.is_finite());
-        let now = unix_now();
         let line = UsageLine {
-            at: now,
+            at: unix_now(),
             duration_ms: u64::try_from(relay.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             request_id: turn.request_id.clone(),
             custom_id: None,
@@ -1960,7 +1959,7 @@ impl Gateway {
             tools: relay.tools.iter().take(MAX_USAGE_TOOLS).cloned().collect(),
             tag: turn.tag.clone(),
         };
-        ledger.append(&line, now);
+        ledger.append(&line);
     }
 
     /// The spend window of `entry` when it has a `spend_cap` that its spend and reserves fill by

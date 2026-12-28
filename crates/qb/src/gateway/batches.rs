@@ -1262,7 +1262,7 @@ fn settle(
             tools: Vec::new(),
             tag: None,
         };
-        ledger.append(&line, now);
+        ledger.append(&line);
     }
 }
 

@@ -4,7 +4,7 @@
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::ops::ControlFlow;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use qb_proto::{AuditAction, AuditAnswer, AuditEntry, AuditResult};
@@ -95,7 +95,7 @@ fn narrowed(
 
 /// Appends `entry` to `file` as one line in one `write`, creating the file with mode 0600 and
 /// narrowing an existing one to it first, as [`narrow`] does; a file that cannot be narrowed
-/// still gets the line. A failure is logged at error priority with the path and never returned,
+/// still gets the line, and one that ends in a torn line gets a newline before it. A failure is logged at error priority with the path and never returned,
 /// so the action's answer does not depend on it.
 pub fn append(file: &Path, entry: &AuditEntry) {
     let written = json_line(entry).and_then(|line| {
@@ -105,7 +105,7 @@ pub fn append(file: &Path, entry: &AuditEntry) {
         if let Err(e) = narrowed(file, &meta, |p| f.set_permissions(p)) {
             log::error(&format!("gateway: audit_file {}: {e}", file.display()));
         }
-        write_line(&mut f, &line)
+        write_line(&mut f, &line, ends_torn(file, meta.len()))
     });
     if let Err(e) = written {
         log::error(&format!(
@@ -122,11 +122,29 @@ pub(crate) fn json_line<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
-/// Writes `line` to `f` in one `write`, so lines appended at once never interleave.
+/// Whether `file`, `len` bytes long, ends in a line that a failed write cut short. A file that
+/// cannot be read is taken as whole, so it still gets its next line.
+pub(crate) fn ends_torn(file: &Path, len: u64) -> bool {
+    let Some(last) = len.checked_sub(1) else {
+        return false;
+    };
+    let mut byte = [0];
+    File::open(file)
+        .and_then(|f| f.read_exact_at(&mut byte, last))
+        .is_ok_and(|()| byte != *b"\n")
+}
+
+/// Writes `line` to `f` in one `write`, so lines appended at once never interleave; `after_torn`
+/// puts a newline before it, so it does not merge with the torn line `f` ends in.
 ///
 /// # Errors
 /// The write failed or was short.
-pub(crate) fn write_line(f: &mut File, line: &[u8]) -> io::Result<()> {
+pub(crate) fn write_line(f: &mut File, line: &[u8], after_torn: bool) -> io::Result<()> {
+    let line = if after_torn {
+        &[b"\n", line].concat()
+    } else {
+        line
+    };
     let n = f.write(line)?;
     if n == line.len() {
         Ok(())
@@ -212,6 +230,27 @@ mod tests {
             0o755,
             "a directory is not the audit's to narrow"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_entry_after_a_torn_line_can_be_read() {
+        let dir = crate::testdir::new("audit-torn");
+        let file = dir.join("audit.jsonl");
+        let entry = |actor| entry(actor, AuditAction::Reload, None);
+        append(&file, &entry("uid:1"));
+        let torn = &json_line(&entry("uid:2")).unwrap()[..20];
+        write_line(&mut open_append(&file).unwrap(), torn, false).unwrap();
+        append(&file, &entry("uid:3"));
+        append(&file, &entry("uid:4"));
+        let query = Query {
+            since: 0,
+            limit: 10,
+        };
+        let answer = read(&file, &query).unwrap();
+        let actors: Vec<&str> = answer.entries.iter().map(|e| e.actor.as_str()).collect();
+        assert_eq!(actors, ["uid:1", "uid:3", "uid:4"]);
+        assert_eq!(answer.skipped, 1, "the torn line alone");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
