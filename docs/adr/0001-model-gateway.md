@@ -151,8 +151,8 @@ There is no async runtime: the gateway uses std threads and blocking I/O.
   threads are meant for routes, cancel and health while turns are at the cap; a waiting turn keeps
   its thread, so two of them take both (#166). A connection beyond `max_turns` + 2 waits up to
   300 s in the main thread's queue of at most 512 and gets the same 503 when the wait ends or the
-  queue is full. The two waits are separate, so a turn may wait almost 600 s. Amended 2026-12-10:
-  the first version answered both with an immediate 429 and had a default of 4.
+  queue is full. The two waits are separate, so a turn on the unix socket may wait almost 600 s.
+  Amended 2026-12-10: the first version answered both with an immediate 429 and had a default of 4.
 - A request body is at most `max_request_bytes` (config, default 8 MiB, at most 32 MiB), read
   whole, parsed into the canonical request and translated into the upstream body; the client's
   body is dropped before the upstream call, so a turn peaks at about twice its body.
