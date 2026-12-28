@@ -250,8 +250,8 @@ probe. There is at most one probe in flight per login.
 After a failed probe the login is not due for a back-off that starts at
 `[probe] backoff_initial_s`, doubles with each further failure up to `backoff_max_s` and resets
 on `ok`; a 429 waits the longer of `retry_after_s` and that back-off. A login backing off is
-probed again only if a `pick` wants it in the meantime. Job timeouts and back-off ends are
-deadlines of the daemon's loop, which sleeps without a timeout when nothing is pending.
+probed again only if a `pick` wants it in the meantime. Job timeouts, back-off ends
+and the end of the TTL after an `ok` are deadlines of the daemon's loop, which sleeps without a timeout when nothing is pending.
 
 The response is `{"accepted": true, "login_status": ...}` as for a report. A `probe_id` that is
 unknown, already answered or timed out is 404 `not_found`; a probe handed to another client is
