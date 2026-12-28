@@ -670,8 +670,9 @@ struct ProbeState {
     in_flight: Option<InFlight>,
     /// Back-off of the last failure; 0 after a success or before any failure.
     backoff_s: u64,
-    /// No job is handed out before this time.
-    backoff_until: Option<UnixSecs>,
+    /// No job is handed out before this time: the end of the back-off or, after a success, the
+    /// end of the snapshot TTL.
+    held_until: Option<UnixSecs>,
 }
 
 #[derive(Debug)]
@@ -719,7 +720,7 @@ enum Event {
     WindowReset(usize, usize),
     SnapshotStale(usize, usize),
     ProbeTimeout(usize),
-    ProbeBackoffEnd(usize),
+    ProbeHoldEnd(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1586,12 +1587,12 @@ impl Core {
             Event::ProbeTimeout(li) => {
                 login(li).probe.in_flight.as_ref().map(|p| p.timeout_at) == Some(d.at)
             }
-            Event::ProbeBackoffEnd(li) => login(li).probe.backoff_until == Some(d.at),
+            Event::ProbeHoldEnd(li) => login(li).probe.held_until == Some(d.at),
         }
     }
 
     /// The earliest pending deadline: a lease expiry, the end of a mark, a window reset, the
-    /// moment a snapshot turns stale, a probe timeout or the end of a probe back-off. Stale heap
+    /// moment a snapshot turns stale, a probe timeout or the end of a hold on probes. Stale heap
     /// entries are dropped on the way.
     pub fn next_deadline(&mut self) -> Option<UnixSecs> {
         while let Some(&Reverse(d)) = self.deadlines.peek() {
@@ -1605,7 +1606,7 @@ impl Core {
 
     /// Applies every deadline due at `now`: expired leases free their reservation, ended marks
     /// are lifted and a timed-out probe fails at its timeout. Window resets, staleness and
-    /// back-off ends need no action; they are inferred from `now` wherever they matter.
+    /// hold ends need no action; they are inferred from `now` wherever they matter.
     pub fn tick(&mut self, now: UnixSecs) {
         while let Some(&Reverse(d)) = self.deadlines.peek() {
             if d.at > now {
@@ -1628,7 +1629,7 @@ impl Core {
                     self.logins[li].probe.in_flight = None;
                     self.probe_failed(li, d.at, 0);
                 }
-                Event::WindowReset(..) | Event::SnapshotStale(..) | Event::ProbeBackoffEnd(_) => {}
+                Event::WindowReset(..) | Event::SnapshotStale(..) | Event::ProbeHoldEnd(_) => {}
             }
         }
     }
@@ -1748,6 +1749,10 @@ impl Core {
         l.rate_limited_until = None;
         l.model_dead.fill(None);
         l.windows = [None; MAX_WINDOWS];
+        // The hold after a successful probe goes with its readings; a back-off stays.
+        if l.probe.backoff_s == 0 {
+            l.probe.held_until = None;
+        }
         Some((cleared, self.status(li)))
     }
 
@@ -1866,8 +1871,9 @@ impl Core {
 
     /// Hands `client` a probe of the first due login among `logins`, in their order, and puts
     /// it in flight until its result or [`PROBE_TIMEOUT_S`]. A login is due while it is wanted,
-    /// not `auth_dead`, has no probe in flight and is not backing off. Always `None` with probes
-    /// off; names the config does not declare are skipped. Due deadlines apply first.
+    /// not `auth_dead`, has no probe in flight, is not backing off and had no successful probe
+    /// within the snapshot TTL. Always `None` with probes off; names the config does not declare
+    /// are skipped. Due deadlines apply first.
     pub fn probe_next(
         &mut self,
         client: &str,
@@ -1883,7 +1889,7 @@ impl Core {
             let due = p.wanted
                 && l.auth != Auth::Dead
                 && p.in_flight.is_none()
-                && p.backoff_until.is_none_or(|t| t <= now);
+                && p.held_until.is_none_or(|t| t <= now);
             due.then_some(li)
         })?;
         self.probes_issued += 1;
@@ -1917,9 +1923,11 @@ impl Core {
     /// Applies the result of probe `id` from `client` and returns the login and its status.
     ///
     /// `Ok` overwrites the named declared windows with `source = probe`, as a stream report
-    /// does, clears the auth state when a declared window is among them, and ends the back-off. `Http401` steps the login's auth like a 401 report. It,
-    /// `Http429` and `Error` are failures: the back-off starts at the configured initial value
-    /// and doubles up to the ceiling; a 429 waits at least its `retry_after_s`.
+    /// does, clears the auth state when a declared window is among them, ends the back-off and
+    /// holds the login's next job for the snapshot TTL, also when a declared window is missing.
+    /// `Http401` steps the login's auth like a 401 report. It, `Http429` and `Error` are
+    /// failures: the back-off starts at the configured initial value and doubles up to the
+    /// ceiling; a 429 waits at least its `retry_after_s`.
     ///
     /// # Errors
     /// The probe is not in flight, was handed to another client, or a window fraction is out
@@ -1956,7 +1964,10 @@ impl Core {
                     login.credential = None;
                 }
                 login.probe.backoff_s = 0;
-                login.probe.backoff_until = None;
+                // The first second a reading of `now` is stale.
+                let until = now.saturating_add(self.ttl_s).saturating_add(1);
+                login.probe.held_until = Some(until);
+                self.schedule(until, Event::ProbeHoldEnd(li));
             }
             ProbeOutcome::Http401 => {
                 let login = &mut self.logins[li];
@@ -1984,8 +1995,8 @@ impl Core {
             probe.backoff_s.saturating_mul(2).min(spec.backoff_max_s)
         };
         let until = at.saturating_add(probe.backoff_s.max(at_least_s));
-        probe.backoff_until = Some(until);
-        self.schedule(until, Event::ProbeBackoffEnd(li));
+        probe.held_until = Some(until);
+        self.schedule(until, Event::ProbeHoldEnd(li));
     }
 
     fn login_index(&self, name: &str) -> Result<usize, RestoreError> {
