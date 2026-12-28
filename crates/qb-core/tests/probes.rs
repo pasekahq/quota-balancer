@@ -10,6 +10,9 @@ use qb_core::{
 
 const AGENT: &str = "agent-1";
 
+/// `snapshot_ttl_s` of the common spec.
+const TTL: u64 = 300;
+
 /// The common spec with probes on (back-off 30 s doubling to 120 s) and a worker role whose
 /// difficulty 1 runs on `vendor-a` only, so a pick considers `login-1` and `login-2`.
 fn probing() -> Core {
@@ -111,28 +114,65 @@ fn back_off_doubles_to_the_cap_honours_retry_after_and_resets_on_success() {
         (ProbeOutcome::Error, 60),
         (ProbeOutcome::Error, 120),
         (ProbeOutcome::Error, 120),
-        (ProbeOutcome::Ok(Vec::new()), 0),
+        (ProbeOutcome::Ok(Vec::new()), TTL + 1),
         (limited(Some(100)), 100),
         (limited(Some(10)), 60),
         (limited(None), 120),
-        (ProbeOutcome::Ok(Vec::new()), 0),
+        (ProbeOutcome::Ok(Vec::new()), TTL + 1),
         (ProbeOutcome::Error, 30),
     ];
     for (i, (result, wait)) in table.into_iter().enumerate() {
         core.probe_result(job.id, AGENT, &result, t)
             .unwrap_or_else(|e| panic!("row {i}: {e:?}"));
         want(&mut core, t);
-        if wait > 0 {
-            assert_eq!(
-                next(&mut core, &["login-1"], t + wait - 1),
-                None,
-                "row {i}: still backing off"
-            );
-        }
+        assert_eq!(
+            next(&mut core, &["login-1"], t + wait - 1),
+            None,
+            "row {i}: still held"
+        );
         t += wait;
         job = next(&mut core, &["login-1"], t)
             .unwrap_or_else(|| panic!("row {i}: due after {wait} s"));
     }
+}
+
+#[test]
+fn a_window_the_vendor_leaves_out_costs_one_probe_per_ttl() {
+    let mut core = probing();
+    want(&mut core, NOW);
+    let job = next(&mut core, &["login-1"], NOW).expect("due");
+    let partial = ProbeOutcome::Ok(vec![window("five_hour", 0.25)]);
+    core.probe_result(job.id, AGENT, &partial, NOW)
+        .expect("in flight");
+    for t in (NOW..=NOW + TTL).step_by(15) {
+        want(&mut core, t);
+        assert_eq!(next(&mut core, &["login-1"], t), None, "{} s on", t - NOW);
+    }
+    assert_eq!(core.next_deadline(), Some(NOW + TTL + 1), "wakes the agent");
+    assert!(next(&mut core, &["login-1"], NOW + TTL + 1).is_some());
+}
+
+#[test]
+fn a_quota_reset_ends_the_hold_of_a_success_but_not_a_back_off() {
+    let mut core = probing();
+    want(&mut core, NOW);
+    let job = next(&mut core, &["login-1"], NOW).expect("due");
+    let ok = ProbeOutcome::Ok(vec![window("five_hour", 1.0), window("seven_day", 0.5)]);
+    core.probe_result(job.id, AGENT, &ok, NOW)
+        .expect("in flight");
+    core.reset_quota("login-1", NOW + 1).expect("declared");
+    want(&mut core, NOW + 1);
+    let job = next(&mut core, &["login-1"], NOW + 1).expect("due right after the reset");
+
+    let limited = ProbeOutcome::Http429 {
+        retry_after_s: Some(100),
+    };
+    core.probe_result(job.id, AGENT, &limited, NOW + 1)
+        .expect("in flight");
+    core.reset_quota("login-1", NOW + 2).expect("declared");
+    want(&mut core, NOW + 2);
+    assert_eq!(next(&mut core, &["login-1"], NOW + 100), None);
+    assert!(next(&mut core, &["login-1"], NOW + 101).is_some());
 }
 
 #[test]

@@ -226,7 +226,9 @@ Each agent client parks at most one connection and at most 4 are parked in total
 
 A login is due when a `pick` considered it as a candidate while one of its windows was stale or
 never reported, nothing has reported a window of it since, it is not `auth_dead`, it has no
-probe in flight and it is not backing off. With `[probe] enabled = false` no login is ever due.
+probe in flight, it is not backing off and no probe of it was `ok` within `[snapshot] ttl_s`.
+So a declared window the vendor leaves out costs one probe per TTL, not one per `pick`. With
+`[probe] enabled = false` no login is ever due.
 A job is in flight until its result arrives or 30 seconds pass; a timeout counts as a failed
 probe. There is at most one probe in flight per login.
 
@@ -240,7 +242,7 @@ probe. There is at most one probe in flight per login.
 
 | `outcome` | Effect |
 |---|---|
-| `ok` | The windows apply as a report's do, with `source = probe` in `GET /v1/state`: names the login's vendor does not declare are ignored, `unknown`, `auth_stale` and `auth_dead` become `ok` when a declared window is among them. The back-off ends. |
+| `ok` | The windows apply as a report's do, with `source = probe` in `GET /v1/state`: names the login's vendor does not declare are ignored, `unknown`, `auth_stale` and `auth_dead` become `ok` when a declared window is among them. The back-off ends, and the login is not due again within `[snapshot] ttl_s`. |
 | `http_401` | As a report `http_401`: `auth_stale`, then `auth_dead`. It also counts as a failed probe. |
 | `http_429` | A failed probe that waits at least `retry_after_s`. |
 | `error` | A failed probe. |
@@ -248,8 +250,8 @@ probe. There is at most one probe in flight per login.
 After a failed probe the login is not due for a back-off that starts at
 `[probe] backoff_initial_s`, doubles with each further failure up to `backoff_max_s` and resets
 on `ok`; a 429 waits the longer of `retry_after_s` and that back-off. A login backing off is
-probed again only if a `pick` wants it in the meantime. Job timeouts and back-off ends are
-deadlines of the daemon's loop, which sleeps without a timeout when nothing is pending.
+probed again only if a `pick` wants it in the meantime. Job timeouts, back-off ends
+and the end of the TTL after an `ok` are deadlines of the daemon's loop, which sleeps without a timeout when nothing is pending.
 
 The response is `{"accepted": true, "login_status": ...}` as for a report. A `probe_id` that is
 unknown, already answered or timed out is 404 `not_found`; a probe handed to another client is
@@ -365,7 +367,8 @@ does not declare is 404 `not_found` and nothing is cleared. Without `quota` othe
 `exhausted` login stays `exhausted`. With `quota: true` the `exhausted`, `rate_limited` and
 dead-model marks (`dead_until`) and the window readings go too, for a login that works again
 before its windows reset (a subscription paid up, a key topped up); its live leases stay, and the
-next report or probe reads its windows again. A `qbd` older than `quota` answers it 400.
+next report or probe, due at the next `pick` unless the login is backing off, reads its windows
+again. A `qbd` older than `quota` answers it 400.
 Each login whose mark is cleared is journaled as after a report, so a restart
 keeps it cleared, and leaving `auth_dead` runs the `on_recover` hook. It works with or without a
 `roles_file`. The answer lists every login asked for, in request order or, with `all`, in

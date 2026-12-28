@@ -19,6 +19,8 @@ made and verified is in [docs/release.md](docs/release.md).
   as its stamp. It got the start of the settlement, and usage queries left out newer lines in it.
 - `qb pick` refuses `--login` or `--effort` without `--vendor` and `--model` as a usage error. It
   ignored the flag and picked by `--difficulty`.
+- A declared window that the vendor's usage endpoint leaves out no longer costs one probe per
+  `pick`: after a successful probe a login is probed again once `[snapshot] ttl_s` has passed.
 
 ## [0.7.1] - 2026-12-28
 
