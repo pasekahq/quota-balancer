@@ -38,7 +38,7 @@
             }
           },
           "default": {
-            "description": "Rejected before the turn started: 400 invalid, 401 caller not allowed (`auth`), 411 no Content-Length, 413 head over 8 KiB or body over `max_request_bytes`, 429 turn or connection cap reached (`overloaded`, `retry_after`), 503 `no_login_for_tag` for a `tag` the config does not declare or whose logins share none with the route's. 400, 411 and 413 are all class `bad_request`, not retryable. `class` is authoritative, the status is informative.",
+            "description": "Rejected before the turn started: 400 invalid, 401 caller not allowed (`auth`), 411 no Content-Length, 413 head over 8 KiB or body over `max_request_bytes`, 503 `overloaded` with `retry_after` and a `message` that starts with `qb gateway busy, not the vendor` when the connection queue is full or no slot freed in time (up to 300 s for a connection slot, then up to 300 s more for one of `max_turns` turns), 503 `no_login_for_tag` for a `tag` the config does not declare or whose logins share none with the route's. 400, 411 and 413 are all class `bad_request`, not retryable. `class` is authoritative, the status is informative.",
             "content": {
               "application/json": {
                 "schema": {
