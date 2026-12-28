@@ -481,6 +481,23 @@ fn cli_usage_errors_exit_2() {
 }
 
 #[test]
+fn pick_refuses_a_login_or_an_effort_without_a_pin() {
+    for flag in ["--login", "--effort"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_qb"))
+            .env("QB_SOCKET", "/nonexistent/qb.sock")
+            .args(["pick", "--role", "worker", "--difficulty", "1", flag, "x"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains(&format!("{flag} goes with --vendor and --model")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn leases_reserve_quota_and_reports_steer_the_next_pick() {
     let exe = env!("CARGO_BIN_EXE_qb");
     let sock = temp_socket("leases");

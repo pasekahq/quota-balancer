@@ -541,6 +541,10 @@ fn parse(as_qbd: bool) -> Result<Args, lexopt::Error> {
                     effort,
                     login: pin_login,
                 });
+            } else if effort.is_some() {
+                return Err("--effort goes with --vendor and --model".into());
+            } else if pin_login.is_some() {
+                return Err("--login goes with --vendor and --model".into());
             }
             pick.validate()
                 .map_err(|e| lexopt::Error::from(e.message()))?;

@@ -11,6 +11,11 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- `qb pick` refuses `--login` or `--effort` without `--vendor` and `--model` as a usage error. It
+  ignored the flag and picked by `--difficulty`.
+
 ## [0.7.1] - 2026-12-28
 
 ### Added
