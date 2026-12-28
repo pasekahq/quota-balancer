@@ -359,7 +359,10 @@ unusable in `qbd` until the restarted gateway announces its credential.
 An OAuth token (`oauth_anthropic`, `chatgpt_oauth`) expiring within 60 s, or rejected by the
 vendor, is refreshed and the file replaced atomically (temporary 0600 file in the same
 directory, fsync, rename, fsync of the directory); one refresh per file runs at a time, and a
-token another attempt already replaced is not refreshed again. A `chatgpt_oauth` file holds the
+token another attempt already replaced is not refreshed again. Without a writable directory with
+free space the token is not refreshed, since a refresh spends the refresh token. When the write
+fails after the refresh, the gateway logs it, keeps the new pair in memory and writes it at a later
+use of the login; a gateway restarted before that needs a new sign-in. A `chatgpt_oauth` file holds the
 access token of a ChatGPT subscription login and its account id
 ([openai.md](openai.md#serving-the-upstream)), which a refresh keeps; `refresh_token` and
 `expires_at` are optional. Without `refresh_token` the token is used as it is, and a token the

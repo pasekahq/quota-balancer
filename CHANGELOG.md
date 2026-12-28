@@ -25,6 +25,9 @@ made and verified is in [docs/release.md](docs/release.md).
   usage ledger and in the audit file.
 - `qb gateway`: a usage ledger file rotated while a batch is settled gets the time of the rotation
   as its stamp. It got the start of the settlement, and usage queries left out newer lines in it.
+- `qb gateway`: a full disk or an unwritable credential directory during an OAuth refresh no longer
+  costs the login its sign-in. The token is refreshed only when the file can be written, and a pair
+  that still cannot be written serves from memory until it can.
 - `qb pick` refuses `--login` or `--effort` without `--vendor` and `--model` as a usage error. It
   ignored the flag and picked by `--difficulty`.
 - A declared window that the vendor's usage endpoint leaves out no longer costs one probe per

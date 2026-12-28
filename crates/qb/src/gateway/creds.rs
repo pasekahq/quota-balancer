@@ -1,8 +1,8 @@
 //! The gateway's credential files: one JSON file per login, mode 0600, owned by the gateway's
 //! user, read for one attempt and zeroized. An expiring or vendor-rejected OAuth token
 //! (`oauth_anthropic`, `chatgpt_oauth`) is refreshed through a [`Refresher`] and written back
-//! atomically; a `chatgpt_oauth` file without `refresh_token` is used as it is. No error message
-//! ever quotes a file's contents.
+//! atomically; a pair that cannot be written is kept in memory until it can. A `chatgpt_oauth`
+//! file without `refresh_token` is used as it is. No error message ever quotes a file's contents.
 //!
 //! ```json
 //! {"type": "oauth_anthropic", "access_token": "...", "refresh_token": "...", "expires_at": 1800000000}
@@ -23,7 +23,8 @@ use zeroize::Zeroizing;
 
 use super::config::{CredentialKind, GatewayLogin};
 use super::upstream::Credential;
-use crate::rewrite::write_atomic;
+use crate::log;
+use crate::rewrite::{check_writable, write_atomic};
 use crate::sandbox::{Bound, file_dir};
 
 /// An OAuth token is refreshed when it expires within this many seconds.
@@ -31,6 +32,10 @@ pub const REFRESH_MARGIN_S: u64 = 60;
 
 /// Largest credential file read.
 const MAX_FILE: u64 = 64 * 1024;
+
+/// Room a refresh wants for the new file before it spends the refresh token, in bytes; the file
+/// of a sign-in is a few KiB.
+const REFRESH_ROOM: usize = 16 * 1024;
 
 /// A new token pair from a refresh. Secrets are zeroized on drop.
 pub struct Refreshed {
@@ -196,12 +201,42 @@ pub fn fingerprint(file: &Path) -> String {
     hex
 }
 
+/// A refreshed token pair its credential file does not hold yet. Secrets are zeroized on drop.
+#[derive(Clone)]
+struct Unsaved {
+    /// The access token in the file, whose refresh token is spent. Another one there means that
+    /// the file was replaced since, and the pair is obsolete.
+    replaces: Zeroizing<String>,
+    access_token: Zeroizing<String>,
+    refresh_token: Zeroizing<String>,
+    expires_at: u64,
+}
+
+impl Unsaved {
+    /// Replaces `file`, of type `kind` and with `account_id`, by one that holds the pair.
+    fn write(&self, file: &Path, kind: Kind, account_id: Option<&str>) -> Result<(), String> {
+        let body = Written {
+            kind,
+            access_token: Some(&self.access_token),
+            refresh_token: Some(&self.refresh_token),
+            account_id,
+            expires_at: Some(self.expires_at),
+            key: None,
+        }
+        .encode(file)
+        .map_err(|e| e.message)?;
+        write_atomic(file, &body).map_err(|e| format!("{}: {e}", file.display()))
+    }
+}
+
 /// Loads credentials and refreshes expired OAuth tokens, one refresh per credential file at a
 /// time.
 pub struct CredentialStore {
     refresher: Box<dyn Refresher>,
     /// The write lock of each credential file that was refreshed or written so far.
     refreshing: Mutex<Vec<(PathBuf, Arc<Mutex<()>>)>>,
+    /// The refreshed pairs their files do not hold yet; changed only under the file's write lock.
+    unsaved: Mutex<Vec<(PathBuf, Unsaved)>>,
     /// The directories the gateway's sandbox holds; empty without one.
     bound: Vec<Bound>,
 }
@@ -212,6 +247,7 @@ impl CredentialStore {
         Self {
             refresher,
             refreshing: Mutex::new(Vec::new()),
+            unsaved: Mutex::new(Vec::new()),
             bound: Vec::new(),
         }
     }
@@ -238,13 +274,42 @@ impl CredentialStore {
         l
     }
 
+    /// `file` as stored, with its unsaved pair, if it has one, in place of the tokens it holds.
+    fn stored(&self, file: &Path) -> Result<(Stored, Option<Unsaved>), CredError> {
+        let mut stored = read(file, &self.bound)?;
+        let unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+        let pair = unsaved.iter().find(|(path, pair)| {
+            path == file
+                && stored
+                    .access_token
+                    .as_ref()
+                    .is_some_and(|t| *t.0 == *pair.replaces)
+        });
+        let Some((_, pair)) = pair else {
+            return Ok((stored, None));
+        };
+        stored.access_token = Some(Secret(pair.access_token.clone()));
+        stored.refresh_token = Some(Secret(pair.refresh_token.clone()));
+        stored.expires_at = Some(pair.expires_at);
+        Ok((stored, Some(pair.clone())))
+    }
+
+    /// Makes `pair` the unsaved one of `file`, or forgets the one it has.
+    fn set_unsaved(&self, file: &Path, pair: Option<Unsaved>) {
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+        unsaved.retain(|(path, _)| path != file);
+        unsaved.extend(pair.map(|pair| (file.to_owned(), pair)));
+    }
+
     /// The credential of the entry `login` in its file, which must hold its kind, at `now`. An OAuth token
     /// expiring within [`REFRESH_MARGIN_S`], or any such token when `stale` (the vendor just
     /// rejected it), is refreshed first unless another attempt already replaced it; an expiring
-    /// `chatgpt_oauth` token without `refresh_token` is used as it is.
+    /// `chatgpt_oauth` token without `refresh_token` is used as it is. A refreshed pair that
+    /// cannot be written serves from memory, and each load tries to write it again.
     ///
     /// # Errors
-    /// The file is unreadable, too open, malformed, or the refresh failed.
+    /// The file is unreadable, too open, malformed, the refresh failed, or its directory cannot
+    /// be written before the refresh.
     pub fn load(
         &self,
         login: &GatewayLogin,
@@ -252,7 +317,7 @@ impl CredentialStore {
         stale: bool,
     ) -> Result<Credential, CredError> {
         let (file, kind) = (login.credentials.as_path(), login.kind);
-        let first = read(file, &self.bound)?;
+        let (first, unsaved) = self.stored(file)?;
         let found = CredentialKind::from(first.kind);
         if found != kind {
             return Err(unusable(
@@ -276,23 +341,41 @@ impl CredentialStore {
             .expires_at
             .is_some_and(|at| at <= now.saturating_add(REFRESH_MARGIN_S));
         let as_is = first.kind == Kind::ChatgptOauth && first.refresh_token.is_none();
-        if !stale && (!expiring || as_is) {
+        if unsaved.is_none() && !stale && (!expiring || as_is) {
             return Ok(oauth(token, account_id));
         }
         let lock = self.write_lock(file);
         let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let again = read(file, &self.bound)?;
+        let (again, mut unsaved) = self.stored(file)?;
         let current = secret(file, "access_token", again.access_token.as_ref())?;
         let account_id = account(file, &again)?;
         own_fields(file, &again)?;
-        let replaced = *current != *token
-            && again
-                .expires_at
-                .is_none_or(|at| at > now.saturating_add(REFRESH_MARGIN_S));
-        if replaced {
+        if let Some(pair) = &unsaved {
+            if pair
+                .write(file, again.kind, account_id.as_deref().map(String::as_str))
+                .is_ok()
+            {
+                self.set_unsaved(file, None);
+                unsaved = None;
+            }
+        }
+        let expiring = again
+            .expires_at
+            .is_some_and(|at| at <= now.saturating_add(REFRESH_MARGIN_S));
+        if !expiring && (!stale || *current != *token) {
             return Ok(oauth(current, account_id));
         }
         let refresh_token = secret(file, "refresh_token", again.refresh_token.as_ref())?;
+        // Before the refresh spends the token in the file. An unsaved pair has spent it already.
+        if unsaved.is_none() {
+            check_writable(file, REFRESH_ROOM).map_err(|e| CredError {
+                unusable: false,
+                message: format!(
+                    "{}: not refreshed, cannot write a new token: {e}",
+                    file.display()
+                ),
+            })?;
+        }
         let fresh = self
             .refresher
             .refresh(login, &refresh_token)
@@ -303,19 +386,20 @@ impl CredentialStore {
         visible(file, "access_token", &fresh.access_token)?;
         let kept = fresh.refresh_token.as_ref().unwrap_or(&refresh_token);
         visible(file, "refresh_token", kept)?;
-        let body = Written {
-            kind: first.kind,
-            access_token: Some(&fresh.access_token),
-            refresh_token: Some(kept),
-            account_id: account_id.as_deref().map(String::as_str),
-            expires_at: Some(fresh.expires_at),
-            key: None,
+        let pair = Unsaved {
+            replaces: unsaved.map_or(current, |pair| pair.replaces),
+            access_token: fresh.access_token.clone(),
+            refresh_token: kept.clone(),
+            expires_at: fresh.expires_at,
+        };
+        let written = pair.write(file, first.kind, account_id.as_deref().map(String::as_str));
+        if let Err(e) = &written {
+            log::warn(&format!(
+                "gateway: {e}: the refreshed token is not written; it is kept in memory until \
+                 the file can be written"
+            ));
         }
-        .encode(file)?;
-        write_atomic(file, &body).map_err(|e| CredError {
-            unusable: false,
-            message: format!("{}: cannot write the refreshed token: {e}", file.display()),
-        })?;
+        self.set_unsaved(file, written.is_err().then_some(pair));
         Ok(oauth(fresh.access_token, account_id))
     }
 }
@@ -861,8 +945,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unwritable_directory_keeps_the_old_file() {
-        let (s, _) = store(None);
+    fn an_unwritable_directory_keeps_the_old_file_and_its_refresh_token() {
+        let (s, calls) = store(None);
         let body = oauth("access-0", NOW);
         let f = file("ro", &body, 0o600);
         let d = f.parent().unwrap();
@@ -875,9 +959,103 @@ mod tests {
         }
         let e = s.load(&entry("login-1", &f, KIND), NOW, false).unwrap_err();
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(e.message.contains("cannot write"), "{e}");
+        assert!(!e.unusable && e.message.contains("cannot write"), "{e}");
         assert!(!e.message.contains(MARK), "{e}");
         assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the token was not spent");
+    }
+
+    /// [`Counting`], with the directory of the credential file unwritable from the first refresh
+    /// on: the token is spent and the new one cannot be written.
+    struct Closing {
+        inner: Counting,
+        dir: PathBuf,
+    }
+
+    impl Refresher for Closing {
+        fn refresh(&self, login: &GatewayLogin, token: &str) -> Result<Refreshed, RefreshError> {
+            let n = self.inner.calls.load(Ordering::SeqCst);
+            let spent = if n == 0 {
+                format!("refresh-{MARK}")
+            } else {
+                format!("refresh-{MARK}-{n}")
+            };
+            assert_eq!(token, spent, "a spent refresh token was sent");
+            chmod(&self.dir, 0o500);
+            self.inner.refresh(login, token)
+        }
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A store over a file whose directory closes at the first refresh; `None` as root, whom
+    /// directory modes do not bind.
+    fn closing(tag: &str) -> Option<(CredentialStore, PathBuf, Arc<AtomicUsize>)> {
+        let f = file(tag, &oauth("access-0", NOW), 0o600);
+        let dir = f.parent().unwrap().to_owned();
+        chmod(&dir, 0o500);
+        let root = std::fs::write(dir.join("probe"), "").is_ok();
+        chmod(&dir, 0o700);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = Counting {
+            calls: calls.clone(),
+            fail: None,
+        };
+        let s = CredentialStore::new(Box::new(Closing { inner, dir }));
+        (!root).then_some((s, f, calls))
+    }
+
+    #[test]
+    fn a_refreshed_pair_that_cannot_be_written_serves_and_is_written_later() {
+        let Some((s, f, calls)) = closing("unsaved") else {
+            return;
+        };
+        let dir = f.parent().unwrap();
+        let login = entry("login-1", &f, KIND);
+        for _ in 0..2 {
+            assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-1");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), oauth("access-0", NOW));
+        }
+        chmod(dir, 0o700);
+        assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        assert_eq!(stored["access_token"], "access-1");
+        assert_eq!(stored["refresh_token"], format!("refresh-{MARK}-1"));
+        assert_eq!(stored["expires_at"], NOW + 3600);
+    }
+
+    #[test]
+    fn an_unsaved_pair_is_refreshed_with_its_own_token() {
+        for (now, stale) in [(NOW + 3600, false), (NOW, true)] {
+            let Some((s, f, calls)) = closing("unsaved-again") else {
+                return;
+            };
+            let login = entry("login-1", &f, KIND);
+            assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-1");
+            assert_eq!(s.load(&login, now, stale).unwrap().secret(), "access-2");
+            chmod(f.parent().unwrap(), 0o700);
+            assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-2");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[test]
+    fn a_file_replaced_since_outranks_an_unsaved_pair() {
+        let Some((s, f, calls)) = closing("unsaved-replaced") else {
+            return;
+        };
+        let login = entry("login-1", &f, KIND);
+        assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-1");
+        chmod(f.parent().unwrap(), 0o700);
+        let signed_in = oauth("access-new", NOW + 600);
+        std::fs::write(&f, &signed_in).unwrap();
+        assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-new");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), signed_in);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
