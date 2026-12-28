@@ -446,8 +446,8 @@ pub struct StopDetails {
 /// An error: the body of a non-200 answer and the payload of an `error` event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
-    /// Always `error`.
-    #[serde(rename = "type")]
+    /// Always `error`; empty when a body cut at its end lost it.
+    #[serde(rename = "type", default)]
     pub kind: String,
     /// What failed.
     pub error: ErrorDetail,

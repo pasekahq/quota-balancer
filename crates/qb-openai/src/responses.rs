@@ -20,7 +20,7 @@ use crate::front::{
     image, join_system, push_message, responses_usage, session_key,
 };
 use crate::request::{
-    CUSTOM_INPUT, TOOL_SEARCH, custom_input, join_namespace, native_kind, output_text,
+    CUSTOM_INPUT, TOOL_SEARCH, custom_input, join_namespace, native_tools, output_text,
     reasoning_from_opaque, reasoning_to_opaque, split_namespace,
 };
 use crate::sse;
@@ -46,8 +46,8 @@ struct Foreign {
 /// [`qb_proto::NativeTool`] (see `docs/openai.md`). A reasoning item with encrypted content
 /// becomes canonical thinking of `native_vendor`, except one this front wrapped for another
 /// vendor; one without is dropped. `cache` is always `auto`. `store`, `include`,
-/// `reasoning.summary`, sampling parameters and `parallel_tool_calls` are ignored; a `tool_choice`
-/// other than `auto` is refused.
+/// `reasoning.summary`, `text.verbosity`, sampling parameters and `parallel_tool_calls` are
+/// ignored; a `tool_choice` other than `auto` is refused.
 ///
 /// # Errors
 /// A `bad_request` error for a body that is not a Responses request, an unknown model, state the
@@ -284,6 +284,7 @@ const FUNCTION_FIELDS: &[&str] = &["type", "name", "description", "parameters", 
 /// the attempt.
 fn tools(input: Vec<Value>) -> Result<Vec<Tool>, GatewayError> {
     let mut tools: Vec<Tool> = Vec::with_capacity(input.len());
+    let named = client_names(&input);
     for (i, raw) in input.into_iter().enumerate() {
         let Value::Object(spec) = raw else {
             return Err(bad(format!("`tools[{i}]` is not an object")));
@@ -357,7 +358,9 @@ fn tools(input: Vec<Value>) -> Result<Vec<Tool>, GatewayError> {
                 };
                 let mut name = base.clone();
                 let mut n = 2;
-                while tools.iter().any(|t| t.name == name) {
+                while tools.iter().any(|t| t.name == name)
+                    || (other != "tool_search" && named.contains(&name))
+                {
                     name = format!("{base}_{n}");
                     n += 1;
                 }
@@ -375,6 +378,16 @@ fn tools(input: Vec<Value>) -> Result<Vec<Tool>, GatewayError> {
         tools.push(tool);
     }
     Ok(tools)
+}
+
+/// The names of the function and `custom` tools in `input`: calls use them, so the label of a
+/// hosted tool gives way to them, also when it comes first.
+fn client_names(input: &[Value]) -> Vec<String> {
+    input
+        .iter()
+        .filter(|t| matches!(t["type"].as_str(), Some("function" | "custom")))
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// The arguments of a `custom` tool offered as a function: one free-text string.
@@ -543,7 +556,7 @@ pub struct SseEncoder {
     text: Option<OpenText>,
     usage: Usage,
     done: bool,
-    /// Names of the request's `custom` and `tool_search` tools, with that type.
+    /// Names of the turn's `custom` and `tool_search` tools, with that type.
     native: Vec<(String, String)>,
 }
 
@@ -569,17 +582,12 @@ impl SseEncoder {
         }
     }
 
-    /// The encoder for a request of `tools`: calls of a `custom` or `tool_search` tool go out
-    /// as that tool's item type, not as `function_call`.
+    /// The encoder for the tools of `turn`: calls of a `custom` or `tool_search` tool, declared
+    /// or loaded by a tool search in the history, go out as that tool's item type, not as
+    /// `function_call`.
     #[must_use]
-    pub fn tools(mut self, tools: &[Tool]) -> Self {
-        self.native = tools
-            .iter()
-            .filter_map(|t| {
-                let kind = native_kind(t).filter(|k| matches!(*k, "custom" | "tool_search"))?;
-                Some((t.name.clone(), kind.to_owned()))
-            })
-            .collect();
+    pub fn tools(mut self, turn: &TurnRequest) -> Self {
+        self.native = native_tools(turn);
         self
     }
 
@@ -1014,10 +1022,10 @@ impl Assembler {
         self
     }
 
-    /// The assembler for a request of `tools`; see [`SseEncoder::tools`].
+    /// The assembler for the tools of `turn`; see [`SseEncoder::tools`].
     #[must_use]
-    pub fn tools(mut self, tools: &[Tool]) -> Self {
-        self.encoder = self.encoder.tools(tools);
+    pub fn tools(mut self, turn: &TurnRequest) -> Self {
+        self.encoder = self.encoder.tools(turn);
         self
     }
 

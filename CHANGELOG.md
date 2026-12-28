@@ -32,6 +32,13 @@ made and verified is in [docs/release.md](docs/release.md).
   ignored the flag and picked by `--difficulty`.
 - A declared window that the vendor's usage endpoint leaves out no longer costs one probe per
   `pick`: after a successful probe a login is probed again once `[snapshot] ttl_s` has passed.
+- `qb gateway`: a vendor's error answer over 64 KiB keeps its reason. The whole body was dropped, so
+  a conversation too long for the model could end as `bad_request`.
+- `qb gateway`, Responses front: a call of a `custom` tool that a client tool search loaded, or
+  that is in a namespace, comes back as `custom_tool_call`, and goes to an OpenAI login as one in later turns. It was a
+  `function_call`, which the client's handler of the tool never saw.
+- `qb gateway`, Responses front: a function named like a hosted tool declared before it
+  (`web_search`) is accepted. The request was refused as "declared twice".
 
 ## [0.7.1] - 2026-12-28
 

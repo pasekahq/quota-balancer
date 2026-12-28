@@ -796,7 +796,7 @@ fn native_tools_go_out_as_declared_with_their_own_call_items() {
             content: vec![
                 Block::ToolResult {
                     id: "call_s".into(),
-                    content: r#"[{"type":"function","name":"cal_list"}]"#.into(),
+                    content: r#"[{"type":"function","name":"cal_list"},{"type":"custom","name":"cal_note"}]"#.into(),
                     is_error: None,
                     parts: Vec::new(),
                 },
@@ -807,6 +807,23 @@ fn native_tools_go_out_as_declared_with_their_own_call_items() {
                     parts: Vec::new(),
                 },
             ],
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![Block::ToolUse {
+                id: "call_n".into(),
+                name: "cal_note".into(),
+                input: object(json!({"input": "lunch"})),
+            }],
+        },
+        Message {
+            role: Role::User,
+            content: vec![Block::ToolResult {
+                id: "call_n".into(),
+                content: "Noted".into(),
+                is_error: None,
+                parts: Vec::new(),
+            }],
         },
     ];
     let got = serde_json::to_value(build(&req, &target(AuthMode::ApiKey)).expect("builds"))
@@ -824,8 +841,10 @@ fn native_tools_go_out_as_declared_with_their_own_call_items() {
             {"type": "custom_tool_call", "call_id": "call_p", "name": "apply_patch",
              "input": "*** Begin Patch\n*** End Patch\n"},
             {"type": "tool_search_output", "status": "completed", "call_id": "call_s", "execution": "client",
-             "tools": [{"type": "function", "name": "cal_list"}]},
-            {"type": "custom_tool_call_output", "call_id": "call_p", "output": "Done!"}
+             "tools": [{"type": "function", "name": "cal_list"}, {"type": "custom", "name": "cal_note"}]},
+            {"type": "custom_tool_call_output", "call_id": "call_p", "output": "Done!"},
+            {"type": "custom_tool_call", "call_id": "call_n", "name": "cal_note", "input": "lunch"},
+            {"type": "custom_tool_call_output", "call_id": "call_n", "output": "Noted"}
         ])
     );
 }

@@ -205,6 +205,71 @@ pub fn native_kind(t: &Tool) -> Option<&str> {
     }
 }
 
+/// Names of the tools whose calls have an item type of their own, with their Responses type
+/// `custom` or `tool_search`: those the request declares, also inside a namespace, and those a
+/// client-run tool search loaded in the history.
+pub fn native_tools(req: &TurnRequest) -> Vec<(String, String)> {
+    let mut kinds: Vec<(String, String)> = Vec::new();
+    let mut add = |name: String, kind: &str| {
+        // The vendor runs a hosted tool itself, so a call by its label is of another tool.
+        let declared = req.tools.iter().find(|t| t.name == name);
+        let function = declared.is_some_and(|t| matches!(native_kind(t), None | Some("function")));
+        if !function && !kinds.iter().any(|(n, _)| *n == name) {
+            kinds.push((name, kind.to_owned()));
+        }
+    };
+    let mut search = false;
+    for tool in &req.tools {
+        match (native_kind(tool), &tool.native) {
+            (Some(kind @ ("custom" | "tool_search")), _) => {
+                search |= kind == "tool_search";
+                add(tool.name.clone(), kind);
+            }
+            (Some("namespace"), Some(native)) => custom_tools(&native.spec, None, &mut add),
+            _ => {}
+        }
+    }
+    let mut searches: Vec<&str> = Vec::new();
+    for block in req.messages.iter().flat_map(|m| &m.content) {
+        match block {
+            Block::ToolUse { id, name, .. } if search && name == TOOL_SEARCH => searches.push(id),
+            Block::ToolResult { id, content, .. } if searches.contains(&id.as_str()) => {
+                let loaded = serde_json::from_str::<Vec<Value>>(content).unwrap_or_default();
+                for tool in loaded.iter().filter_map(Value::as_object) {
+                    custom_tools(tool, None, &mut add);
+                }
+            }
+            _ => {}
+        }
+    }
+    kinds
+}
+
+/// Hands `add` the canonical name of `tool` when it is a `custom` tool, or those of the
+/// `custom` tools in it when it is a namespace.
+fn custom_tools(
+    tool: &qb_proto::Object,
+    namespace: Option<&str>,
+    add: &mut dyn FnMut(String, &str),
+) {
+    let Some(name) = tool.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    match tool.get("type").and_then(Value::as_str) {
+        Some("custom") => add(
+            join_namespace(namespace.map(str::to_owned), name.to_owned()),
+            "custom",
+        ),
+        Some("namespace") if namespace.is_none() => {
+            let inner = tool.get("tools").and_then(Value::as_array);
+            for tool in inner.into_iter().flatten().filter_map(Value::as_object) {
+                custom_tools(tool, Some(name), add);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Smallest `max_output_tokens` the vendor accepts.
 pub const MIN_OUTPUT_TOKENS: u32 = 16;
 
@@ -303,15 +368,15 @@ pub fn build<'a>(req: &'a TurnRequest, at: &Target<'_>) -> Result<CreateResponse
     })
 }
 
-/// The input items of the conversation, in order. Calls of a declared `custom` or
-/// `tool_search` tool and their results take that tool's item types.
+/// The input items of the conversation, in order. Calls of a `custom` or `tool_search` tool
+/// (see [`native_tools`]) and their results take that tool's item types.
 fn input_items<'a>(req: &'a TurnRequest, vendor: &str) -> Result<Vec<Item<'a>>, BuildError> {
+    let natives = native_tools(req);
     let kind_of = |name: &str| {
-        req.tools
+        natives
             .iter()
-            .find(|t| t.name == name)
-            .and_then(native_kind)
-            .map(str::to_owned)
+            .find(|(n, _)| n == name)
+            .map(|(_, kind)| kind.clone())
     };
     let mut call_kinds: Vec<(String, String)> = Vec::new();
     let mut input: Vec<Item<'a>> = Vec::with_capacity(req.messages.len());

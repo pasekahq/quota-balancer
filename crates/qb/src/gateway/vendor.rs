@@ -154,6 +154,50 @@ fn error_type(body: &[u8]) -> Option<String> {
     name("type").or_else(|| name("code")).map(Trace::name)
 }
 
+/// A JSON `body` cut at its end, closed there: the string it stopped in ends, or the part after
+/// the last whole value goes, and every open object and array ends. A classifier then reads its
+/// error's fields as in a short body. `None` for a body that needs no closing or is not JSON.
+fn closed(body: &[u8]) -> Option<Vec<u8>> {
+    let valid = |json: &str| serde_json::from_str::<serde_json::Value>(json).is_ok();
+    let text = String::from_utf8_lossy(body);
+    // Plain text can start with a bracket too, as in `[400] too long`.
+    let start = text.trim_start();
+    let list = start.strip_prefix('[').map(str::trim_start);
+    if !(start.starts_with('{') || list.is_some_and(|l| l.starts_with('{'))) || valid(&text) {
+        return None;
+    }
+    let mut open = Vec::new();
+    let (mut whole, mut string, mut escaped) = (0, false, false);
+    for (at, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if string => escaped = true,
+            '"' => string = !string,
+            _ if string => {}
+            '{' | '[' => {
+                open.push(if c == '{' { '}' } else { ']' });
+                whole = at + 1;
+            }
+            '}' | ']' => {
+                open.pop();
+                whole = at + 1;
+            }
+            ',' => whole = at,
+            _ => {}
+        }
+    }
+    let end: String = open.iter().rev().collect();
+    // The cut can be inside an escape, of up to 12 characters for a surrogate pair.
+    let ends = std::iter::once(text.len()).chain(text.char_indices().rev().map(|(at, _)| at));
+    let after_string = (!string && text.ends_with('"')).then(|| format!("{text}{end}"));
+    ends.take(if string { 13 } else { 0 })
+        .map(|at| format!("{}\"{end}", &text[..at]))
+        .chain(after_string)
+        .chain(std::iter::once_with(|| format!("{}{end}", &text[..whole])))
+        .find(|json| valid(json))
+        .map(String::into_bytes)
+}
+
 /// One upstream request: the URL, every header but the secret, and the body.
 pub(super) struct Request<'a> {
     pub(super) url: &'a str,
@@ -292,21 +336,28 @@ impl Answer {
     }
 
     /// The first 64 KiB of the body of an error or another short answer; empty when it cannot
-    /// be read.
+    /// be read. A longer JSON error is [`closed`] where it was cut.
     ///
     /// # Errors
     /// The turn was cancelled while reading.
     pub(super) fn short_body(&mut self, cancel: &CancelToken) -> Result<Vec<u8>, Failure> {
-        let body = self
+        let mut body = Vec::new();
+        let read = self
             .response
             .body_mut()
-            .with_config()
-            .limit(MAX_SHORT_BODY)
-            .read_to_vec();
+            .as_reader()
+            .take(MAX_SHORT_BODY)
+            .read_to_end(&mut body);
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        Ok(body.unwrap_or_default())
+        if read.is_err() {
+            return Ok(Vec::new());
+        }
+        if self.status != 200 && body.len() as u64 == MAX_SHORT_BODY {
+            return Ok(closed(&body).unwrap_or(body));
+        }
+        Ok(body)
     }
 
     /// [`Self::short_body`] of an error answer, whose type `trace` gets.
@@ -394,5 +445,87 @@ mod tests {
         let found = OnCaller::default().resolve(&uri, &attempt_config(), spent);
         let at = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
         assert_eq!(found.unwrap().to_vec(), [at]);
+    }
+
+    fn short_body(status: u16, body: &str) -> String {
+        let response = ureq::http::Response::builder()
+            .status(status)
+            .body(ureq::Body::builder().data(body))
+            .unwrap();
+        let mut answer = Answer {
+            status,
+            headers: Vec::new(),
+            response,
+        };
+        String::from_utf8(answer.short_body(&CancelToken::new()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_longer_error_body_is_cut_not_dropped() {
+        for len in [65_536, 65_537, 200_000] {
+            let body = "x".repeat(len);
+            assert_eq!(short_body(502, &body), "x".repeat(65_536), "{len}");
+        }
+    }
+
+    #[test]
+    fn a_cut_json_error_classifies_like_a_short_one() {
+        use qb_anthropic::limits as anthropic;
+        use qb_openai::limits as openai;
+        let kinds = |body: &str| {
+            let kept = short_body(400, body);
+            assert!(serde_json::from_str::<serde_json::Value>(&kept).is_ok());
+            (
+                openai::classify_response(400, &[], kept.as_bytes(), 0).kind,
+                openai::classify_chat_response(400, &[], kept.as_bytes(), 0).kind,
+                anthropic::classify_response(400, &[], kept.as_bytes()).kind,
+            )
+        };
+        // A quoted request whose words would mark a login as exhausted.
+        let quoted = r#"{\"message\": \"fix the usage limit\"} "#;
+        let reasons = [
+            r#"{"error": {"message": "maximum context length is \"9\"", "type": "invalid_request_error", "input": "@"}}"#,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: @"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"prompt is too long","input":"@"},"type":"error"}"#,
+            r#"{"error":{"type":"invalid_request_error","details":[{"message":"inner"}],"message":"prompt is too long","x":["@"]}}"#,
+            r#"{"detail":"prompt is too long: @"}"#,
+            r#"{"error":"prompt is too long: @"}"#,
+        ];
+        for reason in reasons {
+            let long = kinds(&reason.replace('@', &quoted.repeat(4000)));
+            assert_eq!(long, kinds(&reason.replace('@', quoted)), "{reason}");
+            assert_eq!(long.0, openai::FailureKind::ContextTooLong, "{reason}");
+            assert_eq!(long.1, openai::FailureKind::ContextTooLong, "{reason}");
+            assert_eq!(long.2, anthropic::FailureKind::ContextTooLong, "{reason}");
+        }
+        let no_reason = r#"{"detail":[{"type":"missing","msg":"required","input":"@"}]}"#;
+        let long = kinds(&no_reason.replace('@', &quoted.repeat(4000)));
+        assert_eq!(long.0, openai::FailureKind::BadRequest);
+        assert_eq!(long.1, openai::FailureKind::BadRequest);
+        let other = r#"{"error":{"type":"invalid_request_error","message":"bad field","input":"@"},"type":"error"}"#;
+        let long = kinds(&other.replace('@', &quoted.repeat(4000)));
+        assert_eq!(long.2, anthropic::FailureKind::BadRequest);
+
+        let ok = format!(r#"{{"data":"{}"}}"#, "x".repeat(70_000));
+        assert_eq!(short_body(200, &ok), ok[..65_536]);
+    }
+
+    #[test]
+    fn a_json_body_is_closed_wherever_it_was_cut() {
+        let whole =
+            r#" {"a": [1, {"b": "é\"\\ \ud83d\ude00"}, true, []], "c": {"d": -1.5e3}, "e": null} "#;
+        let object = whole.find('{').unwrap() + 1;
+        for cut in object..whole.trim_end().len() {
+            let kept = closed(&whole.as_bytes()[..cut]).unwrap_or_else(|| panic!("cut at {cut}"));
+            assert!(serde_json::from_slice::<serde_json::Value>(&kept).is_ok());
+        }
+        let cut = whole.find("ude00").unwrap();
+        let kept = closed(&whole.as_bytes()[..cut]).unwrap();
+        assert_eq!(kept, r#" {"a": [1, {"b": "é\"\\ "}]}"#.as_bytes());
+        assert_eq!(closed(br#"{"detail":"no""#).unwrap(), br#"{"detail":"no"}"#);
+        assert_eq!(closed(br#"[{"a":1},{"b"#).unwrap(), br#"[{"a":1},{}]"#);
+        for body in [whole, "<html>[", "", "{]", "7", "[400] too long"] {
+            assert_eq!(closed(body.as_bytes()), None, "{body}");
+        }
     }
 }
