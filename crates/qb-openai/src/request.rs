@@ -205,28 +205,38 @@ pub fn native_kind(t: &Tool) -> Option<&str> {
     }
 }
 
-/// Names and Responses types of the tools a call in `req` can name: the declared ones that are
-/// not plain functions, and the `custom` ones a client-run tool search loaded in the history.
+/// Names of the tools whose calls have an item type of their own, with their Responses type
+/// `custom` or `tool_search`: those the request declares, also inside a namespace, and those a
+/// client-run tool search loaded in the history.
 pub fn native_tools(req: &TurnRequest) -> Vec<(String, String)> {
-    let mut kinds: Vec<(String, String)> = req
-        .tools
-        .iter()
-        .filter_map(|t| Some((t.name.clone(), native_kind(t)?.to_owned())))
-        .collect();
-    if !kinds.iter().any(|(_, k)| k == "tool_search") {
-        return kinds;
+    let mut kinds: Vec<(String, String)> = Vec::new();
+    let mut add = |name: String, kind: &str| {
+        // The vendor runs a hosted tool itself, so a call by its label is of another tool.
+        let declared = req.tools.iter().find(|t| t.name == name);
+        let function = declared.is_some_and(|t| matches!(native_kind(t), None | Some("function")));
+        if !function && !kinds.iter().any(|(n, _)| *n == name) {
+            kinds.push((name, kind.to_owned()));
+        }
+    };
+    let mut search = false;
+    for tool in &req.tools {
+        match (native_kind(tool), &tool.native) {
+            (Some(kind @ ("custom" | "tool_search")), _) => {
+                search |= kind == "tool_search";
+                add(tool.name.clone(), kind);
+            }
+            (Some("namespace"), Some(native)) => custom_tools(&native.spec, None, &mut add),
+            _ => {}
+        }
     }
     let mut searches: Vec<&str> = Vec::new();
-    for b in req.messages.iter().flat_map(|m| &m.content) {
-        match b {
-            Block::ToolUse { id, name, .. } if name == TOOL_SEARCH => searches.push(id),
+    for block in req.messages.iter().flat_map(|m| &m.content) {
+        match block {
+            Block::ToolUse { id, name, .. } if search && name == TOOL_SEARCH => searches.push(id),
             Block::ToolResult { id, content, .. } if searches.contains(&id.as_str()) => {
-                for tool in serde_json::from_str::<Vec<Value>>(content).unwrap_or_default() {
-                    loaded_custom(&tool, None, &mut |name| {
-                        if !req.tools.iter().any(|t| t.name == name) {
-                            kinds.push((name, "custom".to_owned()));
-                        }
-                    });
+                let loaded = serde_json::from_str::<Vec<Value>>(content).unwrap_or_default();
+                for tool in loaded.iter().filter_map(Value::as_object) {
+                    custom_tools(tool, None, &mut add);
                 }
             }
             _ => {}
@@ -235,25 +245,25 @@ pub fn native_tools(req: &TurnRequest) -> Vec<(String, String)> {
     kinds
 }
 
-/// Hands `found` the canonical name of `tool` when it is a `custom` tool, or those of the
+/// Hands `add` the canonical name of `tool` when it is a `custom` tool, or those of the
 /// `custom` tools in it when it is a namespace.
-fn loaded_custom(tool: &Value, namespace: Option<&str>, found: &mut dyn FnMut(String)) {
+fn custom_tools(
+    tool: &qb_proto::Object,
+    namespace: Option<&str>,
+    add: &mut dyn FnMut(String, &str),
+) {
     let Some(name) = tool.get("name").and_then(Value::as_str) else {
         return;
     };
     match tool.get("type").and_then(Value::as_str) {
-        Some("custom") => found(join_namespace(
-            namespace.map(str::to_owned),
-            name.to_owned(),
-        )),
+        Some("custom") => add(
+            join_namespace(namespace.map(str::to_owned), name.to_owned()),
+            "custom",
+        ),
         Some("namespace") if namespace.is_none() => {
-            for inner in tool
-                .get("tools")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                loaded_custom(inner, Some(name), found);
+            let inner = tool.get("tools").and_then(Value::as_array);
+            for tool in inner.into_iter().flatten().filter_map(Value::as_object) {
+                custom_tools(tool, Some(name), add);
             }
         }
         _ => {}

@@ -56,7 +56,7 @@ Messages client on a ChatGPT login. What does not survive a crossing:
 | `user` text and images | one `message` item of `input_text` and `input_image` (a base64 `data:` URL, detail `auto`) parts |
 | `assistant` text | one assistant `message` item of `output_text` parts |
 | `tool_use{id,name,input}` | `function_call{call_id: id, name, arguments: input as JSON}` |
-| `tool_use` of a `custom` tool, declared or loaded by a client tool search in the history | `custom_tool_call{call_id, name, input}`, `input` the call's string `input` argument |
+| `tool_use` of a `custom` tool, declared (also in a namespace) or loaded by a client tool search in the history | `custom_tool_call{call_id, name, input}`, `input` the call's string `input` argument |
 | `tool_use` of the declared `tool_search` tool | `tool_search_call{call_id, execution: client, status: completed, arguments: input}` |
 | `tool_result{id,content}` | `function_call_output{call_id: id, output: content}`, or `custom_tool_call_output` / `tool_search_output{tools: content parsed as a JSON array}` when it answers such a call |
 | `thinking` of the picked vendor whose `opaque` is a reasoning item | that `reasoning` item (`summary`, `encrypted_content`) |
@@ -299,9 +299,8 @@ carries no `reasoning`, no effort and no `include`. The stream's event bound is
 `stream::event_bound` of the body's size. A 200 streams through `stream::Reader` into the turn and
 ends with the stop reason and the windows of `limits::rate_limits`, read with the gateway's clock;
 any other status reads up to 64 KiB of the body and ends with `limits::classify_response`, whose
-usage limit already carries its limiting window at 1.0. Of a longer JSON body only the `type`,
-`code` and `message` of the error in those 64 KiB count, so that a request the vendor quotes back
-is not searched for the words of a limit.
+usage limit already carries its limiting window at 1.0. A longer JSON body is
+closed where it was cut and classifies like a short one.
 
 Every login of `api = "chat_completions"`, an `api_key` login, runs through `chat_upstream` in
 `crates/qb/src/gateway/chat_upstream.rs` over the same transport; any other credential is an
@@ -489,7 +488,7 @@ and a turn that fails `TurnRequest::validate`.
 4. per tool call, a `function_call` item `fc_<id>_<n>` with `call_id` = the canonical id:
    `output_item.added`, `function_call_arguments.delta` with the whole arguments,
    `function_call_arguments.done`, `output_item.done`; a call of a `custom` tool, declared in
-   the request or loaded by a client `tool_search_output` of its history, is instead a `custom_tool_call` item `ctc_<id>_<n>` (its `input` the call's string
+   the request, also in a namespace, or loaded by a client `tool_search_output` of its history, is instead a `custom_tool_call` item `ctc_<id>_<n>` (its `input` the call's string
    `input` argument) and one of its `tool_search` tool a `tool_search_call` item `tsc_<id>_<n>`
    (`execution: client`, `arguments` the call's input), each `output_item.added` then
    `output_item.done` (`SseEncoder::tools`, `Assembler::tools`);

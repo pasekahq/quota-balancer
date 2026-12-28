@@ -154,48 +154,44 @@ fn error_type(body: &[u8]) -> Option<String> {
     name("type").or_else(|| name("code")).map(Trace::name)
 }
 
-/// The error object that the start of a longer JSON body shows: its `type`, `code` and `message`
-/// as far as they arrived. A cut body does not parse, and searching its text for the words of a
-/// limit would also find them in a request the vendor quotes. `None` for a body that is whole
-/// or no JSON object.
-fn cut_error(body: &[u8]) -> Option<Vec<u8>> {
-    if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() {
+/// A JSON `body` cut at its end, closed there: the string it stopped in ends, or the part after
+/// the last whole value goes, and every open object and array ends. It then classifies like a
+/// short body, by its error's fields and not by any words in it. `None` for a body that needs no
+/// closing or is not JSON.
+fn closed(body: &[u8]) -> Option<Vec<u8>> {
+    let valid = |json: &str| serde_json::from_str::<serde_json::Value>(json).is_ok();
+    let text = String::from_utf8_lossy(body);
+    if !text.trim_start().starts_with(['{', '[']) || valid(&text) {
         return None;
     }
-    let text = String::from_utf8_lossy(body);
-    let text = text.trim_start().strip_prefix('{')?;
-    let object = value_of(text, "error")
-        .and_then(|v| v.strip_prefix('{'))
-        .unwrap_or(text);
-    let mut error = serde_json::Map::new();
-    for key in ["type", "code", "message"] {
-        let Some(value) = value_of(object, key).filter(|v| v.starts_with('"')) else {
-            continue;
-        };
-        let whole = serde_json::Deserializer::from_str(value)
-            .into_iter::<String>()
-            .next();
-        let value = match whole {
-            Some(Ok(value)) => value,
-            _ => value[1..].to_owned(),
-        };
-        error.insert(key.to_owned(), value.into());
+    let mut open = Vec::new();
+    let (mut whole, mut string, mut escaped) = (0, false, false);
+    for (at, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if string => escaped = true,
+            '"' => string = !string,
+            _ if string => {}
+            '{' | '[' => {
+                open.push(if c == '{' { '}' } else { ']' });
+                whole = at + 1;
+            }
+            '}' | ']' => {
+                open.pop();
+                whole = at + 1;
+            }
+            ',' => whole = at,
+            _ => {}
+        }
     }
-    Some(
-        serde_json::json!({ "type": "error", "error": error })
-            .to_string()
-            .into_bytes(),
-    )
-}
-
-/// The JSON text from the value of the first `key` on. A quote inside a string is escaped, so
-/// only a key matches.
-fn value_of<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let key = format!("\"{key}\"");
-    json.match_indices(&key).find_map(|(at, _)| {
-        let rest = json[at + key.len()..].trim_start().strip_prefix(':')?;
-        Some(rest.trim_start())
-    })
+    let end: String = open.iter().rev().collect();
+    // The cut can be inside an escape, of up to 12 characters for a surrogate pair.
+    let ends = std::iter::once(text.len()).chain(text.char_indices().rev().map(|(at, _)| at));
+    ends.take(if string { 13 } else { 0 })
+        .map(|at| format!("{}\"{end}", &text[..at]))
+        .chain(std::iter::once_with(|| format!("{}{end}", &text[..whole])))
+        .find(|json| valid(json))
+        .map(String::into_bytes)
 }
 
 /// One upstream request: the URL, every header but the secret, and the body.
@@ -336,7 +332,7 @@ impl Answer {
     }
 
     /// The first 64 KiB of the body of an error or another short answer; empty when it cannot
-    /// be read. Of a longer JSON error only the error itself is kept, see [`cut_error`].
+    /// be read. A longer JSON error is [`closed`] where it was cut.
     ///
     /// # Errors
     /// The turn was cancelled while reading.
@@ -355,7 +351,7 @@ impl Answer {
             return Ok(Vec::new());
         }
         if self.status != 200 && body.len() as u64 == MAX_SHORT_BODY {
-            return Ok(cut_error(&body).unwrap_or(body));
+            return Ok(closed(&body).unwrap_or(body));
         }
         Ok(body)
     }
@@ -469,44 +465,57 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_json_error_keeps_its_reason_and_not_the_quoted_request() {
-        use qb_openai::limits;
-        let quoted = "the usage limit \\\"message\\\": \\\"no\\\" ".repeat(4000);
-        let long = [
-            format!(
-                r#"{{"error": {{"message": "This model's maximum context length is 9 \"tokens\".", "type": "invalid_request_error", "code": null, "input": "{quoted}"}}}}"#
-            ),
-            format!(
-                r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"prompt is too long: {quoted}"}}}}"#
-            ),
-        ];
-        for body in &long {
+    fn a_cut_json_error_classifies_like_a_short_one() {
+        use qb_anthropic::limits as anthropic;
+        use qb_openai::limits as openai;
+        let kinds = |body: &str| {
             let kept = short_body(400, body);
-            for kind in [
-                limits::classify_response(400, &[], kept.as_bytes(), 0).kind,
-                limits::classify_chat_response(400, &[], kept.as_bytes(), 0).kind,
-            ] {
-                assert_eq!(kind, limits::FailureKind::ContextTooLong, "{kept:.200}");
-            }
-            let kind = qb_anthropic::limits::classify_response(400, &[], kept.as_bytes()).kind;
-            assert_eq!(kind, qb_anthropic::limits::FailureKind::ContextTooLong);
-            assert_eq!(
-                error_type(kept.as_bytes()).as_deref(),
-                Some("invalid_request_error")
-            );
+            assert!(serde_json::from_str::<serde_json::Value>(&kept).is_ok());
+            (
+                openai::classify_response(400, &[], kept.as_bytes(), 0).kind,
+                openai::classify_chat_response(400, &[], kept.as_bytes(), 0).kind,
+                anthropic::classify_response(400, &[], kept.as_bytes()).kind,
+            )
+        };
+        // A quoted request whose words would mark a login as exhausted.
+        let quoted = r#"{\"message\": \"fix the usage limit\"} "#;
+        let reasons = [
+            r#"{"error": {"message": "maximum context length is \"9\"", "type": "invalid_request_error", "input": "@"}}"#,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: @"}}"#,
+            r#"{"error":{"type":"invalid_request_error","details":[{"message":"inner"}],"message":"prompt is too long","x":["@"]}}"#,
+            r#"{"detail":"prompt is too long: @"}"#,
+            r#"{"error":"prompt is too long: @"}"#,
+        ];
+        for reason in reasons {
+            let long = kinds(&reason.replace('@', &quoted.repeat(4000)));
+            assert_eq!(long, kinds(&reason.replace('@', quoted)), "{reason}");
+            assert_eq!(long.0, openai::FailureKind::ContextTooLong, "{reason}");
+            assert_eq!(long.1, openai::FailureKind::ContextTooLong, "{reason}");
+            assert_eq!(long.2, anthropic::FailureKind::ContextTooLong, "{reason}");
         }
-        assert!(short_body(400, &long[0]).contains(r#"is 9 \"tokens\"."#));
+        let no_reason = r#"{"detail":[{"type":"missing","msg":"required","input":"@"}]}"#;
+        let long = kinds(&no_reason.replace('@', &quoted.repeat(4000)));
+        assert_eq!(long.0, openai::FailureKind::BadRequest);
+        assert_eq!(long.1, openai::FailureKind::BadRequest);
 
-        // No reason of its own: the words in the quoted request classify nothing.
-        let body =
-            format!(r#"{{"detail":[{{"type":"missing","msg":"required","input":"{quoted}"}}]}}"#);
-        let kept = short_body(400, &body);
-        let kind = limits::classify_response(400, &[], kept.as_bytes(), 0).kind;
-        assert_eq!(kind, limits::FailureKind::BadRequest);
+        let ok = format!(r#"{{"data":"{}"}}"#, "x".repeat(70_000));
+        assert_eq!(short_body(200, &ok), ok[..65_536]);
+    }
 
-        // An answer that is no error, and a whole body, stay as they are.
-        let whole = r#"{"error":{"message":"no"},"id":1}"#;
-        assert_eq!(short_body(400, whole), whole);
-        assert_eq!(short_body(200, &long[0]), long[0][..65_536]);
+    #[test]
+    fn a_json_body_is_closed_wherever_it_was_cut() {
+        let whole =
+            r#" {"a": [1, {"b": "é\"\\ \ud83d\ude00"}, true, []], "c": {"d": -1.5e3}, "e": null} "#;
+        let object = whole.find('{').unwrap() + 1;
+        for cut in object..whole.trim_end().len() {
+            let kept = closed(&whole.as_bytes()[..cut]).unwrap_or_else(|| panic!("cut at {cut}"));
+            assert!(serde_json::from_slice::<serde_json::Value>(&kept).is_ok());
+        }
+        let cut = whole.find("ude00").unwrap();
+        let kept = closed(&whole.as_bytes()[..cut]).unwrap();
+        assert_eq!(kept, r#" {"a": [1, {"b": "é\"\\ "}]}"#.as_bytes());
+        for body in [whole, "<html>[", "", "{]", "7"] {
+            assert_eq!(closed(body.as_bytes()), None, "{body}");
+        }
     }
 }

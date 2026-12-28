@@ -588,8 +588,6 @@ impl SseEncoder {
     #[must_use]
     pub fn tools(mut self, turn: &TurnRequest) -> Self {
         self.native = native_tools(turn);
-        self.native
-            .retain(|(_, k)| matches!(k.as_str(), "custom" | "tool_search"));
         self
     }
 

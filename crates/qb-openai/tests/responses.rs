@@ -547,22 +547,38 @@ fn calls_of_custom_and_tool_search_tools_stream_as_their_own_items() {
 }
 
 #[test]
-fn calls_of_a_custom_tool_a_search_loaded_are_custom_tool_calls() {
+fn calls_of_custom_tools_in_a_namespace_or_loaded_by_a_search_are_custom_tool_calls() {
     let body = json!({"model": "gpt-chat",
-    "tools": [{"type": "tool_search", "execution": "client"}, {"type": "function", "name": "both"}],
+    "tools": [
+        {"type": "tool_search", "execution": "client"},
+        {"type": "function", "name": "both"},
+        {"type": "web_search"},
+        {"type": "namespace", "name": "ink", "tools": [
+            {"type": "custom", "name": "draw"}, {"type": "function", "name": "wash"}
+        ]}
+    ],
     "input": [
         {"role": "user", "content": "draw"},
         {"type": "tool_search_call", "execution": "client", "call_id": "call_s", "arguments": {"query": "draw"}},
         {"type": "tool_search_output", "execution": "client", "call_id": "call_s", "tools": [
             {"type": "custom", "name": "sketch"},
             {"type": "custom", "name": "both"},
+            {"type": "custom", "name": "web_search"},
             {"type": "function", "name": "list"},
             {"type": "namespace", "name": "art", "tools": [{"type": "custom", "name": "paint"}]}
         ]}
     ]});
     let req = decode(&body).expect("decodes");
     let mut asm = Assembler::new("test1", "gpt-5.5", NOW, VENDOR).tools(&req.turn);
-    for name in ["sketch", "art/paint", "list", "both"] {
+    for name in [
+        "sketch",
+        "art/paint",
+        "ink/draw",
+        "web_search",
+        "list",
+        "both",
+        "ink/wash",
+    ] {
         asm.push(&StreamEvent::ToolCall {
             tool_call: ToolCall {
                 id: name.into(),
@@ -588,6 +604,9 @@ fn calls_of_a_custom_tool_a_search_loaded_are_custom_tool_calls() {
         [
             "custom_tool_call",
             "custom_tool_call",
+            "custom_tool_call",
+            "custom_tool_call",
+            "function_call",
             "function_call",
             "function_call"
         ]
