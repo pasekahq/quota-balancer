@@ -731,7 +731,7 @@ impl Gateway {
         login: &GatewayLogin,
         now: u64,
     ) -> Result<Credential, CredError> {
-        self.store.load(login, now, false)
+        self.store.load(login, now, None)
     }
 
     /// The current hashes of the `token_file` clients.
@@ -1659,10 +1659,14 @@ impl Gateway {
         // The version that refused the turn, and its failure, while the one before it runs.
         let mut refused: Option<(String, Failure)> = None;
         let mut refreshed = false;
-        let mut force = false;
+        // The credential the vendor rejected, while the turn runs again on another one.
+        let mut rejected: Option<Credential> = None;
         let started = Instant::now();
         loop {
-            let loaded = self.store.load(entry, now, std::mem::take(&mut force));
+            let stale = rejected.take();
+            let loaded = self
+                .store
+                .load(entry, now, stale.as_ref().map(Credential::secret));
             // After the load, which may have refreshed the file, and before the request, so a 401
             // blames the credential this attempt sends and not a file replaced meanwhile.
             let fingerprint = creds::fingerprint(&entry.credentials);
@@ -1709,7 +1713,6 @@ impl Gateway {
             );
             relay.trace = trace;
             let mut result = result.map_err(|f| redact(f, &credential));
-            drop(credential);
             turn.cancel.clear();
             let refresh = !refreshed
                 && !relay.emitted
@@ -1717,9 +1720,10 @@ impl Gateway {
                 && stale_token(&result, entry.kind);
             if refresh {
                 refreshed = true;
-                force = true;
+                rejected = Some(credential);
                 continue;
             }
+            drop(credential);
             if let Some(family) = family {
                 let open = !relay.emitted && !turn.cancel.is_cancelled();
                 match self.versioned(served, family, &mut attempt, refused.take(), result, open) {
@@ -1746,9 +1750,8 @@ impl Gateway {
         let login = attempt.login_label.clone().unwrap_or_default();
         log::warn(&format!("gateway: {e}"));
         progress.unloaded = Some(e.message);
-        if e.unusable {
-            self.report_unusable(Some(lease), &login, fingerprint);
-        } else {
+        let renewed = e.unusable && self.report_unusable(Some(lease), &login, fingerprint);
+        if !e.unusable {
             // A token endpoint that timed out or failed passes by itself: `error` marks
             // nothing, and the turn moves on to another login, ending `unavailable` and
             // retryable when there is none.
@@ -1757,7 +1760,7 @@ impl Gateway {
             progress.unmarked.push(login.clone());
         }
         progress.tried.push(attempt);
-        progress.failed.push(login);
+        progress.failed.extend((!renewed).then_some(login));
         Next::Retry
     }
 
@@ -1896,10 +1899,10 @@ impl Gateway {
                 progress.vendor_wait = nearest(progress.vendor_wait, Some(until));
             }
             if login_scoped(failure.kind) {
-                if failure.kind == FailureKind::Auth {
-                    self.report_dead(&login, &relay.fingerprint);
-                }
-                progress.failed.push(login);
+                // A credential written meanwhile may serve this very turn.
+                let renewed = failure.kind == FailureKind::Auth
+                    && self.report_dead(&login, &relay.fingerprint);
+                progress.failed.extend((!renewed).then_some(login));
                 return Next::Retry;
             }
             let vendor_scoped = matches!(
@@ -2477,6 +2480,7 @@ impl Gateway {
             credential: Some(fp.to_owned()),
         });
         self.took(took, login, fp);
+        self.announce_newer(login, fp);
     }
 
     /// Remembers that qbd holds `fp` for `login`, when it `took` a report of it: a refresh by
@@ -2491,8 +2495,8 @@ impl Gateway {
     /// `auth_dead` and the next pick of the turn skips it: the credential of fingerprint `fp`
     /// failed even after a refresh, or its file is unusable, and neither passes by itself. A
     /// credential written later has another fingerprint, which [`Self::announce_credential`]
-    /// brings to qbd.
-    fn report_dead(&self, login: &str, fp: &str) {
+    /// brings to qbd. True when the file holds such a one already.
+    fn report_dead(&self, login: &str, fp: &str) -> bool {
         let took = self.send_report(&ReportRequest {
             lease_id: None,
             login: Some(login.to_owned()),
@@ -2503,17 +2507,36 @@ impl Gateway {
             credential: Some(fp.to_owned()),
         });
         self.took(took, login, fp);
+        self.announce_newer(login, fp)
+    }
+
+    /// After an `http_401` of the credential of fingerprint `fp`: announces the one in the file
+    /// of `login` when it is another by now. It was replaced while the attempt ran, so its own
+    /// announcement came before this report, and the mark of the old one would stay. True when it
+    /// is another.
+    fn announce_newer(&self, login: &str, fp: &str) -> bool {
+        let config = self.config();
+        let Some(entry) = config.login(login) else {
+            return false;
+        };
+        let now = creds::fingerprint(&entry.credentials);
+        if now == fp {
+            return false;
+        }
+        self.announce(login, &now);
+        true
     }
 
     /// Reports that the credential file of `login`, of fingerprint `fp`, is unusable: an
     /// `http_401` for `lease`, which it releases, or for the login without a lease, then
     /// [`Self::report_dead`], so qbd skips the login until another credential is announced.
-    pub(super) fn report_unusable(&self, lease: Option<&str>, login: &str, fp: &str) {
-        match lease {
-            Some(lease) => self.report_401(lease, login, fp, Vec::new()),
-            None => self.report_dead(login, fp),
+    pub(super) fn report_unusable(&self, lease: Option<&str>, login: &str, fp: &str) -> bool {
+        if let Some(lease) = lease {
+            self.report_401(lease, login, fp, Vec::new());
+        } else {
+            self.report_dead(login, fp);
         }
-        self.report_dead(login, fp);
+        self.report_dead(login, fp)
     }
 
     /// Tells qbd that `login` serves `model` again, which clears the mark a `model_unavailable`

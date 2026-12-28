@@ -906,7 +906,9 @@ The previous token stays accepted until `grace_until`, the time of the rotation 
 
 `token_sha256_prefix` is the first 12 hex characters of the new token's SHA-256. An unknown
 name is 404 `bad_request`, a client with `token_sha256` 409 `bad_request`. A file that cannot be
-written is 500 `unavailable`: the token file and the accepted tokens stay as they were.
+written is 500 `unavailable`: the token file and the accepted tokens stay as they were. When only
+the sync of the directory fails after the token file was replaced, the new token counts: the
+answer is 200, and the gateway logs a warning.
 
 ### `POST /v1/model/logins/{name}/key`
 

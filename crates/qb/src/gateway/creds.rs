@@ -323,8 +323,8 @@ impl CredentialStore {
     }
 
     /// The credential of the entry `login` in its file, which must hold its kind, at `now`. An OAuth token
-    /// expiring within [`REFRESH_MARGIN_S`], or any such token when `stale` (the vendor just
-    /// rejected it), is refreshed first unless another attempt already replaced it; an expiring
+    /// expiring within [`REFRESH_MARGIN_S`], or the token `rejected` that the vendor just
+    /// refused, is refreshed first unless another attempt already replaced it; an expiring
     /// `chatgpt_oauth` token without `refresh_token` is used as it is. A refreshed pair that
     /// cannot be written serves from memory, and each load tries to write it again.
     ///
@@ -335,7 +335,7 @@ impl CredentialStore {
         &self,
         login: &GatewayLogin,
         now: u64,
-        stale: bool,
+        rejected: Option<&str>,
     ) -> Result<Credential, CredError> {
         let (file, kind) = (login.credentials.as_path(), login.kind);
         let (first, unsaved) = self.stored(file)?;
@@ -362,6 +362,7 @@ impl CredentialStore {
             .expires_at
             .is_some_and(|at| at <= now.saturating_add(REFRESH_MARGIN_S));
         let as_is = first.kind == Kind::ChatgptOauth && first.refresh_token.is_none();
+        let stale = rejected == Some(token.as_str());
         if unsaved.is_none() && !stale && (!expiring || as_is) {
             return Ok(oauth(token, account_id));
         }
@@ -374,7 +375,7 @@ impl CredentialStore {
         let expiring = again
             .expires_at
             .is_some_and(|at| at <= now.saturating_add(REFRESH_MARGIN_S));
-        if !expiring && (!stale || *current != *token) {
+        if !expiring && rejected != Some(current.as_str()) {
             return Ok(oauth(current, account_id));
         }
         let refresh_token = secret(file, "refresh_token", again.refresh_token.as_ref())?;
@@ -688,10 +689,10 @@ mod tests {
     fn api_keys_and_fresh_tokens_load_as_they_are() {
         let (s, calls) = store(None);
         let f = file("key", r#"{"type":"api_key","key":"test-token-1"}"#, 0o600);
-        let c = s.load(&entry("login-1", &f, KEY), NOW, false).unwrap();
+        let c = s.load(&entry("login-1", &f, KEY), NOW, None).unwrap();
         assert_eq!((c.kind(), c.secret()), ("api_key", "test-token-1"));
         let f = file("fresh", &oauth("access-0", NOW + 600), 0o600);
-        let c = s.load(&entry("login-1", &f, KIND), NOW, false).unwrap();
+        let c = s.load(&entry("login-1", &f, KIND), NOW, None).unwrap();
         assert_eq!((c.kind(), c.secret()), ("oauth_anthropic", "access-0"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
@@ -707,7 +708,7 @@ mod tests {
 
     #[test]
     fn a_chatgpt_token_is_refreshed_when_expiring_or_stale_and_keeps_its_account() {
-        for (expires_at, stale) in [(NOW + 30, false), (NOW + 600, true)] {
+        for (expires_at, stale) in [(NOW + 30, None), (NOW + 600, Some("access-0"))] {
             let (s, calls) = store(None);
             let f = file(
                 "chatgpt",
@@ -739,7 +740,7 @@ mod tests {
             chatgpt(None, NOW - 600),
         ] {
             let f = file("chatgpt-as-is", &body, 0o600);
-            let c = s.load(&entry("login-1", &f, CHATGPT), NOW, false).unwrap();
+            let c = s.load(&entry("login-1", &f, CHATGPT), NOW, None).unwrap();
             assert_eq!(
                 (c.kind(), c.secret(), c.account_id()),
                 ("chatgpt_oauth", "access-0", Some("account-1"))
@@ -749,7 +750,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let f = file("chatgpt-stale", &chatgpt(None, NOW + 600), 0o600);
         let e = s
-            .load(&entry("login-1", &f, CHATGPT), NOW, true)
+            .load(&entry("login-1", &f, CHATGPT), NOW, Some("access-0"))
             .unwrap_err();
         assert!(e.unusable, "{e}");
         assert!(e.message.starts_with(&f.display().to_string()), "{e}");
@@ -779,13 +780,13 @@ mod tests {
         ] {
             let f = file("chatgpt-bad", &body, 0o600);
             let e = s
-                .load(&entry("login-1", &f, CHATGPT), NOW, false)
+                .load(&entry("login-1", &f, CHATGPT), NOW, None)
                 .unwrap_err();
             assert!(e.unusable && e.message.contains(want), "{body}: {e}");
             assert!(!e.message.contains(MARK), "{body}: {e}");
         }
         let f = file("chatgpt-kind", &chatgpt(None, NOW), 0o600);
-        let e = s.load(&entry("login-1", &f, KIND), NOW, false).unwrap_err();
+        let e = s.load(&entry("login-1", &f, KIND), NOW, None).unwrap_err();
         assert!(
             e.message
                 .contains("has type `chatgpt_oauth`, the config says `oauth_anthropic`"),
@@ -833,7 +834,7 @@ mod tests {
             ),
         ] {
             let f = file("foreign", &body, 0o600);
-            let e = s.load(&entry("login-1", &f, kind), NOW, false).unwrap_err();
+            let e = s.load(&entry("login-1", &f, kind), NOW, None).unwrap_err();
             assert!(e.unusable, "{e}");
             assert!(
                 e.message
@@ -848,7 +849,7 @@ mod tests {
     fn a_file_of_another_kind_than_configured_is_refused() {
         let (s, _) = store(None);
         let f = file("kind", r#"{"type":"api_key","key":"test-token-1"}"#, 0o600);
-        let e = s.load(&entry("login-1", &f, KIND), NOW, false).unwrap_err();
+        let e = s.load(&entry("login-1", &f, KIND), NOW, None).unwrap_err();
         assert!(e.unusable, "{e}");
         assert!(
             e.message
@@ -862,7 +863,7 @@ mod tests {
         let (s, _) = store(None);
         for mode in [0o640, 0o604, 0o660, 0o644] {
             let f = file("mode", r#"{"type":"api_key","key":"test-token-1"}"#, mode);
-            let e = s.load(&entry("login-1", &f, KEY), NOW, false).unwrap_err();
+            let e = s.load(&entry("login-1", &f, KEY), NOW, None).unwrap_err();
             assert!(
                 e.unusable && e.message.contains("too open"),
                 "{mode:o}: {e}"
@@ -872,7 +873,7 @@ mod tests {
         let target = file("target", r#"{"type":"api_key","key":"k"}"#, 0o600);
         std::os::unix::fs::symlink(&target, d.join("link.json")).unwrap();
         assert!(
-            s.load(&entry("login-1", &d.join("link.json"), KEY), NOW, false)
+            s.load(&entry("login-1", &d.join("link.json"), KEY), NOW, None)
                 .is_err()
         );
     }
@@ -881,7 +882,7 @@ mod tests {
     fn an_expiring_token_is_refreshed_and_written_back_atomically() {
         let (s, calls) = store(None);
         let f = file("refresh", &oauth("access-0", NOW + 30), 0o600);
-        let c = s.load(&entry("login-1", &f, KIND), NOW, false).unwrap();
+        let c = s.load(&entry("login-1", &f, KIND), NOW, None).unwrap();
         assert_eq!(c.secret(), "access-1");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let meta = std::fs::metadata(&f).unwrap();
@@ -896,7 +897,7 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["login-1.json"], "no temporary file is left");
-        let again = s.load(&entry("login-1", &f, KIND), NOW, false).unwrap();
+        let again = s.load(&entry("login-1", &f, KIND), NOW, None).unwrap();
         assert_eq!(again.secret(), "access-1");
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -909,12 +910,11 @@ mod tests {
     fn a_stale_token_is_refreshed_once_across_attempts() {
         let (s, calls) = store(None);
         let f = file("stale", &oauth("access-0", NOW + 600), 0o600);
-        assert_eq!(
-            s.load(&entry("login-1", &f, KIND), NOW, true)
-                .unwrap()
-                .secret(),
-            "access-1"
-        );
+        // Two turns ran on one token, and the vendor rejected it for both.
+        for _ in 0..2 {
+            let c = s.load(&entry("login-1", &f, KIND), NOW, Some("access-0"));
+            assert_eq!(c.unwrap().secret(), "access-1");
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -924,7 +924,7 @@ mod tests {
             let (s, _) = store(Some(rejected));
             let body = oauth("access-0", NOW);
             let f = file("fail", &body, 0o600);
-            let e = s.load(&entry("login-1", &f, KIND), NOW, false).unwrap_err();
+            let e = s.load(&entry("login-1", &f, KIND), NOW, None).unwrap_err();
             assert_eq!(e.unusable, rejected);
             assert!(!e.message.contains(MARK), "{e}");
             assert_eq!(std::fs::read_to_string(&f).unwrap(), body);
@@ -951,7 +951,7 @@ mod tests {
         };
         let (s, _) = store(None);
         let s = s.sandboxed(vec![held]);
-        let e = s.load(&entry("login-1", &f, KEY), NOW, false).unwrap_err();
+        let e = s.load(&entry("login-1", &f, KEY), NOW, None).unwrap_err();
         let want = format!("{}: Permission denied (os error 13)", f.display());
         assert_eq!((e.unusable, e.message), (true, want));
     }
@@ -969,7 +969,7 @@ mod tests {
             std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
             return;
         }
-        let e = s.load(&entry("login-1", &f, KIND), NOW, false).unwrap_err();
+        let e = s.load(&entry("login-1", &f, KIND), NOW, None).unwrap_err();
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!e.unusable && e.message.contains("cannot write"), "{e}");
         assert!(!e.message.contains(MARK), "{e}");
@@ -1027,11 +1027,11 @@ mod tests {
         let dir = f.parent().unwrap();
         let login = entry("login-1", &f, KIND);
         for _ in 0..2 {
-            assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-1");
+            assert_eq!(s.load(&login, NOW, None).unwrap().secret(), "access-1");
             assert_eq!(std::fs::read_to_string(&f).unwrap(), oauth("access-0", NOW));
         }
         chmod(dir, 0o700);
-        assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-1");
+        assert_eq!(s.load(&login, NOW, None).unwrap().secret(), "access-1");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let stored: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
@@ -1042,15 +1042,15 @@ mod tests {
 
     #[test]
     fn an_unsaved_pair_is_refreshed_with_its_own_token() {
-        for (now, stale) in [(NOW + 3600, false), (NOW, true)] {
+        for (now, stale) in [(NOW + 3600, None), (NOW, Some("access-1"))] {
             let Some((s, f, calls)) = closing("unsaved-again") else {
                 return;
             };
             let login = entry("login-1", &f, KIND);
-            assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-1");
+            assert_eq!(s.load(&login, NOW, None).unwrap().secret(), "access-1");
             assert_eq!(s.load(&login, now, stale).unwrap().secret(), "access-2");
             chmod(f.parent().unwrap(), 0o700);
-            assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-2");
+            assert_eq!(s.load(&login, NOW, None).unwrap().secret(), "access-2");
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
     }
@@ -1062,14 +1062,17 @@ mod tests {
         };
         let dir = f.parent().unwrap();
         let login = entry("login-1", &f, KIND);
-        assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-1");
+        assert_eq!(s.load(&login, NOW, None).unwrap().secret(), "access-1");
         // The rename works, and opening the directory for its sync does not.
         chmod(dir, 0o300);
-        assert_eq!(s.load(&login, NOW, true).unwrap().secret(), "access-2");
+        assert_eq!(
+            s.load(&login, NOW, Some("access-1")).unwrap().secret(),
+            "access-2"
+        );
         chmod(dir, 0o700);
         let stored = std::fs::read_to_string(&f).unwrap();
         assert!(stored.contains(r#""access-1""#), "only the retry wrote");
-        assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-2");
+        assert_eq!(s.load(&login, NOW, None).unwrap().secret(), "access-2");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
@@ -1079,11 +1082,11 @@ mod tests {
             return;
         };
         let login = entry("login-1", &f, KIND);
-        assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-1");
+        assert_eq!(s.load(&login, NOW, None).unwrap().secret(), "access-1");
         chmod(f.parent().unwrap(), 0o700);
         let signed_in = oauth("access-new", NOW + 600);
         std::fs::write(&f, &signed_in).unwrap();
-        assert_eq!(s.load(&login, NOW, false).unwrap().secret(), "access-new");
+        assert_eq!(s.load(&login, NOW, None).unwrap().secret(), "access-new");
         assert_eq!(std::fs::read_to_string(&f).unwrap(), signed_in);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -1098,14 +1101,15 @@ mod tests {
                 let (s, _) = store(None);
                 for _ in 0..300 {
                     let c = s
-                        .load(&entry("login-1", &f, KIND), NOW - 7200, false)
+                        .load(&entry("login-1", &f, KIND), NOW - 7200, None)
                         .unwrap();
                     assert!(c.secret().starts_with("access-"));
                 }
             })
         };
         for _ in 0..100 {
-            s.load(&entry("login-1", &f, KIND), NOW, true).unwrap();
+            s.load(&entry("login-1", &f, KIND), NOW, Some("access-0"))
+                .unwrap();
         }
         reader.join().unwrap();
     }
@@ -1144,14 +1148,19 @@ mod tests {
         let two = file("two", &oauth("access-0", NOW), 0o600);
         let stuck = {
             let s = Arc::clone(&s);
-            std::thread::spawn(move || s.load(&entry("login-1", &one, KIND), NOW, true).unwrap())
+            std::thread::spawn(move || {
+                s.load(&entry("login-1", &one, KIND), NOW, Some("access-0"))
+                    .unwrap()
+            })
         };
         on_enter.recv_timeout(Duration::from_secs(10)).unwrap();
         let (done, finished) = mpsc::channel();
         let other = {
             let s = Arc::clone(&s);
             std::thread::spawn(move || {
-                let c = s.load(&entry("login-2", &two, KIND), NOW, true).unwrap();
+                let c = s
+                    .load(&entry("login-2", &two, KIND), NOW, Some("access-0"))
+                    .unwrap();
                 done.send(c.secret().to_owned()).unwrap();
             })
         };
@@ -1169,7 +1178,7 @@ mod tests {
         let f = file("shared", &chatgpt(Some("refresh-0"), NOW + 30), 0o600);
         let load = |login: &'static str| {
             let (s, f) = (Arc::clone(&s), f.clone());
-            std::thread::spawn(move || s.load(&entry(login, &f, CHATGPT), NOW, false).unwrap())
+            std::thread::spawn(move || s.load(&entry(login, &f, CHATGPT), NOW, None).unwrap())
         };
         let (one, two) = (load("login-1"), load("login-2"));
         for t in [one, two] {
@@ -1218,7 +1227,7 @@ mod tests {
         for (body, want) in cases {
             let f = file("leak", &body, 0o600);
             let kind = if body.contains("api_key") { KEY } else { KIND };
-            let e = s.load(&entry("login-1", &f, kind), NOW, false).unwrap_err();
+            let e = s.load(&entry("login-1", &f, kind), NOW, None).unwrap_err();
             assert!(e.message.starts_with(&f.display().to_string()), "{e}");
             assert!(e.message.contains(want), "{body}: {e}");
             assert!(!e.message.contains(MARK), "{body}: {e}");
