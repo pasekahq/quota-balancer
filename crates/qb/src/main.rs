@@ -590,25 +590,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Daemon(config) => daemon(&args.socket, &config),
-        Cmd::Agent(file) => {
-            let config = config::load_agent(&file).map_err(|e| e.to_string())?;
-            let bearer = bearer(args.bearer_file)?;
-            let mut fetcher = agent::Https::new();
-            let confined = sandbox::harden(&config)?;
-            if !confined.gaps.is_empty() {
-                log::warn(&format!(
-                    "qb agent: sandbox incomplete: {}",
-                    confined.gaps.join("; ")
-                ));
-            }
-            Err(agent::run(
-                &args.socket,
-                bearer.as_deref(),
-                &config,
-                &confined.resolver,
-                &mut fetcher,
-            ))
-        }
+        Cmd::Agent(file) => probe_agent(&args.socket, args.bearer_file, &file),
         Cmd::Gateway(file) => gateway(&file),
         Cmd::Simulate(sim) => simulate(sim),
         Cmd::LoginImport(req) => login_import(&req),
@@ -1034,6 +1016,31 @@ fn gateway(file: &Path) -> Result<ExitCode, String> {
         rustix::process::geteuid().as_raw(),
     );
     Err(format!("gateway: {e}"))
+}
+
+/// Runs `qb agent` until a resolver file its sandbox holds is replaced, which is its error.
+fn probe_agent(
+    socket: &Path,
+    bearer_file: Option<PathBuf>,
+    file: &Path,
+) -> Result<ExitCode, String> {
+    let config = config::load_agent(file).map_err(|e| e.to_string())?;
+    let bearer = bearer(bearer_file)?;
+    let mut fetcher = agent::Https::new();
+    let confined = sandbox::harden(&config)?;
+    if !confined.gaps.is_empty() {
+        log::warn(&format!(
+            "qb agent: sandbox incomplete: {}",
+            confined.gaps.join("; ")
+        ));
+    }
+    Err(agent::run(
+        socket,
+        bearer.as_deref(),
+        &config,
+        &confined.resolver,
+        &mut fetcher,
+    ))
 }
 
 fn daemon(socket: &Path, file: &Path) -> Result<ExitCode, String> {
