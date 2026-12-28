@@ -13,6 +13,11 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ### Fixed
 
+- `qbd`: a full disk no longer destroys the journal. A new file replaces the old one only once its
+  header is written. Two failed attempts used to replace the last good file with an empty one, and
+  a restart lost all marks, leases and the lease counter.
+- `qbd`: a mark cleared or a lease released while the journal could not be written no longer comes
+  back after a restart.
 - `qb agent` exits with status 2 at its next probe once `/etc/resolv.conf` or `/etc/hosts` was
   replaced by rename, so that `Restart=on-failure` starts it again with the new file. Every probe
   failed until someone restarted it.

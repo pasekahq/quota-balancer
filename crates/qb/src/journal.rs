@@ -2,14 +2,14 @@
 //! rotated to `<path>.1` with a header that restores the live state, replayed on start.
 //! The line format is described in `docs/journal.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use qb_core::{Auth, Core, LeaseRecord, Marks, Reason, Record};
+use qb_core::{Auth, Core, LeaseRecord, MAX_LEASES, Marks, Reason, Record};
 use serde::{Deserialize, Serialize};
 
 use crate::log;
@@ -172,8 +172,12 @@ pub fn decode(line: &[u8]) -> Result<(Record, u64), String> {
 
 /// The previous journal file of `path`: `<path>.1`.
 pub fn rotated(path: &Path) -> PathBuf {
+    with_suffix(path, ".1")
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".1");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
@@ -287,7 +291,42 @@ struct Appender {
     file: Option<File>,
     len: u64,
     rotate_bytes: u64,
+    lost: Lost,
     open: fn(&Path) -> io::Result<File>,
+}
+
+/// What the old files still hold although a change that no file has took it back: such a change is
+/// not visible in the live state, so the header of the next file must undo it by name.
+#[derive(Debug, Default)]
+struct Lost {
+    /// The first lost release of each lease slot. A later one is of a lease no file holds.
+    releases: BTreeMap<u64, u64>,
+    /// The logins whose marks changed.
+    marks: BTreeSet<String>,
+}
+
+impl Lost {
+    fn add(&mut self, record: &Record) {
+        match record {
+            Record::Release(id) => {
+                self.releases.entry(id % MAX_LEASES as u64).or_insert(*id);
+            }
+            Record::Marks { login, .. } => {
+                self.marks.insert(login.clone());
+            }
+            Record::Issued(_) | Record::Lease(_) => {}
+        }
+    }
+
+    /// The records that take the old files' leases and marks back, to be followed by the live state.
+    fn undo(&self) -> impl Iterator<Item = Record> {
+        let releases = self.releases.values().map(|&id| Record::Release(id));
+        let marks = self.marks.iter().map(|login| Record::Marks {
+            login: login.clone(),
+            marks: Marks::default(),
+        });
+        releases.chain(marks)
+    }
 }
 
 /// Opens `path` for appending, creating it with mode 0600.
@@ -322,6 +361,7 @@ impl Journal {
                 file: Some(file),
                 len: len.min(valid_len),
                 rotate_bytes,
+                lost: Lost::default(),
                 open: open_append,
             }),
         })
@@ -330,8 +370,8 @@ impl Journal {
     /// Appends `record` as of `at`. Once the file reaches the rotation size it becomes
     /// `<path>.1` and the new file starts with `core`'s live state, so either file pair
     /// replays to the same leases and marks. After a failed write nothing more goes into that
-    /// file: the next record moves it to `<path>.1` and starts a new file with the live state,
-    /// which includes that record.
+    /// file: the next record starts a new file, whose header holds the live state and undoes what
+    /// the old files still hold of the changes that were not written.
     ///
     /// # Errors
     /// Encoding, writing, rotation or reopening failed.
@@ -340,11 +380,13 @@ impl Journal {
             return Ok(());
         };
         let Some(file) = &mut a.file else {
+            a.lost.add(record);
             return a.start(core, at);
         };
         let line = encode(record, at)?;
         if let Err(e) = file.write_all(&line) {
             a.file = None;
+            a.lost.add(record);
             return Err(e);
         }
         a.len += line.len() as u64;
@@ -356,22 +398,28 @@ impl Journal {
 }
 
 impl Appender {
-    /// Moves `path` to `<path>.1` if it exists, then opens a fresh `path` and writes `core`'s
-    /// live state as of `at` as its header. Leaves no handle unless the header was written.
+    /// Writes a header with `core`'s live state as of `at` to `<path>.new`, then moves `path` to
+    /// `<path>.1` if it exists and `<path>.new` to `path`. Until the header is written the old
+    /// files stay as they are. Leaves no handle unless the new file is in place.
     fn start(&mut self, core: &Core, at: u64) -> io::Result<()> {
         let mut header = Vec::new();
-        for r in core.records() {
+        for r in self.lost.undo().chain(core.records()) {
             header.extend(encode(&r, at)?);
         }
         self.file = None;
+        let new = with_suffix(&self.path, ".new");
+        let mut file = (self.open)(&new)?;
+        // An earlier start can have left a part of its header.
+        file.set_len(0)?;
+        file.write_all(&header)?;
         match std::fs::rename(&self.path, rotated(&self.path)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let mut file = (self.open)(&self.path)?;
-        file.write_all(&header)?;
+        std::fs::rename(&new, &self.path)?;
         self.len = header.len() as u64;
         self.file = Some(file);
+        self.lost = Lost::default();
         Ok(())
     }
 }
@@ -388,11 +436,15 @@ mod tests {
 
     thread_local! {
         static REOPEN_FAILS: Cell<bool> = const { Cell::new(false) };
+        static HEADER_FAILS: Cell<bool> = const { Cell::new(false) };
     }
 
     fn flaky_open(path: &Path) -> io::Result<File> {
         if REOPEN_FAILS.get() {
             Err(io::Error::other("injected open failure"))
+        } else if HEADER_FAILS.get() {
+            open_append(path)?;
+            File::open(path)
         } else {
             open_append(path)
         }
@@ -449,23 +501,124 @@ mod tests {
 
         REOPEN_FAILS.set(true);
         assert!(journal.record(&core, &Record::Release(1), NOW).is_err());
-        let rotated_len = std::fs::metadata(rotated(&path)).expect(".1").len();
         for id in 2..5 {
             assert!(journal.record(&core, &Record::Release(id), NOW).is_err());
         }
-        assert_eq!(
-            std::fs::metadata(rotated(&path)).expect(".1").len(),
-            rotated_len
-        );
-        assert!(!path.exists());
+        assert_eq!(records(&path), [Record::Release(1)]);
+        assert!(!rotated(&path).exists());
 
         REOPEN_FAILS.set(false);
         journal
             .record(&core, &Record::Release(5), NOW + 1)
             .expect("reopened");
         assert_eq!(records(&rotated(&path)), [Record::Release(1)]);
-        assert_eq!(records(&path), core.records());
+        assert!(records(&path).ends_with(&core.records()));
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Makes the next append fail.
+    fn break_file(journal: &mut Journal, path: &Path) {
+        let a = journal.file.as_mut().expect("a journal with a file");
+        a.file = Some(File::open(path).expect("read-only handle"));
+        a.open = flaky_open;
+    }
+
+    /// The live state of `core` and the marks of its login, unset ones included.
+    fn state(core: &Core) -> (Vec<Record>, Option<Marks>) {
+        (core.records(), core.marks("login-1"))
+    }
+
+    fn lease(id: u64) -> Record {
+        Record::Lease(LeaseRecord {
+            id,
+            login: "login-1".into(),
+            model: "model-a".into(),
+            client: "client-a".into(),
+            run_id: None,
+            on_behalf_of: None,
+            cost: Vec::new(),
+            expires_at: NOW + 3600,
+            reason: None,
+        })
+    }
+
+    /// `core` and a journal at `path` that both hold a dead login and the lease `id`.
+    fn dead_login_with_a_lease(path: &Path, id: u64) -> (Core, Journal) {
+        let mut core = fresh_core();
+        let mut journal = Journal::open(path, 1 << 20, 0).expect("open");
+        let dead = Marks {
+            auth: Auth::Dead,
+            ..Marks::default()
+        };
+        let marks = Record::Marks {
+            login: "login-1".into(),
+            marks: dead,
+        };
+        for record in [lease(id), marks] {
+            core.restore(&record, NOW).expect("fits");
+            journal.record(&core, &record, NOW).expect("append");
+        }
+        (core, journal)
+    }
+
+    #[test]
+    fn failed_header_writes_keep_the_last_good_journal() {
+        let dir = crate::testdir::new("journal-header");
+        let path = dir.join("journal");
+        let (core, mut journal) = dead_login_with_a_lease(&path, 256);
+
+        break_file(&mut journal, &path);
+        HEADER_FAILS.set(true);
+        for id in 1..4 {
+            assert!(journal.record(&core, &Record::Release(id), NOW).is_err());
+        }
+        HEADER_FAILS.set(false);
+
+        let mut replayed = fresh_core();
+        replay(&mut replayed, &path).expect("replays");
+        assert_eq!(state(&replayed), state(&core));
+        journal
+            .record(&core, &Record::Release(4), NOW)
+            .expect("restarted");
+        let mut replayed = fresh_core();
+        replay(&mut replayed, &path).expect("replays");
+        assert_eq!(state(&replayed), state(&core));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn changes_lost_in_failed_writes_do_not_come_back_after_a_restart() {
+        let cleared = Record::Marks {
+            login: "login-1".into(),
+            marks: Marks::default(),
+        };
+        // The slot of the first lease is used and freed again.
+        let changes = [
+            Record::Release(256),
+            cleared,
+            lease(512),
+            Record::Release(512),
+            lease(769),
+        ];
+        // One append fails, or no file can be started either until the last change.
+        for failures in [1, changes.len() - 1] {
+            let dir = crate::testdir::new("journal-lost");
+            let path = dir.join("journal");
+            let (mut core, mut journal) = dead_login_with_a_lease(&path, 256);
+            break_file(&mut journal, &path);
+            for (n, record) in changes.iter().enumerate() {
+                HEADER_FAILS.set(n < failures);
+                core.restore(record, NOW).expect("fits");
+                let written = journal.record(&core, record, NOW);
+                assert_eq!(written.is_err(), n < failures, "change {n}");
+            }
+
+            let mut replayed = fresh_core();
+            replay(&mut replayed, &path).expect("replays");
+            assert_eq!(state(&replayed), state(&core), "{failures} failures");
+            assert_eq!(core.records(), [Record::Issued(3), lease(769)]);
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+        }
     }
 
     #[test]
@@ -490,7 +643,7 @@ mod tests {
             .record(&core, &Record::Release(3), NOW + 1)
             .expect("restarted");
         assert!(std::fs::read(rotated(&path)).expect(".1").ends_with(TORN));
-        assert_eq!(records(&path), core.records());
+        assert!(records(&path).ends_with(&core.records()));
         let mut replayed = fresh_core();
         replay(&mut replayed, &path).expect("replays");
         assert_eq!(replayed.records(), core.records());
