@@ -193,7 +193,7 @@ fn gateway_may_write_its_own_files_and_its_config_and_reach_qbd_only() {
         qb::gateway::audit::append(&audited, &signal_reload(now));
         let ledger = qb::gateway::usage::Ledger::new(config.usage.clone().unwrap());
         for _ in 0..10 {
-            ledger.append(&finished(now), now);
+            ledger.append(&finished(now));
         }
         let gateway = Gateway::new(rotated, Vec::new(), Box::new(NoRefresh), None).unwrap();
         let current = gateway.config_routes().unwrap();

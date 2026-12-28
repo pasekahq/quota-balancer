@@ -15,10 +15,11 @@ use qb_proto::gateway::{MAX_USAGE_ROWS, MAX_USAGE_WINDOW_S};
 use qb_proto::sort::sort;
 use qb_proto::{Outcome, UsageAnswer, UsageBucket, UsageGroupBy, UsageLine, UsageQuery, UsageRow};
 
-use super::audit::{json_line, write_line};
+use super::audit::{ends_torn, json_line, write_line};
 use super::config::UsageLedger;
 use super::spend;
 use crate::journal::open_append;
+use crate::server::unix_now;
 use crate::{http, jsonl, log};
 
 /// The ledger files of one gateway; appends and rotations take turns.
@@ -37,14 +38,16 @@ impl Ledger {
         }
     }
 
-    /// Appends `line` as of `now` in one `write`, creating the file with mode 0600 and rotating
-    /// first when the line would take a non-empty file past `rotate_bytes`. A failure is logged
-    /// at error priority with the path and never returned, so the turn does not depend on it.
-    pub fn append(&self, line: &UsageLine, now: u64) {
+    /// Appends `line` in one `write`, creating the file with mode 0600 and rotating first when
+    /// the line would take a non-empty file past `rotate_bytes`. A failure is logged at error
+    /// priority with the path and never returned, so the turn does not depend on it.
+    pub fn append(&self, line: &UsageLine) {
         let _one = self
             .one
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Read under the lock: `line.at` may be older than lines the file already holds.
+        let now = unix_now();
         if let Err(e) = self.write(line, now) {
             log::error(&format!(
                 "gateway: usage line not appended to {}: {e}",
@@ -53,18 +56,21 @@ impl Ledger {
         }
     }
 
+    /// [`Ledger::append`] at `now`, the stamp of a rotation.
     fn write(&self, line: &UsageLine, now: u64) -> io::Result<()> {
         let file = &self.config.file;
         let line = json_line(line)?;
         let mut f = open_append(file)?;
         let len = f.metadata()?.len();
-        if len > 0 && len + line.len() as u64 > self.config.rotate_bytes {
+        let mut torn = ends_torn(file, len);
+        if len > 0 && len + u64::from(torn) + line.len() as u64 > self.config.rotate_bytes {
             drop(f);
             std::fs::rename(file, free_stamp(file, now)?)?;
             self.prune(now);
             f = open_append(file)?;
+            torn = false;
         }
-        write_line(&mut f, &line)
+        write_line(&mut f, &line, torn)
     }
 
     /// Removes the rotated files whose stamp lies more than `keep_days` before `now`; failures
@@ -411,7 +417,7 @@ mod tests {
             keep_days: 1,
         });
         for id in ["turn-0", "turn-1", "turn-2"] {
-            ledger.append(&line(id), NOW);
+            ledger.write(&line(id), NOW).unwrap();
         }
         assert_eq!(rotated(&file).unwrap().len(), 1);
         let query = UsageQuery {
@@ -425,7 +431,9 @@ mod tests {
         let mut next = 3;
         let answer = aggregate_paced(&file, &query, NOW + 60, || {
             for _ in 0..2 {
-                ledger.append(&line(&format!("turn-{next}")), NOW + next / 2);
+                ledger
+                    .write(&line(&format!("turn-{next}")), NOW + next / 2)
+                    .unwrap();
                 next += 1;
             }
         })
@@ -443,6 +451,55 @@ mod tests {
     }
 
     #[test]
+    fn a_line_after_a_torn_one_can_be_read() {
+        let dir = crate::testdir::new("usage-torn");
+        let file = dir.join("usage.jsonl");
+        let whole = json_line(&line("turn-0")).unwrap();
+        let ledger = Ledger::new(UsageLedger {
+            file: file.clone(),
+            rotate_bytes: 4 * whole.len() as u64,
+            keep_days: 1,
+        });
+        ledger.append(&line("turn-0"));
+        write_line(&mut open_append(&file).unwrap(), &whole[..20], false).unwrap();
+        ledger.append(&line("turn-2"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for (i, id) in [(0, "turn-0"), (2, "turn-2")] {
+            let line: UsageLine = serde_json::from_str(lines[i]).unwrap();
+            assert_eq!(line.request_id, id);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rotation_by_an_older_line_hides_no_newer_one() {
+        let dir = crate::testdir::new("usage-stamp");
+        let file = dir.join("usage.jsonl");
+        let now = unix_now();
+        let at = |id, at| UsageLine { at, ..line(id) };
+        let ledger = Ledger::new(UsageLedger {
+            file: file.clone(),
+            rotate_bytes: json_line(&line("turn-0")).unwrap().len() as u64,
+            keep_days: 1,
+        });
+        ledger.append(&at("turn-0", now));
+        ledger.append(&at("batch0", now - 60));
+        assert_eq!(rotated(&file).unwrap().len(), 1);
+        let query = UsageQuery {
+            from: now - 30,
+            to: None,
+            group_by: None,
+            bucket: None,
+        };
+        let answer = aggregate(&file, &query, now + 60).unwrap();
+        assert_eq!(answer.rows.len(), 1, "the rotated file is read");
+        assert_eq!(answer.rows[0].attempts, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn rotations_within_one_second_keep_every_line_under_its_own_stamp() {
         let dir = crate::testdir::new("usage");
         let file = dir.join("usage.jsonl");
@@ -453,7 +510,7 @@ mod tests {
             keep_days: 1,
         });
         for id in ["turn-0", "turn-1", "turn-2"] {
-            ledger.append(&line(id), NOW);
+            ledger.write(&line(id), NOW).unwrap();
         }
         let stamps: Vec<u64> = rotated(&file).unwrap().into_iter().map(|f| f.0).collect();
         assert_eq!(stamps, [NOW, NOW + 1]);

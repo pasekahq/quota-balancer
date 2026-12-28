@@ -13,6 +13,10 @@ made and verified is in [docs/release.md](docs/release.md).
 
 ### Fixed
 
+- `qb gateway`: the entry after one that a full disk cut short is no longer lost with it, in the
+  usage ledger and in the audit file.
+- `qb gateway`: a usage ledger file rotated while a batch is settled gets the time of the rotation
+  as its stamp. It got the start of the settlement, and usage queries left out newer lines in it.
 - `qb pick` refuses `--login` or `--effort` without `--vendor` and `--model` as a usage error. It
   ignored the flag and picked by `--difficulty`.
 
