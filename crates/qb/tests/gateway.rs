@@ -10187,13 +10187,15 @@ fn a_late_401_of_a_replaced_credential_leaves_the_login_alive() {
     r.fake
         .script("login-1", Script::Replaced(file, api_key("test-token-new")));
     let (_, _, events) = turn(&r.gw, &turn_body("turn-1"));
-    assert_eq!(kinds(&events), ["route login-1", "text_delta", "stop End"]);
-    assert_eq!(login_1_secrets(&r), ["test-token-1", "test-token-new"]);
+    assert_eq!(kinds(&events)[0], "route login-2", "not again in this turn");
     assert_eq!(
         status_of(&state(&r.qbd), "login-1"),
         LoginStatus::Unknown,
         "no mark stays"
     );
+    let (_, _, events) = turn(&r.gw, &turn_body("turn-2"));
+    assert_eq!(kinds(&events), ["route login-1", "text_delta", "stop End"]);
+    assert_eq!(login_1_secrets(&r), ["test-token-1", "test-token-new"]);
 }
 
 #[test]

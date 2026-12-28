@@ -1107,10 +1107,12 @@ mod tests {
                 }
             })
         };
+        let mut last = "access-0".to_owned();
         for _ in 0..100 {
-            s.load(&entry("login-1", &f, KIND), NOW, Some("access-0"))
-                .unwrap();
+            let c = s.load(&entry("login-1", &f, KIND), NOW, Some(&last));
+            c.unwrap().secret().clone_into(&mut last);
         }
+        assert_eq!(last, "access-100");
         reader.join().unwrap();
     }
 

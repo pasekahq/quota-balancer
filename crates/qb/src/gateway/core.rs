@@ -258,7 +258,8 @@ fn retryable(class: ErrorClass) -> bool {
 
 /// The logins a pick may land on: `route`'s, or every login of `config`, without those that
 /// `failed` in this turn while qbd holds no mark that keeps its picks off them (a token
-/// endpoint that timed out); `route`'s as they stand when none failed or none would be left.
+/// endpoint that timed out, a credential replaced meanwhile); `route`'s as they stand when none
+/// failed or none would be left.
 fn untried_logins(
     route: Option<&[String]>,
     config: &GatewayConfig,
@@ -486,8 +487,8 @@ struct Progress {
     tried: Vec<Attempt>,
     /// Logins that failed in this turn; they are not tried again.
     failed: Vec<String>,
-    /// The logins of `failed` that qbd holds no mark of, whose token endpoint failed: the
-    /// picks after leave them out.
+    /// The logins of `failed` that qbd holds no mark of, because their token endpoint failed or
+    /// their credential was replaced meanwhile: the picks after leave them out.
     unmarked: Vec<String>,
     /// Vendor to avoid after a vendor-scoped failure; set at most once per turn.
     avoid: Option<String>,
@@ -1619,6 +1620,18 @@ impl Gateway {
         })
     }
 
+    /// The credential of `entry` at `now`, another than the one the vendor just `rejected`, which
+    /// is zeroized before the next request.
+    fn load(
+        &self,
+        entry: &GatewayLogin,
+        now: u64,
+        rejected: Option<Credential>,
+    ) -> Result<Credential, CredError> {
+        let rejected = rejected.as_ref().map(Credential::secret);
+        self.store.load(entry, now, rejected)
+    }
+
     /// One pick and, when it runs, the adapter call; again after a 401 and a token refresh, and on
     /// the version before when a model family's version refuses the turn.
     fn attempt(
@@ -1663,10 +1676,7 @@ impl Gateway {
         let mut rejected: Option<Credential> = None;
         let started = Instant::now();
         loop {
-            let stale = rejected.take();
-            let loaded = self
-                .store
-                .load(entry, now, stale.as_ref().map(Credential::secret));
+            let loaded = self.load(entry, now, rejected.take());
             // After the load, which may have refreshed the file, and before the request, so a 401
             // blames the credential this attempt sends and not a file replaced meanwhile.
             let fingerprint = creds::fingerprint(&entry.credentials);
@@ -1760,7 +1770,10 @@ impl Gateway {
             progress.unmarked.push(login.clone());
         }
         progress.tried.push(attempt);
-        progress.failed.extend((!renewed).then_some(login));
+        if renewed {
+            progress.unmarked.push(login.clone());
+        }
+        progress.failed.push(login);
         Next::Retry
     }
 
@@ -1899,10 +1912,11 @@ impl Gateway {
                 progress.vendor_wait = nearest(progress.vendor_wait, Some(until));
             }
             if login_scoped(failure.kind) {
-                // A credential written meanwhile may serve this very turn.
-                let renewed = failure.kind == FailureKind::Auth
-                    && self.report_dead(&login, &relay.fingerprint);
-                progress.failed.extend((!renewed).then_some(login));
+                if failure.kind == FailureKind::Auth && self.report_dead(&login, &relay.fingerprint)
+                {
+                    progress.unmarked.push(login.clone());
+                }
+                progress.failed.push(login);
                 return Next::Retry;
             }
             let vendor_scoped = matches!(
