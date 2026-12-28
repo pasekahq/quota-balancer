@@ -42,19 +42,7 @@ pub fn float(v: f64) -> String {
 /// # Errors
 /// Any step failed; the temporary file is removed and `file` is unchanged.
 pub fn write_atomic(file: &Path, bytes: &[u8]) -> io::Result<()> {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let dir = file
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = file
-        .file_name()
-        .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-    let tmp: PathBuf = dir.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
+    let (dir, tmp) = temporary(file);
     let result = (|| {
         let mut f = OpenOptions::new()
             .write(true)
@@ -71,6 +59,41 @@ pub fn write_atomic(file: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Checks that [`write_atomic`] could write `len` bytes over `file` now: writes that many zeros
+/// to a temporary file in its directory and removes it.
+///
+/// # Errors
+/// The file cannot be created or written.
+pub fn check_writable(file: &Path, len: usize) -> io::Result<()> {
+    let (_, tmp) = temporary(file);
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&vec![0; len]));
+    let _ = std::fs::remove_file(&tmp);
+    written
+}
+
+/// The directory of `file` and an unused name in it for a temporary file.
+fn temporary(file: &Path) -> (&Path, PathBuf) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = file
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = file
+        .file_name()
+        .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    (dir, tmp)
 }
 
 /// Why [`replace`] failed: the write's error and whether the file may no longer hold its old
